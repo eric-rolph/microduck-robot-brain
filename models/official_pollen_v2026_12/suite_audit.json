@@ -1,0 +1,74 @@
+[
+  {
+    "name": "ball_kick_left_mouth_v1.onnx",
+    "bytes": 802826,
+    "valid": true,
+    "obs_len": 65,
+    "action_len": 15,
+    "model_api": 3,
+    "layout": "mouth-v1",
+    "mouth": "robot",
+    "ir_version": 8,
+    "errors": []
+  },
+  {
+    "name": "deep_bow_v2_mouth_v1.onnx",
+    "bytes": 802810,
+    "valid": true,
+    "obs_len": 65,
+    "action_len": 15,
+    "model_api": 3,
+    "layout": "mouth-v1",
+    "mouth": "robot",
+    "ir_version": 8,
+    "errors": []
+  },
+  {
+    "name": "ground_pick_mouth_v1.onnx",
+    "bytes": 802811,
+    "valid": true,
+    "obs_len": 65,
+    "action_len": 15,
+    "model_api": 3,
+    "layout": "mouth-v1",
+    "mouth": "robot",
+    "ir_version": 8,
+    "errors": []
+  },
+  {
+    "name": "roulade_mouth_v1.onnx",
+    "bytes": 802821,
+    "valid": true,
+    "obs_len": 65,
+    "action_len": 15,
+    "model_api": 3,
+    "layout": "mouth-v1",
+    "mouth": "robot",
+    "ir_version": 8,
+    "errors": []
+  },
+  {
+    "name": "spin_mouth_v1.onnx",
+    "bytes": 802801,
+    "valid": true,
+    "obs_len": 65,
+    "action_len": 15,
+    "model_api": 3,
+    "layout": "mouth-v1",
+    "mouth": "robot",
+    "ir_version": 8,
+    "errors": []
+  },
+  {
+    "name": "velocity_mouth_v1.onnx",
+    "bytes": 802835,
+    "valid": true,
+    "obs_len": 65,
+    "action_len": 15,
+    "model_api": 3,
+    "layout": "mouth-v1",
+    "mouth": "robot",
+    "ir_version": 8,
+    "errors": []
+  }
+]

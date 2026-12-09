@@ -1,0 +1,56 @@
+{
+  "event": "sprint-2m",
+  "folder": "sprint_2m",
+  "task": "Mjlab-Sprint2m-MicroDuck",
+  "params": {
+    "forward_reward": 3.6,
+    "upright_reward": 2.2,
+    "step_reward": 3.8
+  },
+  "hypothesis": "Boost forward_reward (3.6) and step_reward (3.8) to beat Pollen 4.886s 2m sprint reference.",
+  "elapsed_s": 2565.7,
+  "reference_score": {
+    "score_s": 4.886,
+    "finished": 5,
+    "total_seeds": 5,
+    "command_vx": 0.55
+  },
+  "best_checkpoint": "model_999.pt",
+  "best_score": {
+    "score_s": 4.188,
+    "finished": 5,
+    "total_seeds": 5,
+    "command_vx": 0.5,
+    "checkpoint": "model_999.pt"
+  },
+  "all_scores": [
+    {
+      "score_s": 7.355,
+      "finished": 5,
+      "total_seeds": 5,
+      "command_vx": 0.8,
+      "checkpoint": "model_250.pt"
+    },
+    {
+      "score_s": 12.913,
+      "finished": 4,
+      "total_seeds": 5,
+      "command_vx": 0.55,
+      "checkpoint": "model_500.pt"
+    },
+    {
+      "score_s": 21.881,
+      "finished": 3,
+      "total_seeds": 5,
+      "command_vx": 0.7,
+      "checkpoint": "model_750.pt"
+    },
+    {
+      "score_s": 4.188,
+      "finished": 5,
+      "total_seeds": 5,
+      "command_vx": 0.5,
+      "checkpoint": "model_999.pt"
+    }
+  ]
+}

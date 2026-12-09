@@ -124,6 +124,7 @@ def test_tier1_residual61_to_official61_wrapper_exact_parity(tmp_path: Path) -> 
         ],
     )
     raw_model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    raw_model.ir_version = 10
     raw_onnx = tmp_path / "raw_res61.onnx"
     onnx.save(raw_model, str(raw_onnx))
 

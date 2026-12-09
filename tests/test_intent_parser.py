@@ -4,7 +4,10 @@ Unit tests for stateless intent parser.
 
 import pytest
 from microduck_brain.intent_parser import (
+    DEFAULT_INTENT_GGUF_PATH,
+    IntentParser,
     ParsedIntent,
+    build_intent_prompt,
     parse_intent_fallback,
     parse_voice_command_stateless,
 )
@@ -114,3 +117,33 @@ def test_parse_voice_command_stateless_invokes_callable_and_hf_model():
     # 3. Malformed model output falls back safely to deterministic parser
     intent_bad = parse_voice_command_stateless(lambda _p: "not valid json", None, "quack!")
     assert intent_bad.action == "QUACK"
+
+
+def test_target_and_skill_synonym_normalization():
+    assert ParsedIntent.from_dict({"action": "FETCH", "target": "dry erase pen", "urgency": "HIGH"}) == ParsedIntent(
+        action="FETCH", target="marker", urgency="HIGH"
+    )
+    assert ParsedIntent.from_dict({"action": "GO_TO", "target": "charging pad", "urgency": "MEDIUM"}) == ParsedIntent(
+        action="GO_TO", target="dock", urgency="MEDIUM"
+    )
+    assert ParsedIntent.from_dict({"action": "GO_TO", "target": "acrylic tray", "urgency": "MEDIUM"}) == ParsedIntent(
+        action="GO_TO", target="container", urgency="MEDIUM"
+    )
+    assert ParsedIntent.from_dict({"action": "SKILL", "target": "jazz walk", "urgency": "MEDIUM"}) == ParsedIntent(
+        action="SKILL", target="jazzwalk", urgency="MEDIUM"
+    )
+
+
+def test_gguf_prompt_format_and_from_gguf_fallback(tmp_path):
+    prompt = build_intent_prompt("head over to the charging pad")
+    assert prompt.endswith("\nJSON:\n")
+
+    missing = tmp_path / "does_not_exist.gguf"
+    parser = IntentParser.from_gguf(missing, allow_fallback=True)
+    assert parser.model is None
+    assert parser.parse("Stop right now!")["intent"] == "STOP"
+
+    with pytest.raises(FileNotFoundError):
+        IntentParser.from_gguf(missing, allow_fallback=False)
+
+    assert DEFAULT_INTENT_GGUF_PATH.name == "microduck_intent_qwen3_0.6b_q4_k_m.gguf"

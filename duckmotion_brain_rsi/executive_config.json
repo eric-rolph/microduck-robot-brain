@@ -1,0 +1,18 @@
+{
+  "walk_brake_ticks": 20,
+  "blend_entry_frames": 15,
+  "entry_ramp_frames": 0,
+  "exit_ramp_frames": 10,
+  "exit_settle_ticks": 18,
+  "enable_handover_state": true,
+  "enable_push_abort": true,
+  "abort_tilt_gz": -0.70,
+  "abort_gyro_rad_s": 6.5,
+  "abort_disturbance_score": 0.64,
+  "recover_stable_ticks": 25,
+  "max_retries": 2,
+  "use_v2_colab_skills": true,
+  "use_extended_aliases": true,
+  "walk_cmd_gain": 1.45,
+  "max_action_slew": 0.48
+}

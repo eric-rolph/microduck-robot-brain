@@ -1,0 +1,35 @@
+{
+  "schema_version": 2,
+  "model_api": 3,
+  "obs_len": 65,
+  "action_len": 15,
+  "mouth": "robot",
+  "robot": {
+    "model": "microduck",
+    "hw_rev": 1,
+    "servos": "xl330",
+    "control_hz": 50
+  },
+  "name": "ground_pick_mouth_v1",
+  "kind": "episodic",
+  "entry_pose": "standing",
+  "description": "Dec 2026 mouth-v1 (65->15, model_api=3) GroundPick trained on RTX 5090 with XL330-MG BAM actuators",
+  "duration_s": 4.0,
+  "training": {
+    "task_id": "Mjlab-GroundPick-Flat-MicroDuck",
+    "envs": 4096,
+    "iterations": 1500,
+    "gpu": "RTX 5090",
+    "mouth_tracking": 0.7911
+  },
+  "eval": {
+    "sim_model": "v2026_12/scene_allcollisions.xml",
+    "ticks_50hz": 200,
+    "fell": false,
+    "max_forward_pitch_deg": 35.72,
+    "mouth_min_rad": 0.0,
+    "mouth_max_rad": 0.4093,
+    "mouth_ptp_rad": 0.4093,
+    "all_finite": true
+  }
+}

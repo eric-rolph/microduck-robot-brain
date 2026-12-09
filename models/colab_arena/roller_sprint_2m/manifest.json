@@ -1,0 +1,60 @@
+{
+  "schema_version": 2,
+  "model_api": 1,
+  "obs_len": 61,
+  "action_len": 14,
+  "robot": {
+    "model": "microduck",
+    "hw_rev": 1,
+    "servos": "xl330",
+    "control_hz": 50,
+    "accessories": [
+      "rollers"
+    ]
+  },
+  "name": "eval",
+  "kind": "perpetual",
+  "entry_pose": "standing",
+  "description": "Mjlab-RollerSprint2m-MicroDuck",
+  "command": {
+    "encoding": "constant",
+    "idle": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "twist": "unused (zeros)",
+    "head": "unused (zeros)",
+    "body": "unused (zeros)"
+  },
+  "duration_s": null,
+  "training": {
+    "repo": "https://github.com/pollen-robotics/microduck-challenges.git",
+    "commit": "5cee942d8",
+    "branch": "main",
+    "dirty": true,
+    "command": [
+      "train",
+      "Mjlab-RollerSprint2m-MicroDuck",
+      "--env.scene.num-envs",
+      "4096",
+      "--agent.max-iterations",
+      "1000",
+      "--agent.save-interval",
+      "250",
+      "--agent.run-name",
+      "champ_roller_sprint_2m",
+      "--agent.logger",
+      "tensorboard"
+    ],
+    "seed": 42,
+    "base": "mjlab-microduck 0.1.0 @ 1efd853be",
+    "started": "2026-12-09T17:29:07Z",
+    "task_id": "Mjlab-RollerSprint2m-MicroDuck",
+    "checkpoint": 500,
+    "source_file": "model_500.pt"
+  },
+  "arena": {
+    "event": "roller-sprint-2m"
+  }
+}

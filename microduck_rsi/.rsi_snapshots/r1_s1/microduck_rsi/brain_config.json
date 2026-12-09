@@ -1,0 +1,16 @@
+{
+  "version": "r1_s1",
+  "soccer_kp_fwd": 2.4,
+  "soccer_kp_lat": 2.0,
+  "soccer_kp_yaw": 2.2,
+  "soccer_max_vx": 0.50,
+  "soccer_plant_ticks": 18,
+  "slalom_max_vx": 0.45,
+  "slalom_avoid_y": 0.28,
+  "slalom_kp_lat": 1.8,
+  "slalom_kp_yaw": 1.6,
+  "red_light_green_vx": 0.52,
+  "red_light_brake_boost": 0.12,
+  "push_yaw_kp": 0.2,
+  "push_pos_kp": 0.0
+}

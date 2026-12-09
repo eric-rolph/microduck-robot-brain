@@ -46,6 +46,16 @@ microduck-sim = "microduck_brain.cli:run_sim"
 microduck-eval = "microduck_brain.cli:run_eval"
 microduck-check = "microduck_brain.cli:check_duck"
 
+[project.entry-points."inspect_robots.embodiments"]
+microduck-sim-vel = "microduck_brain.inspect_robots_adapter:MicroduckSimEmbodiment"
+microduck-robotd = "microduck_brain.inspect_robots_adapter:MicroduckRobotdEmbodiment"
+
+[project.entry-points."inspect_robots.policies"]
+duckbrain-soccer = "microduck_brain.inspect_robots_adapter:MicroduckSoccerPolicy"
+
+[project.entry-points."inspect_robots.tasks"]
+microduck-soccer-goal = "microduck_brain.inspect_robots_adapter:make_microduck_soccer_task"
+
 [tool.setuptools.packages.find]
 include = ["microduck_brain*", "scripts*"]
 

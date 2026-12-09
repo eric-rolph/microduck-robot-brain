@@ -1,0 +1,57 @@
+{
+  "event": "hill-climb-1m5",
+  "folder": "hill_climb_1m5",
+  "task": "Mjlab-HillClimb1m5-MicroDuck",
+  "params": {
+    "forward_reward": 3.4,
+    "upright_reward": 2.4,
+    "step_reward": 3.6,
+    "max_slope_deg": 11.0
+  },
+  "hypothesis": "Boost forward_reward (3.4), step_reward (3.6), max_slope_deg (11.0) to beat 5.870s ref (ckpt 1000 scored 4.346s).",
+  "elapsed_s": 4345.9,
+  "reference_score": {
+    "score_s": 5.87,
+    "finished": 5,
+    "total_seeds": 5,
+    "command_vx": 0.55
+  },
+  "best_checkpoint": "model_999.pt",
+  "best_score": {
+    "score_s": 14.078,
+    "finished": 4,
+    "total_seeds": 5,
+    "command_vx": 1.0,
+    "checkpoint": "model_999.pt"
+  },
+  "all_scores": [
+    {
+      "score_s": 60.0,
+      "finished": 0,
+      "total_seeds": 5,
+      "command_vx": 0.55,
+      "checkpoint": "model_250.pt"
+    },
+    {
+      "score_s": 25.981,
+      "finished": 3,
+      "total_seeds": 5,
+      "command_vx": 0.7,
+      "checkpoint": "model_500.pt"
+    },
+    {
+      "score_s": 48.582,
+      "finished": 1,
+      "total_seeds": 5,
+      "command_vx": 0.75,
+      "checkpoint": "model_750.pt"
+    },
+    {
+      "score_s": 14.078,
+      "finished": 4,
+      "total_seeds": 5,
+      "command_vx": 1.0,
+      "checkpoint": "model_999.pt"
+    }
+  ]
+}

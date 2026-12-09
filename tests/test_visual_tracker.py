@@ -6,7 +6,12 @@ import numpy as np
 import pytest
 import supervision as sv
 
-from microduck_brain.vision.head_camera import HeadCamera
+from microduck_brain.vision.head_camera import (
+    DEFAULT_VISION_ONNX_PATH,
+    HeadCamera,
+    HeadCameraOnnxDetector,
+    compute_box_iou,
+)
 from microduck_brain.vision.tracker import MicroduckVisualTracker
 from microduck_brain.vision.visual_servoing import VisualServoingController
 
@@ -82,3 +87,53 @@ def test_visual_servoing_controller():
     assert abs(wz) <= 0.18
     # Target was to the right (x=300 > 240), wz should be negative to turn right
     assert wz < 0.0
+
+
+def test_head_camera_rgb_onnx_vs_seg_ground_truth_iou(scene_model_data):
+    """Verify RGB-only YOLO11n ONNX detector matches MuJoCo seg ground truth (CPU-2)."""
+    assert DEFAULT_VISION_ONNX_PATH.is_file(), f"Missing {DEFAULT_VISION_ONNX_PATH}"
+    model, data = scene_model_data
+
+    # Position robot facing the marker, obstacle box, and transparent container
+    cam_rgb = HeadCamera(model, camera_name="head_camera", width=480, height=480, detector_mode="rgb_onnx")
+
+    marker_jnt = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "marker_free")
+    marker_qadr = int(model.jnt_qposadr[marker_jnt])
+    box_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "red_obstacle_box")
+    cont_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "transparent_container")
+
+    # Place all 3 targets cleanly in front of robot (+X)
+    mujoco.mj_resetData(model, data)
+    data.qpos[0:3] = [0.0, 0.0, 0.155]
+    data.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+    data.qpos[marker_qadr : marker_qadr + 3] = [0.28, 0.0, 0.008]
+    data.qpos[marker_qadr + 3 : marker_qadr + 7] = [1.0, 0.0, 0.0, 0.0]
+    model.body_pos[box_bid] = [0.38, -0.14, 0.035]
+    model.body_pos[cont_bid] = [0.45, 0.14, 0.0]
+    mujoco.mj_forward(model, data)
+
+    gt = cam_rgb.detect_objects_seg(data, min_pixels=25)
+    pred = cam_rgb.detect_objects(data)
+
+    assert len(gt) == 3, f"Expected all 3 targets visible in GT, got {len(gt)}"
+    assert len(pred) >= 3, f"Expected RGB ONNX detector to find all 3 targets, got {len(pred)}"
+
+    # Verify high IoU against segmentation ground truth for every class (0=marker, 1=box, 2=container)
+    ious: dict[int, float] = {}
+    for gt_box, gt_cid in zip(gt.xyxy, gt.class_id):
+        best_iou = max(
+            (compute_box_iou(gt_box, p_box) for p_box, p_cid in zip(pred.xyxy, pred.class_id) if int(p_cid) == int(gt_cid)),
+            default=0.0,
+        )
+        ious[int(gt_cid)] = best_iou
+
+    for cid, iou in ious.items():
+        assert iou >= 0.70, f"Class {cid} ({cam_rgb.class_names[cid]}) RGB ONNX IoU too low: {iou:.3f}"
+
+    # Verify standalone detector also works on non-480 resized RGB frames + feeds tracker cleanly
+    rgb_320 = HeadCamera(model, camera_name="head_camera", width=320, height=320).render_rgb(data)
+    det_320 = HeadCameraOnnxDetector().detect(rgb_320)
+    assert len(det_320) >= 3
+    tracker = MicroduckVisualTracker(frame_rate=50.0, image_width=320, image_height=320)
+    state = tracker.update(det_320, rgb_frame=rgb_320)
+    assert state.target_locked is True

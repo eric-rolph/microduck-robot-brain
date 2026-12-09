@@ -1,0 +1,68 @@
+[
+  {
+    "skill": "bow",
+    "onnx": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\models\\bow.onnx",
+    "strip": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\visual_critic_rsi\\strips\\baseline\\bow_strip.png",
+    "fell": false,
+    "max_pitch_deg": 20.6,
+    "max_foot_mm": 0.2,
+    "leg_rom_rad": 0.57,
+    "head_rom_rad": 0.33,
+    "yaw_span_deg": 5.6
+  },
+  {
+    "skill": "kick",
+    "onnx": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\models\\kick.onnx",
+    "strip": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\visual_critic_rsi\\strips\\baseline\\kick_strip.png",
+    "fell": false,
+    "max_pitch_deg": 29.7,
+    "max_foot_mm": 103.1,
+    "leg_rom_rad": 1.6,
+    "head_rom_rad": 1.27,
+    "yaw_span_deg": 154.8
+  },
+  {
+    "skill": "karate_kicks",
+    "onnx": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\models\\karate_kicks.onnx",
+    "strip": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\visual_critic_rsi\\strips\\baseline\\karate_kicks_strip.png",
+    "fell": false,
+    "max_pitch_deg": 22.2,
+    "max_foot_mm": 12.7,
+    "leg_rom_rad": 1.97,
+    "head_rom_rad": 1.35,
+    "yaw_span_deg": 144.3
+  },
+  {
+    "skill": "jazzwalk",
+    "onnx": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\models\\jazzwalk.onnx",
+    "strip": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\visual_critic_rsi\\strips\\baseline\\jazzwalk_strip.png",
+    "fell": false,
+    "max_pitch_deg": 16.0,
+    "max_foot_mm": 9.4,
+    "leg_rom_rad": 1.31,
+    "head_rom_rad": 1.49,
+    "yaw_span_deg": 64.6
+  },
+  {
+    "skill": "wave_v2",
+    "onnx": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\models\\wave_v2_colab.onnx",
+    "strip": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\visual_critic_rsi\\strips\\baseline\\wave_v2_strip.png",
+    "fell": false,
+    "max_pitch_deg": 14.9,
+    "max_foot_mm": 2.4,
+    "leg_rom_rad": 0.83,
+    "head_rom_rad": 0.56,
+    "yaw_span_deg": 9.9
+  },
+  {
+    "skill": "call_v2",
+    "onnx": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\models\\call_v2_colab.onnx",
+    "strip": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\visual_critic_rsi\\strips\\baseline\\call_v2_strip.png",
+    "fell": false,
+    "max_pitch_deg": 26.3,
+    "max_foot_mm": 2.1,
+    "leg_rom_rad": 0.69,
+    "head_rom_rad": 0.6,
+    "yaw_span_deg": 22.2
+  }
+]

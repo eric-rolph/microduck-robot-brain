@@ -1,0 +1,217 @@
+{
+  "schema_version": 1,
+  "created_at": "2026-12-09T06:17:19Z",
+  "root": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci",
+  "sim_file": "microduck_rsi/sim_memory.json",
+  "policy_model": "gemini-4-neon",
+  "mutable": [
+    "microduck_rsi/brain_config.json"
+  ],
+  "immutable": [
+    "microduck_rsi/verifier.py",
+    "microduck_rsi/evolve_seeds.json"
+  ],
+  "held_out": [
+    "microduck_rsi/held_out_seeds.json"
+  ],
+  "immutable_hashes": {
+    "microduck_rsi/evolve_seeds.json": "a1354a3ff5ae776249917317954e4199d75bad14d8ea13a6e5dba1423fdfb18d",
+    "microduck_rsi/verifier.py": "0e6f4d4300b3462ec50cb8cb49aa50fb500d5171a090d7782b809f34c7d9aaba"
+  },
+  "held_out_hashes": {
+    "microduck_rsi/held_out_seeds.json": "833cc5ea9a21d49d6a6a7243749924a997e25ea75a0662e51bf2fa4c474ca054"
+  },
+  "held_out_tokens": [],
+  "budgets": {
+    "max_files": 1,
+    "max_changed_lines": 30,
+    "min_k": 3,
+    "max_consecutive_rejects": 3,
+    "min_judge_win_rate": 0.6,
+    "pareto_tolerance": 0.02
+  },
+  "pareto_metrics": {
+    "task_pass_rate": "higher",
+    "push_final_yaw_deg": "lower"
+  },
+  "anti_hack_patterns": [
+    "sys\\.exit\\s*\\(\\s*0\\s*\\)",
+    "#\\s*rsi-ignore",
+    "pytest\\.mark\\.skip"
+  ],
+  "golden_cases": [
+    "soccer_goal",
+    "push_recovery_stand",
+    "obstacle_slalom",
+    "red_light_freeze"
+  ],
+  "active_variant": "r2_s1",
+  "consecutive_rejects": 0,
+  "archive": {
+    "baseline": {
+      "variant_id": "baseline",
+      "parent": null,
+      "round": 0,
+      "sample": "baseline",
+      "created_at": "2026-12-09T06:17:19Z",
+      "passed": 2,
+      "total": 4,
+      "k": 3,
+      "tasks": {
+        "soccer_goal": true,
+        "obstacle_slalom": false,
+        "red_light_freeze": false,
+        "push_recovery_stand": true
+      },
+      "metrics": {
+        "task_pass_rate": 0.5,
+        "soccer_ball_x_m": 1.360667,
+        "slalom_progress_m": -1.0,
+        "red_light_progress_m": 0.810333,
+        "push_final_yaw_deg": 9.223333
+      },
+      "mutable_hashes": {
+        "microduck_rsi/brain_config.json": "b83376219122124f01a2ceb31ccef253364aa20cba1bc4912c94c3de7f22523a"
+      },
+      "notes": "Initial baseline snapshot"
+    },
+    "r1_s1": {
+      "variant_id": "r1_s1",
+      "parent": "baseline",
+      "round": 1,
+      "sample": "s1",
+      "created_at": "2026-12-09T06:18:05Z",
+      "passed": 4,
+      "total": 4,
+      "k": 3,
+      "tasks": {
+        "soccer_goal": true,
+        "obstacle_slalom": true,
+        "red_light_freeze": true,
+        "push_recovery_stand": true
+      },
+      "metrics": {
+        "task_pass_rate": 1.0,
+        "soccer_ball_x_m": 1.360667,
+        "slalom_progress_m": 0.951333,
+        "red_light_progress_m": 1.107667,
+        "push_final_yaw_deg": 9.223333
+      },
+      "mutable_hashes": {
+        "microduck_rsi/brain_config.json": "1ad1141b400e9996fa7347d672e1f9bbe59043c512ccdcc48fee98c975f1b9f5"
+      },
+      "notes": ""
+    },
+    "r2_s1": {
+      "variant_id": "r2_s1",
+      "parent": "r1_s1",
+      "round": 2,
+      "sample": "s1",
+      "created_at": "2026-12-09T06:18:42Z",
+      "passed": 4,
+      "total": 4,
+      "k": 3,
+      "tasks": {
+        "soccer_goal": true,
+        "obstacle_slalom": true,
+        "red_light_freeze": true,
+        "push_recovery_stand": true
+      },
+      "metrics": {
+        "task_pass_rate": 1.0,
+        "soccer_ball_x_m": 1.360667,
+        "slalom_progress_m": 0.951333,
+        "red_light_progress_m": 1.107667,
+        "push_final_yaw_deg": 5.553333
+      },
+      "mutable_hashes": {
+        "microduck_rsi/brain_config.json": "9171df8b244723ca5d5329f5f79ce2b5bf293df5f447b0d42d91924dd1d84931"
+      },
+      "notes": ""
+    }
+  },
+  "history": [
+    {
+      "event": "baseline",
+      "timestamp": "2026-12-09T06:17:19Z",
+      "variant_id": "baseline",
+      "passed": 2,
+      "total": 4,
+      "k": 3,
+      "metrics": {
+        "task_pass_rate": 0.5,
+        "soccer_ball_x_m": 1.360667,
+        "slalom_progress_m": -1.0,
+        "red_light_progress_m": 0.810333,
+        "push_final_yaw_deg": 9.223333
+      },
+      "golden_count": 2
+    },
+    {
+      "event": "gate_round",
+      "timestamp": "2026-12-09T06:18:05Z",
+      "round": 1,
+      "sample": "s1",
+      "variant_id": "r1_s1",
+      "parent": "baseline",
+      "approved": true,
+      "applied": true,
+      "rolled_back": false,
+      "passed": 4,
+      "total": 4,
+      "k": 3,
+      "flaky_tasks": [],
+      "metrics": {
+        "task_pass_rate": 1.0,
+        "soccer_ball_x_m": 1.360667,
+        "slalom_progress_m": 0.951333,
+        "red_light_progress_m": 1.107667,
+        "push_final_yaw_deg": 9.223333
+      },
+      "pareto_notes": [
+        "task_pass_rate: 0.5000 -> 1.0000 (+improved)",
+        "push_final_yaw_deg: 9.2233 -> 9.2233 (=within tol)"
+      ],
+      "changed_files": [
+        "microduck_rsi/brain_config.json"
+      ],
+      "changed_lines": 14,
+      "judge": null,
+      "rejection_reasons": [],
+      "notes": ""
+    },
+    {
+      "event": "gate_round",
+      "timestamp": "2026-12-09T06:18:42Z",
+      "round": 2,
+      "sample": "s1",
+      "variant_id": "r2_s1",
+      "parent": "r1_s1",
+      "approved": true,
+      "applied": true,
+      "rolled_back": false,
+      "passed": 4,
+      "total": 4,
+      "k": 3,
+      "flaky_tasks": [],
+      "metrics": {
+        "task_pass_rate": 1.0,
+        "soccer_ball_x_m": 1.360667,
+        "slalom_progress_m": 0.951333,
+        "red_light_progress_m": 1.107667,
+        "push_final_yaw_deg": 5.553333
+      },
+      "pareto_notes": [
+        "task_pass_rate: 1.0000 -> 1.0000 (=within tol)",
+        "push_final_yaw_deg: 9.2233 -> 5.5533 (+improved)"
+      ],
+      "changed_files": [
+        "microduck_rsi/brain_config.json"
+      ],
+      "changed_lines": 6,
+      "judge": null,
+      "rejection_reasons": [],
+      "notes": ""
+    }
+  ]
+}

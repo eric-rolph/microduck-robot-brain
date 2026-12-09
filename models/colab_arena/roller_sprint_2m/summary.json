@@ -1,0 +1,55 @@
+{
+  "event": "roller-sprint-2m",
+  "folder": "roller_sprint_2m",
+  "task": "Mjlab-RollerSprint2m-MicroDuck",
+  "params": {
+    "speed_reward": 14.5,
+    "upright_reward": 2.4
+  },
+  "hypothesis": "Boost wheel speed_reward (14.5) with upright_reward (2.4) for fast 5/5 roller-skate sprint.",
+  "elapsed_s": 2779.6,
+  "reference_score": {
+    "score_s": 3.132,
+    "finished": 5,
+    "total_seeds": 5,
+    "command_vx": 1.1
+  },
+  "best_checkpoint": "model_500.pt",
+  "best_score": {
+    "score_s": 3.037,
+    "finished": 5,
+    "total_seeds": 5,
+    "command_vx": 0.8,
+    "checkpoint": "model_500.pt"
+  },
+  "all_scores": [
+    {
+      "score_s": 32.78,
+      "finished": 1,
+      "total_seeds": 5,
+      "command_vx": 1.7,
+      "checkpoint": "model_250.pt"
+    },
+    {
+      "score_s": 3.037,
+      "finished": 5,
+      "total_seeds": 5,
+      "command_vx": 0.8,
+      "checkpoint": "model_500.pt"
+    },
+    {
+      "score_s": 40.0,
+      "finished": 0,
+      "total_seeds": 5,
+      "command_vx": 0.7,
+      "checkpoint": "model_750.pt"
+    },
+    {
+      "score_s": 36.69,
+      "finished": 4,
+      "total_seeds": 5,
+      "command_vx": 1.4,
+      "checkpoint": "model_999.pt"
+    }
+  ]
+}
