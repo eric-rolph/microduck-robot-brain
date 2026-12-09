@@ -1,0 +1,11 @@
+{
+  "split": "held_out",
+  "k": 3,
+  "seeds": [101, 202, 303],
+  "tasks": [
+    "soccer_goal",
+    "obstacle_slalom",
+    "red_light_freeze",
+    "push_recovery_stand"
+  ]
+}

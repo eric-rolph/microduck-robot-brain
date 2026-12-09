@@ -1,0 +1,96 @@
+{
+  "elapsed_s": 71.2,
+  "total_attempted": 487,
+  "total_feasible": 478,
+  "total_rejected": 9,
+  "train": {
+    "npz_path": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\data\\universal_reactor\\universal_mocap_train.npz",
+    "bytes": 21676591,
+    "num_clips": 438,
+    "total_frames": 157975,
+    "total_duration_min": 52.66
+  },
+  "held_out_zero_shot": {
+    "npz_path": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\data\\universal_reactor\\universal_mocap_held_out.npz",
+    "bytes": 2038327,
+    "num_clips": 40,
+    "total_frames": 14796,
+    "total_duration_min": 4.93
+  },
+  "categories": {
+    "bn_bow": 15,
+    "bn_bye": 14,
+    "bn_byebye": 14,
+    "bn_call": 2,
+    "bn_dance-long": 1,
+    "bn_dance-short": 1,
+    "bn_dash": 14,
+    "bn_guide": 15,
+    "bn_kick": 1,
+    "bn_punch": 2,
+    "bn_raise-up-both-hands": 10,
+    "bn_raise-up-left-hand": 9,
+    "bn_raise-up-right-hand": 10,
+    "bn_respond": 1,
+    "bn_run": 26,
+    "bn_slash": 2,
+    "bn_walk": 26,
+    "bn_walk-back": 15,
+    "bn_walk-left": 15,
+    "bn_walk-right": 15,
+    "bn_walk-turn-left": 26,
+    "bn_walk-turn-right": 26,
+    "bn_wave-both-hands": 26,
+    "bn_wave-left-hand": 26,
+    "bn_wave-right-hand": 26,
+    "g1_dance": 73,
+    "g1_karate": 67
+  },
+  "rejected_samples": [
+    {
+      "clip_id": "g1_B_AttackKarate_p1",
+      "ok": true,
+      "error": "filtered_infeasible"
+    },
+    {
+      "clip_id": "g1_B_BowKarate_p1",
+      "ok": true,
+      "error": "filtered_infeasible"
+    },
+    {
+      "clip_id": "g1_B_ChopsKarate_p1",
+      "ok": true,
+      "error": "filtered_infeasible"
+    },
+    {
+      "clip_id": "g1_B_Fence1_p1",
+      "ok": true,
+      "error": "filtered_infeasible"
+    },
+    {
+      "clip_id": "g1_B_SpiralDance_p1",
+      "ok": true,
+      "error": "filtered_infeasible"
+    },
+    {
+      "clip_id": "bn_dataset-1_bye_old_001",
+      "ok": true,
+      "error": "filtered_infeasible"
+    },
+    {
+      "clip_id": "bn_dataset-1_dash_normal_001",
+      "ok": false,
+      "error": "ValueError: Clip too short (0.63s)"
+    },
+    {
+      "clip_id": "bn_dataset-1_byebye_not-confident_001",
+      "ok": true,
+      "error": "filtered_infeasible"
+    },
+    {
+      "clip_id": "bn_dataset-2_raise-up-left-hand_normal_039",
+      "ok": true,
+      "error": "filtered_infeasible"
+    }
+  ]
+}

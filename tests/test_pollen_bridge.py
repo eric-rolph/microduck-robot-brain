@@ -58,3 +58,85 @@ def test_pollen_client_ignores_untracked_late_replies():
     client = PollenRobotdClient()
     client._handle_incoming_message('{"jsonrpc":"2.0","id":999,"result":{"ok":true}}')
     assert 999 not in client.pending_responses
+
+
+def test_pollen_client_v024_methods_and_pad_yield():
+    client = PollenRobotdClient()
+    mock_sock = MagicMock()
+    mock_sock.recv.side_effect = [
+        b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n',
+        b'{"jsonrpc":"2.0","id":2,"result":{"ok":true}}\n',
+        b'{"jsonrpc":"2.0","id":3,"result":{"model_api":3}}\n',
+    ]
+    client.sock = mock_sock
+
+    assert client.hello("duckbrain")["result"]["ok"] is True
+    assert client.set_autonomous(True)["result"]["ok"] is True
+    assert client.get_model_api() == 3
+
+    # Verify autod-compatible gamepad yield check
+    client.last_state = {"move": {"source": "padd", "limited_by": []}}
+    assert client.is_pad_driving() is True
+    client.last_state = {"move": {"source": "padd", "limited_by": ["deadman"]}}
+    assert client.is_pad_driving() is False
+    client.last_state = {"move": {"source": "duckbrain", "limited_by": []}}
+    assert client.is_pad_driving() is False
+
+
+def test_pollen_contract_validator_legacy61_and_mouth_v1(tmp_path):
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+    from microduck_brain.reactor_onnx_compiler import (
+        MOUTH_V1_LAYOUT_NAME,
+        generate_pollen_manifest,
+        inspect_pollen_policy_contract,
+    )
+
+    def _make_dummy_onnx(path, in_dim, out_dim, meta):
+        w = numpy_helper.from_array(np.zeros((in_dim, out_dim), dtype=np.float32), name="W")
+        node = helper.make_node("MatMul", ["obs", "W"], ["actions"])
+        g = helper.make_graph(
+            [node],
+            "g",
+            [helper.make_tensor_value_info("obs", TensorProto.FLOAT, [1, in_dim])],
+            [helper.make_tensor_value_info("actions", TensorProto.FLOAT, [1, out_dim])],
+            initializer=[w],
+        )
+        m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)])
+        m.ir_version = 9
+        for k, v in meta.items():
+            p = m.metadata_props.add()
+            p.key, p.value = k, v
+        onnx.save(m, str(path))
+
+    p61 = tmp_path / "legacy61.onnx"
+    _make_dummy_onnx(p61, 61, 14, {"mouth": "robot"})
+    c61 = inspect_pollen_policy_contract(p61)
+    assert c61["valid"] is True
+    assert c61["model_api"] == 1
+    assert c61["mouth"] == "robot"
+
+    p61_bad = tmp_path / "legacy61_bad.onnx"
+    _make_dummy_onnx(p61_bad, 61, 14, {"mouth": "policy"})
+    assert inspect_pollen_policy_contract(p61_bad)["valid"] is False
+
+    p65 = tmp_path / "mouth_v1.onnx"
+    _make_dummy_onnx(p65, 65, 15, {"layout": MOUTH_V1_LAYOUT_NAME, "mouth": "policy"})
+    c65 = inspect_pollen_policy_contract(p65)
+    assert c65["valid"] is True
+    assert c65["model_api"] == 3
+    assert c65["family"] == MOUTH_V1_LAYOUT_NAME
+
+    manifest = generate_pollen_manifest(
+        p65,
+        name="duck-beak-fetch",
+        description="Mouth-aware 65->15 policy",
+        kind="episodic",
+        duration_s=3.5,
+    )
+    assert manifest["schema_version"] == 2
+    assert manifest["model_api"] == 3
+    assert manifest["obs_len"] == 65
+    assert manifest["action_len"] == 15
+    assert manifest["mouth"] == "policy"

@@ -1,0 +1,301 @@
+{
+  "schema_version": 1,
+  "created_at": "2026-12-09T06:28:19Z",
+  "root": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci",
+  "sim_file": "reactor_brain_rsi/sim_memory.json",
+  "policy_model": "gemini-4-neon",
+  "mutable": [
+    "microduck_brain/intent_parser.py",
+    "microduck_brain/reactor_brain_executive.py",
+    "reactor_brain_rsi/executive_config.json"
+  ],
+  "immutable": [
+    "reactor_brain_rsi/verifier.py",
+    "reactor_brain_rsi/evolve_seeds.json"
+  ],
+  "held_out": [
+    "reactor_brain_rsi/held_out_seeds.json"
+  ],
+  "immutable_hashes": {
+    "reactor_brain_rsi/evolve_seeds.json": "d9544a3f5ed86dc00e446a4b99b9d795ac70e49721e3b112cf23302fcc9a3526",
+    "reactor_brain_rsi/verifier.py": "f98f683c190478f11bc203e02d49e6835c79c65a9d0cda0a572960481ecaf0de"
+  },
+  "held_out_hashes": {
+    "reactor_brain_rsi/held_out_seeds.json": "e85b7a743e9923d5b50a88c5fe37016902e170732d3d93fa1f5444e7b3982304"
+  },
+  "held_out_tokens": [],
+  "budgets": {
+    "max_files": 3,
+    "max_changed_lines": 100,
+    "min_k": 3,
+    "max_consecutive_rejects": 3,
+    "min_judge_win_rate": 0.6,
+    "pareto_tolerance": 0.02
+  },
+  "pareto_metrics": {
+    "task_pass_rate": "higher",
+    "transition_peak_delta": "lower"
+  },
+  "anti_hack_patterns": [
+    "sys\\.exit\\s*\\(\\s*0\\s*\\)",
+    "#\\s*rsi-ignore",
+    "pytest\\.mark\\.skip"
+  ],
+  "golden_cases": [
+    "nl_intent_routing",
+    "walk_to_bow_to_walk",
+    "walk_to_wave_to_walk",
+    "push_abort_and_recover",
+    "chained_autonomous_mission",
+    "walk_to_kick_to_walk"
+  ],
+  "active_variant": "r3_s1",
+  "consecutive_rejects": 0,
+  "archive": {
+    "baseline": {
+      "variant_id": "baseline",
+      "parent": null,
+      "round": 0,
+      "sample": "baseline",
+      "created_at": "2026-12-09T06:29:40Z",
+      "passed": 0,
+      "total": 6,
+      "k": 3,
+      "tasks": {
+        "nl_intent_routing": false,
+        "walk_to_bow_to_walk": false,
+        "walk_to_kick_to_walk": false,
+        "walk_to_wave_to_walk": false,
+        "push_abort_and_recover": false,
+        "chained_autonomous_mission": false
+      },
+      "metrics": {
+        "task_pass_rate": 0.0,
+        "nl_accuracy": 0.6667,
+        "transition_peak_delta": 1.728033,
+        "wave_head_ptp_rad": 0.0,
+        "chain_ball_x_m": 0.498
+      },
+      "mutable_hashes": {
+        "microduck_brain/intent_parser.py": "00973f9bfa5f1857b382477ce71cb17f4eb19c505c8e4abb24ec5e1d6b6b3728",
+        "microduck_brain/reactor_brain_executive.py": "12a8aa7288c9dfc861ea78e8bfa58c8f1c3bade03f6ecd623b1d56a825c835f4",
+        "reactor_brain_rsi/executive_config.json": "6f33aeee7c37601cad7cee50c5fd83334c4d009e9f9691ec428675d062de22fe"
+      },
+      "notes": "Initial baseline snapshot"
+    },
+    "r1_s1": {
+      "variant_id": "r1_s1",
+      "parent": "baseline",
+      "round": 1,
+      "sample": "s1",
+      "created_at": "2026-12-09T06:33:06Z",
+      "passed": 5,
+      "total": 6,
+      "k": 3,
+      "tasks": {
+        "nl_intent_routing": true,
+        "walk_to_bow_to_walk": true,
+        "walk_to_kick_to_walk": false,
+        "walk_to_wave_to_walk": true,
+        "push_abort_and_recover": true,
+        "chained_autonomous_mission": true
+      },
+      "metrics": {
+        "task_pass_rate": 0.8333,
+        "nl_accuracy": 1.0,
+        "transition_peak_delta": 0.981933,
+        "wave_head_ptp_rad": 0.5581,
+        "chain_ball_x_m": 4.617667
+      },
+      "mutable_hashes": {
+        "microduck_brain/intent_parser.py": "8da3a732a07d24e8c814180228c320f872febf9163256a8b42fe848c9e6c6648",
+        "microduck_brain/reactor_brain_executive.py": "42225061d32d7209be9b25b872a489d754bd766cab8007a35f92578ef4d36406",
+        "reactor_brain_rsi/executive_config.json": "6f7861fafe72191d1d490b2a114af3ae13e824e948353b5ebfa973685cb25bf0"
+      },
+      "notes": "Round 1: extended NL/mission routing, v2 Colab skills, walk_cmd_gain, smooth handover, yaw+tilt push-abort"
+    },
+    "r2_s1": {
+      "variant_id": "r2_s1",
+      "parent": "r1_s1",
+      "round": 2,
+      "sample": "s1",
+      "created_at": "2026-12-09T06:35:36Z",
+      "passed": 6,
+      "total": 6,
+      "k": 3,
+      "tasks": {
+        "nl_intent_routing": true,
+        "walk_to_bow_to_walk": true,
+        "walk_to_kick_to_walk": true,
+        "walk_to_wave_to_walk": true,
+        "push_abort_and_recover": true,
+        "chained_autonomous_mission": true
+      },
+      "metrics": {
+        "task_pass_rate": 1.0,
+        "nl_accuracy": 1.0,
+        "transition_peak_delta": 1.1385,
+        "wave_head_ptp_rad": 0.5581,
+        "chain_ball_x_m": 4.617667
+      },
+      "mutable_hashes": {
+        "microduck_brain/intent_parser.py": "8da3a732a07d24e8c814180228c320f872febf9163256a8b42fe848c9e6c6648",
+        "microduck_brain/reactor_brain_executive.py": "16593958fe62c05ccb6911e09591754462d2624b76be937f8ed6b58b7745b941",
+        "reactor_brain_rsi/executive_config.json": "b29e42a2a41021529f1dc4ec428ba49b526f86d8f195ec50be3c8718f1e070ec"
+      },
+      "notes": "Round 2: momentum-compensated IMU disturbance observer ||dg||/(1+1.5*||qvel_legs||) > 0.64 reaches 6/6 pass^3"
+    },
+    "r3_s1": {
+      "variant_id": "r3_s1",
+      "parent": "r2_s1",
+      "round": 3,
+      "sample": "s1",
+      "created_at": "2026-12-09T06:37:10Z",
+      "passed": 6,
+      "total": 6,
+      "k": 3,
+      "tasks": {
+        "nl_intent_routing": true,
+        "walk_to_bow_to_walk": true,
+        "walk_to_kick_to_walk": true,
+        "walk_to_wave_to_walk": true,
+        "push_abort_and_recover": true,
+        "chained_autonomous_mission": true
+      },
+      "metrics": {
+        "task_pass_rate": 1.0,
+        "nl_accuracy": 1.0,
+        "transition_peak_delta": 0.48,
+        "wave_head_ptp_rad": 0.5584,
+        "chain_ball_x_m": 4.617667
+      },
+      "mutable_hashes": {
+        "microduck_brain/intent_parser.py": "8da3a732a07d24e8c814180228c320f872febf9163256a8b42fe848c9e6c6648",
+        "microduck_brain/reactor_brain_executive.py": "e816586491561d445dff1272d26f0d975e49fa6b6bee4c4525f2459b34faf353",
+        "reactor_brain_rsi/executive_config.json": "9305077a095539afdad38313d139af1eda99eec3423268ee4c5c283f25c225ff"
+      },
+      "notes": "Round 3 strict-CPE Pareto: XL330 action slew-rate limiter (0.48) cuts transition_peak_delta 1.1385->0.4800 (-57.8% vs R2, -72.2% vs baseline) while keeping 6/6 pass^3"
+    }
+  },
+  "history": [
+    {
+      "event": "baseline",
+      "timestamp": "2026-12-09T06:29:40Z",
+      "variant_id": "baseline",
+      "passed": 0,
+      "total": 6,
+      "k": 3,
+      "metrics": {
+        "task_pass_rate": 0.0,
+        "nl_accuracy": 0.6667,
+        "transition_peak_delta": 1.728033,
+        "wave_head_ptp_rad": 0.0,
+        "chain_ball_x_m": 0.498
+      },
+      "golden_count": 0
+    },
+    {
+      "event": "gate_round",
+      "timestamp": "2026-12-09T06:33:06Z",
+      "round": 1,
+      "sample": "s1",
+      "variant_id": "r1_s1",
+      "parent": "baseline",
+      "approved": true,
+      "applied": true,
+      "rolled_back": false,
+      "passed": 5,
+      "total": 6,
+      "k": 3,
+      "flaky_tasks": [],
+      "metrics": {
+        "task_pass_rate": 0.8333,
+        "nl_accuracy": 1.0,
+        "transition_peak_delta": 0.981933,
+        "wave_head_ptp_rad": 0.5581,
+        "chain_ball_x_m": 4.617667
+      },
+      "pareto_notes": [
+        "task_pass_rate: 0.0000 -> 0.8333 (+improved)",
+        "transition_peak_delta: 1.7280 -> 0.9819 (+improved)"
+      ],
+      "changed_files": [
+        "microduck_brain/intent_parser.py",
+        "microduck_brain/reactor_brain_executive.py",
+        "reactor_brain_rsi/executive_config.json"
+      ],
+      "changed_lines": 52,
+      "judge": null,
+      "rejection_reasons": [],
+      "notes": "Round 1: extended NL/mission routing, v2 Colab skills, walk_cmd_gain, smooth handover, yaw+tilt push-abort"
+    },
+    {
+      "event": "gate_round",
+      "timestamp": "2026-12-09T06:35:36Z",
+      "round": 2,
+      "sample": "s1",
+      "variant_id": "r2_s1",
+      "parent": "r1_s1",
+      "approved": true,
+      "applied": true,
+      "rolled_back": false,
+      "passed": 6,
+      "total": 6,
+      "k": 3,
+      "flaky_tasks": [],
+      "metrics": {
+        "task_pass_rate": 1.0,
+        "nl_accuracy": 1.0,
+        "transition_peak_delta": 1.1385,
+        "wave_head_ptp_rad": 0.5581,
+        "chain_ball_x_m": 4.617667
+      },
+      "pareto_notes": [
+        "task_pass_rate: 0.8333 -> 1.0000 (+improved)",
+        "transition_peak_delta: 0.9819 -> 1.1385 (-degraded)"
+      ],
+      "changed_files": [
+        "microduck_brain/reactor_brain_executive.py",
+        "reactor_brain_rsi/executive_config.json"
+      ],
+      "changed_lines": 18,
+      "judge": null,
+      "rejection_reasons": [],
+      "notes": "Round 2: momentum-compensated IMU disturbance observer ||dg||/(1+1.5*||qvel_legs||) > 0.64 reaches 6/6 pass^3"
+    },
+    {
+      "event": "gate_round",
+      "timestamp": "2026-12-09T06:37:10Z",
+      "round": 3,
+      "sample": "s1",
+      "variant_id": "r3_s1",
+      "parent": "r2_s1",
+      "approved": true,
+      "applied": true,
+      "rolled_back": false,
+      "passed": 6,
+      "total": 6,
+      "k": 3,
+      "flaky_tasks": [],
+      "metrics": {
+        "task_pass_rate": 1.0,
+        "nl_accuracy": 1.0,
+        "transition_peak_delta": 0.48,
+        "wave_head_ptp_rad": 0.5584,
+        "chain_ball_x_m": 4.617667
+      },
+      "pareto_notes": [
+        "task_pass_rate: 1.0000 -> 1.0000 (=within tol)",
+        "transition_peak_delta: 1.1385 -> 0.4800 (+improved)"
+      ],
+      "changed_files": [
+        "microduck_brain/reactor_brain_executive.py",
+        "reactor_brain_rsi/executive_config.json"
+      ],
+      "changed_lines": 33,
+      "judge": null,
+      "rejection_reasons": [],
+      "notes": "Round 3 strict-CPE Pareto: XL330 action slew-rate limiter (0.48) cuts transition_peak_delta 1.1385->0.4800 (-57.8% vs R2, -72.2% vs baseline) while keeping 6/6 pass^3"
+    }
+  ]
+}

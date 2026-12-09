@@ -1,0 +1,58 @@
+{
+  "event": "sock-heist-6m",
+  "folder": "sock_heist_6m",
+  "task": "Mjlab-SockHeist6m-MicroDuck",
+  "params": {
+    "forward_reward": 4.2,
+    "progress_reward": 14.5,
+    "freeze_reward": 5.0,
+    "upright_reward": 2.3,
+    "step_reward": 5.0
+  },
+  "hypothesis": "Aggressive sprint+progress (4.2/14.5) paired with crisp freeze_reward (5.0) to beat Pollen 16.982s 6m reference.",
+  "elapsed_s": 2638.5,
+  "reference_score": {
+    "score_s": 16.982,
+    "finished": 5,
+    "total_seeds": 5,
+    "command_vx": 1.2
+  },
+  "best_checkpoint": "model_999.pt",
+  "best_score": {
+    "score_s": 10.105,
+    "finished": 5,
+    "total_seeds": 5,
+    "command_vx": 1.2,
+    "checkpoint": "model_999.pt"
+  },
+  "all_scores": [
+    {
+      "score_s": 16.747,
+      "finished": 5,
+      "total_seeds": 5,
+      "command_vx": 1.15,
+      "checkpoint": "model_250.pt"
+    },
+    {
+      "score_s": 13.26,
+      "finished": 5,
+      "total_seeds": 5,
+      "command_vx": 1.2,
+      "checkpoint": "model_500.pt"
+    },
+    {
+      "score_s": 10.638,
+      "finished": 5,
+      "total_seeds": 5,
+      "command_vx": 1.2,
+      "checkpoint": "model_750.pt"
+    },
+    {
+      "score_s": 10.105,
+      "finished": 5,
+      "total_seeds": 5,
+      "command_vx": 1.2,
+      "checkpoint": "model_999.pt"
+    }
+  ]
+}

@@ -1,0 +1,199 @@
+"""Universal Multi-Motion ReActor Runtime Player (`universal_reactor.onnx`: 98-D -> 14-D).
+
+Executes ANY of the 478+ retargeted human mocap clips — OR any brand-new unseen `.bvh` file
+zero-shot — on Microduck 14-DOF BAM M6 hardware / MuJoCo physics using ONE single ONNX policy!
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import onnx
+import onnxruntime as ort
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_UNIVERSAL_ONNX: Path = ROOT / "models" / "universal_reactor" / "v1" / "universal_reactor_v1.onnx"
+DEFAULT_TRAIN_BANK: Path = ROOT / "data" / "universal_reactor" / "universal_mocap_train.npz"
+DEFAULT_HELD_OUT_BANK: Path = ROOT / "data" / "universal_reactor" / "universal_mocap_held_out.npz"
+
+
+@dataclass
+class MotionClipTrajectory:
+    """Single 50 Hz retargeted reference clip ready for UniversalReactorPlayer."""
+
+    clip_id: str
+    category: str
+    qpos: np.ndarray  # (N, 21)
+    qvel_j: np.ndarray  # (N, 14)
+    grav_ref: np.ndarray  # (N, 3)
+    foot_z_ref: np.ndarray  # (N, 2)
+    root_vel_local: np.ndarray  # (N, 3)
+
+    @property
+    def num_frames(self) -> int:
+        return int(len(self.qpos))
+
+    @property
+    def duration_s(self) -> float:
+        return float(len(self.qpos)) * 0.02
+
+
+class MotionBankIndex:
+    """Fast memory-mapped index over `universal_mocap_*.npz` banks."""
+
+    def __init__(self, npz_path: Path | str) -> None:
+        self.npz_path = Path(npz_path)
+        raw = np.load(self.npz_path, allow_pickle=False)
+        self._qpos = raw["qpos"].astype(np.float32)
+        self._qvel_j = raw["qvel_j"].astype(np.float32)
+        self._grav = raw["grav_ref"].astype(np.float32)
+        self._foot_z = raw["foot_z_ref"].astype(np.float32)
+        self._rvel = raw["root_vel_local"].astype(np.float32)
+        self._offsets = raw["clip_offsets"].astype(np.int64)
+        self.clip_ids: list[str] = [str(x) for x in raw["clip_ids"].tolist()]
+        self.categories: list[str] = [str(x) for x in raw["categories"].tolist()]
+        self._id_to_idx = {cid: i for i, cid in enumerate(self.clip_ids)}
+
+    def __len__(self) -> int:
+        return len(self.clip_ids)
+
+    def get_clip(self, clip_id_or_idx: str | int) -> MotionClipTrajectory:
+        idx = clip_id_or_idx if isinstance(clip_id_or_idx, int) else self._id_to_idx[clip_id_or_idx]
+        s, e = int(self._offsets[idx]), int(self._offsets[idx + 1])
+        return MotionClipTrajectory(
+            clip_id=self.clip_ids[idx],
+            category=self.categories[idx],
+            qpos=self._qpos[s:e],
+            qvel_j=self._qvel_j[s:e],
+            grav_ref=self._grav[s:e],
+            foot_z_ref=self._foot_z[s:e],
+            root_vel_local=self._rvel[s:e],
+        )
+
+    def list_by_category(self, category: str) -> list[str]:
+        return [cid for cid, cat in zip(self.clip_ids, self.categories) if cat == category]
+
+
+class UniversalReactorPlayer:
+    """Closed-loop 50 Hz Universal Multi-Motion ReActor controller (`98-D -> 14-D`)."""
+
+    def __init__(self, onnx_path: Path | str = DEFAULT_UNIVERSAL_ONNX) -> None:
+        self.onnx_path = Path(onnx_path)
+        if not self.onnx_path.is_file():
+            raise FileNotFoundError(f"Universal ReActor ONNX not found: {self.onnx_path}")
+
+        m = onnx.load(str(self.onnx_path))
+        meta = {p.key: p.value for p in m.metadata_props}
+        self.action_scale = float(meta.get("action_scale", "1.0"))
+        self.lookahead_steps = tuple(int(x) for x in meta.get("lookahead_steps", "1,5,12").split(","))
+        self.default_pose = np.array(
+            [float(x) for x in meta["default_joint_pos"].split(",")],
+            dtype=np.float32,
+        )
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        self._sess = ort.InferenceSession(str(self.onnx_path), opts, providers=["CPUExecutionProvider"])
+        self._in_name = self._sess.get_inputs()[0].name
+        self._clip: MotionClipTrajectory | None = None
+        self._cursor: int = 0
+        self._last_action = np.zeros(14, dtype=np.float32)
+
+    def start(self, clip: MotionClipTrajectory, start_frame: int = 0, last_action: np.ndarray | None = None) -> None:
+        self._clip = clip
+        self._cursor = max(0, min(int(start_frame), clip.num_frames - 1))
+        self._last_action = (
+            np.asarray(last_action, dtype=np.float32).reshape(14).copy()
+            if last_action is not None
+            else np.zeros(14, dtype=np.float32)
+        )
+
+    @property
+    def clip(self) -> MotionClipTrajectory:
+        assert self._clip is not None, "Call start(clip) before stepping."
+        return self._clip
+
+    @property
+    def cursor(self) -> int:
+        return self._cursor
+
+    def build_obs(
+        self,
+        gyro: np.ndarray,
+        grav: np.ndarray,
+        qpos_14: np.ndarray,
+        prev_qvel_14: np.ndarray,
+    ) -> np.ndarray:
+        """Assemble exact 98-D actor observation matching UniversalReactorEnv."""
+        clip = self.clip
+        q_curr = np.asarray(qpos_14, dtype=np.float32).reshape(14)
+        q_rel = q_curr - self.default_pose
+        N = clip.num_frames
+        look = [clip.qpos[min(self._cursor + dh, N - 1), 7:21] - q_curr for dh in self.lookahead_steps]
+        idx1 = min(self._cursor + 1, N - 1)
+        return np.concatenate([
+            np.asarray(gyro, dtype=np.float32).reshape(3),
+            np.asarray(grav, dtype=np.float32).reshape(3),
+            q_rel,
+            np.asarray(prev_qvel_14, dtype=np.float32).reshape(14),
+            self._last_action,
+            *look,
+            clip.grav_ref[idx1],
+            clip.root_vel_local[idx1],
+            clip.foot_z_ref[idx1],
+        ]).astype(np.float32)
+
+    def step(
+        self,
+        gyro: np.ndarray,
+        grav: np.ndarray,
+        qpos_14: np.ndarray,
+        prev_qvel_14: np.ndarray,
+        *,
+        max_action_slew: float = 0.0,
+    ) -> tuple[bool, np.ndarray, np.ndarray]:
+        """Compute one 50 Hz closed-loop step -> (done, target_q_14, raw_action_14)."""
+        obs = self.build_obs(gyro, grav, qpos_14, prev_qvel_14)
+        act = np.asarray(self._sess.run(None, {self._in_name: obs[None, :]})[0][0][:14], dtype=np.float32)
+        if max_action_slew > 0.0:
+            act = self._last_action + np.clip(act - self._last_action, -max_action_slew, max_action_slew)
+        self._last_action = act.copy()
+        target_q = (self.default_pose + self.action_scale * act).astype(np.float64)
+        self._cursor += 1
+        done = self._cursor >= self.clip.num_frames - 1
+        return done, target_q, act
+
+    @staticmethod
+    def retarget_bvh_zero_shot(bvh_path: Path | str, *, max_dur_s: float = 8.0) -> MotionClipTrajectory:
+        """Retarget ANY arbitrary unseen .bvh file on the fly for zero-shot Universal ReActor playback."""
+        import sys
+
+        rf = str(ROOT / "reactor_factory")
+        if rf not in sys.path:
+            sys.path.insert(0, rf)
+        from bvh_batch_retarget import retarget_single_bvh_worker
+
+        p = Path(bvh_path)
+        r = retarget_single_bvh_worker({
+            "clip_id": f"zeroshot_{p.stem}",
+            "bvh_path": str(p),
+            "start_s": 0.0,
+            "max_dur_s": max_dur_s,
+            "category": "zero_shot_bvh",
+            "source_set": "user_bvh",
+        })
+        if not r["ok"]:
+            raise RuntimeError(f"Failed to retarget {p}: {r.get('error')}")
+        return MotionClipTrajectory(
+            clip_id=r["clip_id"],
+            category=r["category"],
+            qpos=r["qpos"],
+            qvel_j=r["qvel_j"],
+            grav_ref=r["grav_ref"],
+            foot_z_ref=r["foot_z_ref"],
+            root_vel_local=r["root_vel_local"],
+        )

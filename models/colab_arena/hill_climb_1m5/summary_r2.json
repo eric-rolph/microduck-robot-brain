@@ -1,0 +1,55 @@
+{
+  "event": "hill-climb-1m5",
+  "round": 2,
+  "gpu": "RTX 5090 (local WSL2)",
+  "params": {
+    "forward_reward": 3.2,
+    "upright_reward": 2.6,
+    "step_reward": 3.5,
+    "max_slope_deg": 11.0
+  },
+  "elapsed_s": 6120.1,
+  "reference_score": {
+    "score_s": 5.87,
+    "finished": 5,
+    "total_seeds": 5
+  },
+  "best_score": {
+    "score_s": 14.498,
+    "finished": 4,
+    "total_seeds": 5,
+    "command_vx": 1.0,
+    "checkpoint": "model_1249.pt"
+  },
+  "beat_reference": false,
+  "all_scores": [
+    {
+      "score_s": 15.209,
+      "finished": 4,
+      "total_seeds": 5,
+      "command_vx": 0.85,
+      "checkpoint": "model_500.pt"
+    },
+    {
+      "score_s": 14.611,
+      "finished": 4,
+      "total_seeds": 5,
+      "command_vx": 0.9,
+      "checkpoint": "model_750.pt"
+    },
+    {
+      "score_s": 37.405,
+      "finished": 2,
+      "total_seeds": 5,
+      "command_vx": 0.65,
+      "checkpoint": "model_1000.pt"
+    },
+    {
+      "score_s": 14.498,
+      "finished": 4,
+      "total_seeds": 5,
+      "command_vx": 1.0,
+      "checkpoint": "model_1249.pt"
+    }
+  ]
+}

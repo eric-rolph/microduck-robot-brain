@@ -243,16 +243,66 @@ class PollenRobotdClient:
                 self.sock.settimeout(None)
         return None
 
-    def subscribe_state(self, callback: Callable[[dict[str, Any]], None]) -> bool:
-        """Subscribes to 50 Hz robot.state telemetry stream."""
+    def subscribe_state(
+        self,
+        callback: Callable[[dict[str, Any]], None],
+        hz: Optional[int] = None,
+    ) -> bool:
+        """Subscribes to robot.state telemetry stream (default 50 Hz; daemon-v0.24+ accepts optional hz)."""
         self.state_callback = callback
-        resp = self.send_request("robot.subscribe")
+        params = {"hz": int(hz)} if hz is not None else None
+        resp = self.send_request("robot.subscribe", params)
         if resp is None or "error" in resp:
             return False
         result = resp.get("result")
         if isinstance(result, dict):
             return bool(result.get("subscribed", True))
         return bool(result) if result is not None else True
+
+    def hello(self, client_name: str = "duckbrain") -> Optional[dict[str, Any]]:
+        """Identifies this client to robotd (v0.24+) so move.source tracks ownership."""
+        return self.send_request("hello", {"client": client_name})
+
+    def enable(self, on: bool = True) -> Optional[dict[str, Any]]:
+        """Enables or disables motor policy execution (robot.enable)."""
+        return self.send_request("robot.enable", {"on": bool(on)})
+
+    def set_autonomous(self, active: bool) -> Optional[dict[str, Any]]:
+        """Toggles robotd autonomous switch (robot.autonomous)."""
+        return self.send_request("robot.autonomous", {"active": bool(active)})
+
+    def laser_track(self, active: bool) -> Optional[dict[str, Any]]:
+        """Toggles onboard laser-dot chasing mode (robot.laserTrack)."""
+        return self.send_request("robot.laserTrack", {"active": bool(active)})
+
+    def soccer(self, active: bool) -> Optional[dict[str, Any]]:
+        """Toggles autonomous ball-play/soccer mode (robot.soccer)."""
+        return self.send_request("robot.soccer", {"active": bool(active)})
+
+    def get_health(self) -> Optional[dict[str, Any]]:
+        """Queries robotd health diagnostics (robot.health)."""
+        return self.send_request("robot.health")
+
+    def get_model_api(self) -> Optional[int]:
+        """Queries the daemon's supported policy model_api version (1=61/14, 2=LSTM, 3=mouth-v1 65/15)."""
+        resp = self.send_request("robot.modelApi")
+        if resp and "result" in resp:
+            res = resp["result"]
+            if isinstance(res, dict) and "model_api" in res:
+                return int(res["model_api"])
+            if isinstance(res, int):
+                return res
+        return None
+
+    def is_pad_driving(self) -> bool:
+        """Returns True if a human gamepad (padd) currently owns robot.move (v0.24 autod yield rule)."""
+        move = self.last_state.get("move")
+        if not isinstance(move, dict):
+            return False
+        if move.get("source") != "padd":
+            return False
+        limited_by = move.get("limited_by") or []
+        return "deadman" not in limited_by
 
     def move(self, vx: float, vy: float, vyaw: float) -> bool:
         """Continuous body velocity twist in m/s and rad/s."""

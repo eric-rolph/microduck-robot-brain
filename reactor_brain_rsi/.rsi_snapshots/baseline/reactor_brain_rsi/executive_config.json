@@ -1,0 +1,15 @@
+{
+  "walk_brake_ticks": 0,
+  "blend_entry_frames": 0,
+  "entry_ramp_frames": 0,
+  "exit_ramp_frames": 0,
+  "exit_settle_ticks": 0,
+  "enable_handover_state": false,
+  "enable_push_abort": false,
+  "abort_tilt_gz": -0.70,
+  "abort_gyro_rad_s": 3.5,
+  "recover_stable_ticks": 25,
+  "max_retries": 2,
+  "use_v2_colab_skills": false,
+  "use_extended_aliases": false
+}

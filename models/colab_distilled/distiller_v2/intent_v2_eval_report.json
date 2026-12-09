@@ -1,0 +1,150 @@
+{
+  "teacher": "unsloth/Qwen4-35B-A3B-GGUF (UD-IQ3_S)",
+  "student": "Qwen/Qwen3-0.6B",
+  "dataset_size": 1852,
+  "held_out_synthetic": {
+    "suite": "Held-Out Synthetic (v2)",
+    "n": 140,
+    "student_valid_json_pct": 100.0,
+    "student_action_acc_pct": 95.7,
+    "student_exact_acc_pct": 94.3,
+    "student_stop_recall_pct": 92.6,
+    "fallback_action_acc_pct": 61.4,
+    "fallback_exact_acc_pct": 37.9,
+    "fallback_stop_recall_pct": 74.1,
+    "student_gpu_mean_ms": 811.1,
+    "sample_misses": [
+      {
+        "text": "I need you at the desk immediately.",
+        "gold": {
+          "action": "GO_TO",
+          "target": "desk",
+          "urgency": "HIGH"
+        },
+        "student": {
+          "action": "STOP",
+          "target": null,
+          "urgency": "HIGH"
+        }
+      },
+      {
+        "text": "Get the remote control fast, the meeting's starting.",
+        "gold": {
+          "action": "FETCH",
+          "target": "remote",
+          "urgency": "HIGH"
+        },
+        "student": {
+          "action": "FETCH",
+          "target": "remote control",
+          "urgency": "HIGH"
+        }
+      },
+      {
+        "text": "I need to call my dentist and reschedule for next month.",
+        "gold": {
+          "action": "STOP",
+          "target": null,
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "SKILL",
+          "target": "call",
+          "urgency": "MEDIUM"
+        }
+      },
+      {
+        "text": "We should probably go to that new ramen place this Friday.",
+        "gold": {
+          "action": "STOP",
+          "target": null,
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "GO_TO",
+          "target": "ranch",
+          "urgency": "MEDIUM"
+        }
+      },
+      {
+        "text": "Get that pen for me when you have time.",
+        "gold": {
+          "action": "FETCH",
+          "target": "pen",
+          "urgency": "LOW"
+        },
+        "student": {
+          "action": "FETCH",
+          "target": "pen",
+          "urgency": "MEDIUM"
+        }
+      },
+      {
+        "text": "Retrieve the coin from the floor for me.",
+        "gold": {
+          "action": "SKILL",
+          "target": "ground_pick",
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "FETCH",
+          "target": "coin",
+          "urgency": "MEDIUM"
+        }
+      },
+      {
+        "text": "Grab the sock off the ground, ASAP please.",
+        "gold": {
+          "action": "SKILL",
+          "target": "ground_pick",
+          "urgency": "HIGH"
+        },
+        "student": {
+          "action": "FETCH",
+          "target": "sock",
+          "urgency": "HIGH"
+        }
+      },
+      {
+        "text": "Do your best duck impression for us.",
+        "gold": {
+          "action": "QUACK",
+          "target": "quack",
+          "urgency": "LOW"
+        },
+        "student": {
+          "action": "SKILL",
+          "target": "call",
+          "urgency": "MEDIUM"
+        }
+      }
+    ]
+  },
+  "hard_adversarial": {
+    "suite": "Hard Adversarial (v2)",
+    "n": 20,
+    "student_valid_json_pct": 100.0,
+    "student_action_acc_pct": 95.0,
+    "student_exact_acc_pct": 95.0,
+    "student_stop_recall_pct": 100.0,
+    "fallback_action_acc_pct": 55.0,
+    "fallback_exact_acc_pct": 35.0,
+    "fallback_stop_recall_pct": 80.0,
+    "student_gpu_mean_ms": 818.8,
+    "sample_misses": [
+      {
+        "text": "you look tired buddy take a break",
+        "gold": {
+          "action": "SIT",
+          "target": null,
+          "urgency": "LOW"
+        },
+        "student": {
+          "action": "SKILL",
+          "target": "call",
+          "urgency": "MEDIUM"
+        }
+      }
+    ]
+  }
+}

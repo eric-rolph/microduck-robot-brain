@@ -73,6 +73,153 @@ OFFICIAL_JOINT_NAMES = (
     "right_ankle",
 )
 
+# Pollen Robotics Dec 2026 production CAD ("mouth-v1", daemon-v0.24+ / model_api=3):
+# 15 servo joints with actuated mouth inserted at index 9 -> 65-D obs, 15-D action.
+MOUTH_V1_LAYOUT_NAME = "mouth-v1"
+MOUTH_OWNER_KEY = "mouth"
+MOUTH_OWNERS = ("robot", "policy")
+DEFAULT_MOUTH_OWNER = "robot"
+MOUTH_CLOSED_RAD = -0.0872664626   # -5 deg (daemon idle squeeze)
+MOUTH_OPEN_RAD = 0.5235987756      # +30 deg
+MOUTH_HOME_RAD = 0.0
+
+MOUTH_V1_JOINT_NAMES = (
+    "left_hip_yaw",
+    "left_hip_roll",
+    "left_hip_pitch",
+    "left_knee",
+    "left_ankle",
+    "neck_pitch",
+    "head_pitch",
+    "head_yaw",
+    "head_roll",
+    "mouth",
+    "right_hip_yaw",
+    "right_hip_roll",
+    "right_hip_pitch",
+    "right_knee",
+    "right_ankle",
+)
+
+MOUTH_V1_DEFAULT_POSE = np.array(
+    [
+        0.0,
+        -0.0872665,
+        -0.457924,
+        -0.004940,
+        0.452984,
+        0.3490659,
+        0.3490659,
+        0.0,
+        0.0,
+        0.0,  # mouth HOME
+        0.0,
+        0.0872665,
+        0.457924,
+        0.004940,
+        -0.452984,
+    ],
+    dtype=np.float32,
+)
+
+
+def inspect_pollen_policy_contract(onnx_path: str | Path) -> dict[str, Any]:
+    """Validate an ONNX policy against Pollen daemon-v0.24+ policy contracts.
+
+    Supports both official families:
+      * Legacy 61 -> 14 (model_api=1): mouth MUST be 'robot' (or omitted).
+      * Production mouth-v1 65 -> 15 (model_api=3): mouth may be 'robot' or 'policy'.
+    """
+    path = Path(onnx_path)
+    model = onnx.load(str(path), load_external_data=False)
+    meta = {p.key: p.value for p in model.metadata_props}
+    in_dims = [d.dim_value for d in model.graph.input[0].type.tensor_type.shape.dim]
+    out_dims = [d.dim_value for d in model.graph.output[0].type.tensor_type.shape.dim]
+    obs_len = int(in_dims[-1]) if in_dims else 0
+    action_len = int(out_dims[-1]) if out_dims else 0
+
+    mouth_owner = meta.get(MOUTH_OWNER_KEY, DEFAULT_MOUTH_OWNER)
+    layout_name = meta.get("layout", "")
+    errors: list[str] = []
+
+    if (obs_len, action_len) == (61, 14):
+        family = "legacy61"
+        model_api = 1
+        if mouth_owner != "robot":
+            errors.append(f"legacy 61/14 policy cannot declare mouth={mouth_owner!r} (must be 'robot')")
+        if layout_name and layout_name == MOUTH_V1_LAYOUT_NAME:
+            errors.append("legacy 61/14 policy cannot declare layout='mouth-v1'")
+    elif (obs_len, action_len) == (65, 15):
+        family = MOUTH_V1_LAYOUT_NAME
+        model_api = 3
+        if mouth_owner not in MOUTH_OWNERS:
+            errors.append(f"invalid mouth owner {mouth_owner!r}; expected one of {MOUTH_OWNERS}")
+        if layout_name and layout_name != MOUTH_V1_LAYOUT_NAME:
+            errors.append(f"unexpected layout {layout_name!r} for 65/15 policy (expected 'mouth-v1')")
+    else:
+        family = "unsupported"
+        model_api = 0
+        errors.append(f"unsupported tensor contract ({obs_len} -> {action_len}); expected 61->14 or 65->15")
+
+    return {
+        "path": str(path),
+        "family": family,
+        "obs_len": obs_len,
+        "action_len": action_len,
+        "model_api": model_api,
+        "layout": layout_name or family,
+        "mouth": mouth_owner,
+        "ir_version": int(model.ir_version),
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "metadata": meta,
+    }
+
+
+def generate_pollen_manifest(
+    onnx_path: str | Path,
+    *,
+    name: str,
+    description: str,
+    kind: str = "episodic",
+    duration_s: float | None = None,
+    entry_pose: str = "standing",
+    slot: str | None = None,
+    training: dict[str, Any] | None = None,
+    eval_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate a Pollen Robotics Schema 2 manifest.json for robotctl policy add/load."""
+    contract = inspect_pollen_policy_contract(onnx_path)
+    if not contract["valid"]:
+        raise ValueError(f"Policy failed contract validation: {contract['errors']}")
+
+    manifest: dict[str, Any] = {
+        "schema_version": 2,
+        "model_api": contract["model_api"],
+        "obs_len": contract["obs_len"],
+        "action_len": contract["action_len"],
+        "mouth": contract["mouth"],
+        "robot": {
+            "model": "microduck",
+            "hw_rev": 1,
+            "servos": "xl330",
+            "control_hz": 50,
+        },
+        "name": name,
+        "kind": kind,
+        "entry_pose": entry_pose,
+        "description": description,
+    }
+    if duration_s is not None:
+        manifest["duration_s"] = round(float(duration_s), 3)
+    if slot is not None:
+        manifest["slot"] = slot
+    if training is not None:
+        manifest["training"] = training
+    if eval_summary is not None:
+        manifest["eval"] = eval_summary
+    return manifest
+
 
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -523,6 +670,7 @@ def compile_self_contained_pollen61_onnx(
         "schema": "microduck-pollen61-self-contained-v1",
         "skill_name": skill_name,
         "contract": "official61",
+        "mouth": DEFAULT_MOUTH_OWNER,
         "source_contract": source_contract,
         "phase_schema": phase_schema,
         "frames": int(frames),
@@ -538,6 +686,9 @@ def compile_self_contained_pollen61_onnx(
         "reference_sha256": ref_sha256,
     }
     _set_model_metadata(model, meta)
+    # Keep ONNX IR version compatible with onnxruntime on desktop, CM4, and Radxa (<= 10)
+    if model.ir_version > 10:
+        model.ir_version = 10
     onnx.checker.check_model(model)
     onnx.save(model, str(output_onnx_path))
     meta["output_onnx"] = str(output_onnx_path)

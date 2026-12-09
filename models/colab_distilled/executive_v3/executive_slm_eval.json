@@ -1,0 +1,120 @@
+{
+  "model_id": "Qwen/Qwen2.5-1.5B-Instruct",
+  "elapsed_s": 3129.0,
+  "train_examples": 3600,
+  "held_out_examples": 250,
+  "baseline_eval": {
+    "n": 250,
+    "exact_match": 0.0,
+    "exact_count": 0,
+    "valid_json_rate": 0.284,
+    "samples": [
+      {
+        "prompt": "Please go to the soccer ball, then walk over to the dock after that speak to us",
+        "expected": "{\"steps\":[{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"},{\"kind\":\"WALK\",\"target\":\"dock\"},{\"kind\":\"QUACK\",\"target\":\"quack\"}]}",
+        "pred": "[\n  {\n    \"kind\": \"APPROACH_BALL\",\n    \"target\": null\n  },\n  {\n    \"kind\": \"WALK\",\n    \"target\": null\n  },\n  {\n    \"kind\": \"SKILL\",\n    \"target\": \"talk\"\n  }\n]",
+        "ok": false
+      },
+      {
+        "prompt": "Please wave goodbye after that show a karate high kick after that speak to us followed by call them over here and then scoop it up off the floor",
+        "expected": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"wave\"},{\"kind\":\"SKILL\",\"target\":\"kick\"},{\"kind\":\"QUACK\",\"target\":\"quack\"},{\"kind\":\"SKILL\",\"target\":\"call\"},{\"kind\":\"SKILL\",\"target\":\"ground_pick\"}]}",
+        "pred": "```json\n[\n    {\n        \"kind\": \"WAVE\",\n        \"target\": null\n    },\n    {\n        \"kind\": \"KARATE_KICK\",\n        \"target\": null\n    },\n    {\n        \"kind\": \"QUACK\",\n        \"target\": null\n    },\n    {\n        \"kind\": \"CALL\",\n        \"target\": null\n    },\n    {\n        \"kind\": \"Scoop\",\n        \"target\": null\n    }\n]\n```",
+        "ok": false
+      },
+      {
+        "prompt": "do a somersault, walk to the ball after that show your jazz dance followed by beckon them over",
+        "expected": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"roulade\"},{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"},{\"kind\":\"SKILL\",\"target\":\"jazzwalk\"},{\"kind\":\"SKILL\",\"target\":\"call\"}]}",
+        "pred": "[\n  {\n    \"kind\": \"ROLL\",\n    \"target\": null\n  },\n  {\n    \"kind\": \"WALK\",\n    \"target\": null\n  },\n  {\n    \"kind\": \"JAZZDANCE\",\n    \"target\": null\n  },\n  {\n    \"kind\": \"BECKON\"\n  }\n]",
+        "ok": false
+      },
+      {
+        "prompt": "Please approach the ball after that right-foot kick the ball, twirl 360 degrees",
+        "expected": "{\"steps\":[{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"},{\"kind\":\"SKILL\",\"target\":\"ball_kick_right\"},{\"kind\":\"SKILL\",\"target\":\"spin\"}]}",
+        "pred": "```json\n[\n    {\"kind\": \"WALK\"},\n    {\"kind\": \"BALL_KICK_RIGHT\"},\n    {\"kind\": \"SPIN\"},\n    {\"kind\": \"ROLLER\"}\n]\n```",
+        "ok": false
+      },
+      {
+        "prompt": "Go ahead and do karate kicks",
+        "expected": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"karate_kicks\"}]}",
+        "pred": "[{\"kind\":\"SKILL\",\"target\":\"ball_kick_right\"},{\"kind\":\"SKILL\",\"target\":\"ball_kick_left\"}]",
+        "ok": false
+      },
+      {
+        "prompt": "Now say hi with a wave",
+        "expected": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"wave\"}]}",
+        "pred": "[{\"kind\":\"WAVE\",\"target\":\"bow\"}]",
+        "ok": false
+      },
+      {
+        "prompt": "do a high kick, then head over to the ball followed by walk forward, have a seat",
+        "expected": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"kick\"},{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"},{\"kind\":\"WALK\",\"target\":null},{\"kind\":\"SIT\",\"target\":null}]}",
+        "pred": "[\n  {\n    \"kind\": \"BALL_KICK_RIGHT\",\n    \"target\": null\n  },\n  {\n    \"kind\": \"WALK\",\n    \"target\": null\n  },\n  {\n    \"kind\": \"SIT\",\n    \"target\": null\n  }\n]",
+        "ok": false
+      },
+      {
+        "prompt": "Hey Microduck, head over to the ball",
+        "expected": "{\"steps\":[{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"}]}",
+        "pred": "```json\n[\n    {\n        \"kind\": \"APPROACH_BALL\",\n        \"target\": null\n    }\n]\n```",
+        "ok": false
+      }
+    ]
+  },
+  "finetuned_eval": {
+    "n": 250,
+    "exact_match": 1.0,
+    "exact_count": 250,
+    "valid_json_rate": 1.0,
+    "samples": [
+      {
+        "prompt": "Please go to the soccer ball, then walk over to the dock after that speak to us",
+        "expected": "{\"steps\":[{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"},{\"kind\":\"WALK\",\"target\":\"dock\"},{\"kind\":\"QUACK\",\"target\":\"quack\"}]}",
+        "pred": "{\"steps\":[{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"},{\"kind\":\"WALK\",\"target\":\"dock\"},{\"kind\":\"QUACK\",\"target\":\"quack\"}]}",
+        "ok": true
+      },
+      {
+        "prompt": "Please wave goodbye after that show a karate high kick after that speak to us followed by call them over here and then scoop it up off the floor",
+        "expected": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"wave\"},{\"kind\":\"SKILL\",\"target\":\"kick\"},{\"kind\":\"QUACK\",\"target\":\"quack\"},{\"kind\":\"SKILL\",\"target\":\"call\"},{\"kind\":\"SKILL\",\"target\":\"ground_pick\"}]}",
+        "pred": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"wave\"},{\"kind\":\"SKILL\",\"target\":\"kick\"},{\"kind\":\"QUACK\",\"target\":\"quack\"},{\"kind\":\"SKILL\",\"target\":\"call\"},{\"kind\":\"SKILL\",\"target\":\"ground_pick\"}]}",
+        "ok": true
+      },
+      {
+        "prompt": "do a somersault, walk to the ball after that show your jazz dance followed by beckon them over",
+        "expected": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"roulade\"},{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"},{\"kind\":\"SKILL\",\"target\":\"jazzwalk\"},{\"kind\":\"SKILL\",\"target\":\"call\"}]}",
+        "pred": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"roulade\"},{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"},{\"kind\":\"SKILL\",\"target\":\"jazzwalk\"},{\"kind\":\"SKILL\",\"target\":\"call\"}]}",
+        "ok": true
+      },
+      {
+        "prompt": "Please approach the ball after that right-foot kick the ball, twirl 360 degrees",
+        "expected": "{\"steps\":[{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"},{\"kind\":\"SKILL\",\"target\":\"ball_kick_right\"},{\"kind\":\"SKILL\",\"target\":\"spin\"}]}",
+        "pred": "{\"steps\":[{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"},{\"kind\":\"SKILL\",\"target\":\"ball_kick_right\"},{\"kind\":\"SKILL\",\"target\":\"spin\"}]}",
+        "ok": true
+      },
+      {
+        "prompt": "Go ahead and do karate kicks",
+        "expected": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"karate_kicks\"}]}",
+        "pred": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"karate_kicks\"}]}",
+        "ok": true
+      },
+      {
+        "prompt": "Now say hi with a wave",
+        "expected": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"wave\"}]}",
+        "pred": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"wave\"}]}",
+        "ok": true
+      },
+      {
+        "prompt": "do a high kick, then head over to the ball followed by walk forward, have a seat",
+        "expected": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"kick\"},{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"},{\"kind\":\"WALK\",\"target\":null},{\"kind\":\"SIT\",\"target\":null}]}",
+        "pred": "{\"steps\":[{\"kind\":\"SKILL\",\"target\":\"kick\"},{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"},{\"kind\":\"WALK\",\"target\":null},{\"kind\":\"SIT\",\"target\":null}]}",
+        "ok": true
+      },
+      {
+        "prompt": "Hey Microduck, head over to the ball",
+        "expected": "{\"steps\":[{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"}]}",
+        "pred": "{\"steps\":[{\"kind\":\"APPROACH_BALL\",\"target\":\"ball\"}]}",
+        "ok": true
+      }
+    ]
+  },
+  "gguf_exported": true,
+  "gguf_bytes": 986048160
+}

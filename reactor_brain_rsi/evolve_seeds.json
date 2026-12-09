@@ -1,0 +1,13 @@
+{
+  "split": "evolve",
+  "k": 3,
+  "seeds": [1, 2, 3],
+  "tasks": [
+    "nl_intent_routing",
+    "walk_to_bow_to_walk",
+    "walk_to_kick_to_walk",
+    "walk_to_wave_to_walk",
+    "push_abort_and_recover",
+    "chained_autonomous_mission"
+  ]
+}

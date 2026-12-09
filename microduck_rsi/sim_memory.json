@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "run": {
+    "domain": "robotics",
+    "benchmark": "microduck-4task-bam",
+    "policy_model": "gemini-4-neon",
+    "harness": "duckbrain-tier3"
+  },
+  "carried_from": null,
+  "next_problem_id": 3,
+  "aliases": {},
+  "pending_proposals": {},
+  "problems": [
+    {
+      "id": "P1",
+      "name": "narrow slalom clearance and sluggish red-light sprint speed",
+      "opened_round": 1,
+      "opened_context": {
+        "domain": "robotics",
+        "benchmark": "microduck-4task-bam",
+        "policy_model": "gemini-4-neon"
+      },
+      "attempts": [
+        {
+          "round": 1,
+          "sample": "s1",
+          "accepted": true,
+          "backfilled": false,
+          "what": "Widen slalom_avoid_y 0.14->0.28 with stronger lateral/yaw tracking (kp_lat=1.8, kp_yaw=1.6, max_vx=0.45) and raise red_light_green_vx 0.32->0.52 with 0.12 counter-brake boost",
+          "files": [
+            "microduck_rsi/brain_config.json"
+          ],
+          "predicted": [
+            "obstacle_slalom",
+            "red_light_freeze"
+          ],
+          "fixed": [
+            "obstacle_slalom",
+            "red_light_freeze"
+          ],
+          "missed": [],
+          "passed": 4,
+          "total": 4,
+          "domain": "robotics",
+          "benchmark": "microduck-4task-bam",
+          "policy_model": "gemini-4-neon",
+          "notes": ""
+        }
+      ]
+    },
+    {
+      "id": "P2",
+      "name": "under-damped yaw recovery after external trunk velocity pushes",
+      "opened_round": 2,
+      "opened_context": {
+        "domain": "robotics",
+        "benchmark": "microduck-4task-bam",
+        "policy_model": "gemini-4-neon"
+      },
+      "attempts": [
+        {
+          "round": 2,
+          "sample": "s1",
+          "accepted": true,
+          "backfilled": false,
+          "what": "Increase push_yaw_kp 0.2->1.8 and push_pos_kp 0.0->0.8 to reduce post-push heading error without violating 4/4 CPE floor",
+          "files": [
+            "microduck_rsi/brain_config.json"
+          ],
+          "predicted": [
+            "push_recovery_stand"
+          ],
+          "fixed": [
+            "push_recovery_stand"
+          ],
+          "missed": [],
+          "passed": 4,
+          "total": 4,
+          "domain": "robotics",
+          "benchmark": "microduck-4task-bam",
+          "policy_model": "gemini-4-neon",
+          "notes": ""
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "tag": "rtx5090_v1",
+  "elapsed_s": 5298.2,
+  "num_envs": 4096,
+  "iterations": 2500,
+  "num_train_clips": 438,
+  "mean_ema_completion": 0.639,
+  "p25_ema_completion": 0.5884,
+  "p50_ema_completion": 0.6448,
+  "p90_ema_completion": 0.7223,
+  "onnx": {
+    "onnx_path": "/mnt/c/Users/ericr/Documents/antigravity/radiant-davinci/models/universal_reactor/rtx5090_v1/universal_reactor_rtx5090_v1.onnx",
+    "bytes": 2421412,
+    "ir_version": 8,
+    "valid": true
+  }
+}

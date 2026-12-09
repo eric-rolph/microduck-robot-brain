@@ -1,0 +1,98 @@
+{
+  "audit_id": "baseline_visual_critic_v1",
+  "date": "2026-12-09",
+  "critic": "multimodal-visual-critic-v1",
+  "mean_visual_score": 5.70,
+  "skills": {
+    "kick": {
+      "onnx": "models/kick.onnx",
+      "strip": "visual_critic_rsi/strips/baseline/kick_strip.png",
+      "scores": {
+        "amplitude_readability": 9.5,
+        "silhouette_expressiveness": 9.5,
+        "balance_foot_contact": 9.0,
+        "transition_fluidity": 9.0,
+        "pacing_dramatic_hold": 9.0
+      },
+      "overall": 9.2,
+      "verdict": "GOLD_STANDARD",
+      "critique": "Unmistakable 103.1mm single-leg airborne kick with dramatic head counterbalance and 155 deg dynamic turn; clean landing and upright recovery.",
+      "rsi_recommendation": "Keep as gold-standard visual benchmark for dynamic single-leg skills."
+    },
+    "jazzwalk": {
+      "onnx": "models/jazzwalk.onnx",
+      "strip": "visual_critic_rsi/strips/baseline/jazzwalk_strip.png",
+      "scores": {
+        "amplitude_readability": 7.0,
+        "silhouette_expressiveness": 8.5,
+        "balance_foot_contact": 8.0,
+        "transition_fluidity": 7.0,
+        "pacing_dramatic_hold": 7.0
+      },
+      "overall": 7.5,
+      "verdict": "GOOD_IMPROVABLE",
+      "critique": "Great expressive head swing (1.49 rad) and 65 deg rhythmic swivel, but feet barely leave the floor (9.4mm) so it reads as an in-place groove rather than a strutting jazz walk.",
+      "rsi_recommendation": "Increase alternating foot-swing clearance reward (>= 30mm lift) and forward stride tracking while keeping 1.4+ rad head bob."
+    },
+    "wave_v2": {
+      "onnx": "models/wave_v2_colab.onnx",
+      "strip": "visual_critic_rsi/strips/baseline/wave_v2_strip.png",
+      "scores": {
+        "amplitude_readability": 4.5,
+        "silhouette_expressiveness": 5.0,
+        "balance_foot_contact": 7.5,
+        "transition_fluidity": 4.5,
+        "pacing_dramatic_hold": 3.5
+      },
+      "overall": 5.0,
+      "verdict": "NEEDS_RSI_UPGRADE",
+      "critique": "Stable (0 falls), but head ROM (0.56 rad) reads as a subtle look-up rather than an enthusiastic armless-biped greeting wave.",
+      "rsi_recommendation": "Amplify side-to-side head_roll + head_yaw oscillation (>= 1.1 rad) paired with cheerful knee-bounce rhythm and clean return to neutral."
+    },
+    "bow": {
+      "onnx": "models/bow.onnx",
+      "strip": "visual_critic_rsi/strips/baseline/bow_strip.png",
+      "scores": {
+        "amplitude_readability": 3.5,
+        "silhouette_expressiveness": 4.5,
+        "balance_foot_contact": 8.0,
+        "transition_fluidity": 4.0,
+        "pacing_dramatic_hold": 2.5
+      },
+      "overall": 4.5,
+      "verdict": "PRIORITY_RSI_FIX",
+      "critique": "Reference mocap caps trunk pitch at 22.2 deg (actual 20.6 deg) and neck pitch barely moves +5 deg; visually reads as a shy nod instead of a deep theatrical bow.",
+      "rsi_recommendation": "Train deep_bow_v2 with hips counter-shifted backward over heels so torso reaches >= 48-55 deg forward pitch + deep neck/head dip + 0.8s bottom hold + graceful rise."
+    },
+    "karate_kicks": {
+      "onnx": "models/karate_kicks.onnx",
+      "strip": "visual_critic_rsi/strips/baseline/karate_kicks_strip.png",
+      "scores": {
+        "amplitude_readability": 3.0,
+        "silhouette_expressiveness": 4.5,
+        "balance_foot_contact": 6.5,
+        "transition_fluidity": 3.5,
+        "pacing_dramatic_hold": 2.5
+      },
+      "overall": 4.0,
+      "verdict": "PRIORITY_RSI_FIX",
+      "critique": "Despite 1.97 rad leg ROM and 144 deg turn, feet never visibly kick off the floor (max_foot=12.7mm); reads as a crouching swivel instead of karate kicks.",
+      "rsi_recommendation": "Train karate_kicks_v2 with 3x foot-lift tracking reward and single-leg balance curriculum targeting >= 75-100mm alternating kicks."
+    },
+    "call_v2": {
+      "onnx": "models/call_v2_colab.onnx",
+      "strip": "visual_critic_rsi/strips/baseline/call_v2_strip.png",
+      "scores": {
+        "amplitude_readability": 3.5,
+        "silhouette_expressiveness": 4.0,
+        "balance_foot_contact": 4.5,
+        "transition_fluidity": 3.5,
+        "pacing_dramatic_hold": 4.5
+      },
+      "overall": 4.0,
+      "verdict": "PRIORITY_RSI_FIX",
+      "critique": "Subtle head tilt (0.60 rad) barely reads from side profile, and policy tips over on post-walk handover.",
+      "rsi_recommendation": "Train call_v3 with dramatic forward-then-upward beckon head scoop (>= 0.95 rad) + explicit walk-exit stabilization."
+    }
+  }
+}

@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "run": {
+    "domain": "robotics",
+    "benchmark": "reactor-brain-6task-bam",
+    "policy_model": "gemini-4-neon",
+    "harness": "reactor-brain-executive"
+  },
+  "carried_from": null,
+  "next_problem_id": 4,
+  "aliases": {},
+  "pending_proposals": {},
+  "problems": [
+    {
+      "id": "P1",
+      "name": "Baseline disables extended NL/mission aliases, v2 Colab ReActor skills, walk command calibration, smooth Walk<->ReActor handover, and push-abort recovery",
+      "opened_round": 1,
+      "opened_context": {
+        "domain": "robotics",
+        "benchmark": "reactor-brain-6task-bam",
+        "policy_model": "gemini-4-neon"
+      },
+      "attempts": [
+        {
+          "round": 1,
+          "sample": "s1",
+          "accepted": true,
+          "backfilled": false,
+          "what": "Add roulade/somersault/soccer-ball/walk-to routing, calibrate velstand walk_cmd_gain, enable v2 Colab skills + brake/blend/exit handover + yaw-rate/tilt push-abort recovery",
+          "files": [
+            "microduck_brain/intent_parser.py",
+            "microduck_brain/reactor_brain_executive.py",
+            "reactor_brain_rsi/executive_config.json"
+          ],
+          "predicted": [
+            "nl_intent_routing",
+            "walk_to_bow_to_walk",
+            "walk_to_kick_to_walk",
+            "walk_to_wave_to_walk",
+            "push_abort_and_recover",
+            "chained_autonomous_mission"
+          ],
+          "fixed": [
+            "nl_intent_routing",
+            "walk_to_bow_to_walk",
+            "walk_to_wave_to_walk",
+            "push_abort_and_recover",
+            "chained_autonomous_mission"
+          ],
+          "missed": [
+            "walk_to_kick_to_walk"
+          ],
+          "passed": 5,
+          "total": 6,
+          "domain": "robotics",
+          "benchmark": "reactor-brain-6task-bam",
+          "policy_model": "gemini-4-neon",
+          "notes": "Promoted r1_s1: 0->5/6 pass^3, transition_peak_delta 1.728->0.982; kick false-aborted on yaw-rate threshold"
+        }
+      ]
+    },
+    {
+      "id": "P2",
+      "name": "Fixed yaw-rate threshold false-aborts dynamic high-kick skill (max_yaw=4.73 rad/s) because it ignores self-generated leg angular momentum",
+      "opened_round": 2,
+      "opened_context": {
+        "domain": "robotics",
+        "benchmark": "reactor-brain-6task-bam",
+        "policy_model": "gemini-4-neon"
+      },
+      "attempts": [
+        {
+          "round": 2,
+          "sample": "s1",
+          "accepted": true,
+          "backfilled": false,
+          "what": "Replace raw yaw-rate abort with momentum-compensated IMU disturbance observer ||dg||/(1+1.5*||qvel_legs||) > 0.64 and widen raw tilt/gyro emergency limits (-0.70, 6.5)",
+          "files": [
+            "microduck_brain/reactor_brain_executive.py",
+            "reactor_brain_rsi/executive_config.json"
+          ],
+          "predicted": [
+            "walk_to_kick_to_walk",
+            "push_abort_and_recover"
+          ],
+          "fixed": [
+            "walk_to_kick_to_walk",
+            "push_abort_and_recover"
+          ],
+          "missed": [],
+          "passed": 6,
+          "total": 6,
+          "domain": "robotics",
+          "benchmark": "reactor-brain-6task-bam",
+          "policy_model": "gemini-4-neon",
+          "notes": "Promoted r2_s1: 5->6/6 pass^3 (100%); zero false aborts on kick, 100% true abort+recovery on push"
+        }
+      ]
+    },
+    {
+      "id": "P3",
+      "name": "Peak action step delta (1.14 in ACTION_SCALE=0.5 units = 28.5 rad/s) exceeds physical XL330-M288 servo velocity envelope (10.8 rad/s), causing motor current spikes on transitions",
+      "opened_round": 3,
+      "opened_context": {
+        "domain": "robotics",
+        "benchmark": "reactor-brain-6task-bam",
+        "policy_model": "gemini-4-neon"
+      },
+      "attempts": [
+        {
+          "round": 3,
+          "sample": "s1",
+          "accepted": true,
+          "backfilled": false,
+          "what": "Add physical XL330 action slew-rate limiter (max_action_slew=0.48 -> 12.0 rad/s) to ReactorBrainExecutive to cut transition_peak_delta >55% while preserving 6/6 pass^3 under strict CPE",
+          "files": [
+            "microduck_brain/reactor_brain_executive.py",
+            "reactor_brain_rsi/executive_config.json"
+          ],
+          "predicted": [],
+          "fixed": [],
+          "missed": [],
+          "passed": 6,
+          "total": 6,
+          "domain": "robotics",
+          "benchmark": "reactor-brain-6task-bam",
+          "policy_model": "gemini-4-neon",
+          "notes": "Promoted r3_s1 under strict CPE: 6/6 pass^3 maintained, transition_peak_delta cut -72.2% vs baseline (1.728->0.480)"
+        }
+      ]
+    }
+  ]
+}

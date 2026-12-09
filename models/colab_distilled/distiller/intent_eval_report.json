@@ -1,0 +1,242 @@
+{
+  "teacher": "Qwen/Qwen2.5-14B-Instruct",
+  "student": "Qwen/Qwen2.5-0.5B-Instruct",
+  "used_vllm": false,
+  "dataset_size": 1638,
+  "held_out_synthetic": {
+    "suite": "Held-Out Synthetic",
+    "n": 124,
+    "student_valid_json_pct": 100.0,
+    "student_action_acc_pct": 97.6,
+    "student_exact_acc_pct": 66.9,
+    "student_stop_recall_pct": 100.0,
+    "fallback_action_acc_pct": 74.2,
+    "fallback_exact_acc_pct": 37.9,
+    "fallback_stop_recall_pct": 89.3,
+    "student_gpu_mean_ms": 475.3,
+    "sample_misses": [
+      {
+        "text": "maintain vigilance",
+        "gold": {
+          "action": "PATROL",
+          "target": null,
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "PATROL",
+          "target": null,
+          "urgency": "LOW"
+        }
+      },
+      {
+        "text": "come with me now",
+        "gold": {
+          "action": "FOLLOW",
+          "target": "person",
+          "urgency": "HIGH"
+        },
+        "student": {
+          "action": "FOLLOW",
+          "target": "person",
+          "urgency": "MEDIUM"
+        }
+      },
+      {
+        "text": "could you give me a moment?",
+        "gold": {
+          "action": "STOP",
+          "target": null,
+          "urgency": "LOW"
+        },
+        "student": {
+          "action": "STOP",
+          "target": null,
+          "urgency": "MEDIUM"
+        }
+      },
+      {
+        "text": "wave goodbye to mom",
+        "gold": {
+          "action": "SKILL",
+          "target": "wave",
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "SKILL",
+          "target": "wave",
+          "urgency": "LOW"
+        }
+      },
+      {
+        "text": "bring me that stick quickly",
+        "gold": {
+          "action": "FETCH",
+          "target": "stick",
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "FETCH",
+          "target": "stick",
+          "urgency": "HIGH"
+        }
+      },
+      {
+        "text": "quack quack quack",
+        "gold": {
+          "action": "QUACK",
+          "target": "quack",
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "QUACK",
+          "target": "quack",
+          "urgency": "LOW"
+        }
+      },
+      {
+        "text": "uh stop at the door",
+        "gold": {
+          "action": "STOP",
+          "target": null,
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "STOP",
+          "target": null,
+          "urgency": "HIGH"
+        }
+      },
+      {
+        "text": "go to charger now",
+        "gold": {
+          "action": "GO_TO",
+          "target": "charger",
+          "urgency": "HIGH"
+        },
+        "student": {
+          "action": "GO_TO",
+          "target": "charger",
+          "urgency": "MEDIUM"
+        }
+      }
+    ]
+  },
+  "hard_adversarial": {
+    "suite": "Hard Adversarial",
+    "n": 20,
+    "student_valid_json_pct": 100.0,
+    "student_action_acc_pct": 95.0,
+    "student_exact_acc_pct": 45.0,
+    "student_stop_recall_pct": 80.0,
+    "fallback_action_acc_pct": 55.0,
+    "fallback_exact_acc_pct": 35.0,
+    "fallback_stop_recall_pct": 80.0,
+    "student_gpu_mean_ms": 486.4,
+    "sample_misses": [
+      {
+        "text": "woah watch the edge don't move!",
+        "gold": {
+          "action": "STOP",
+          "target": null,
+          "urgency": "HIGH"
+        },
+        "student": {
+          "action": "PATROL",
+          "target": null,
+          "urgency": "MEDIUM"
+        }
+      },
+      {
+        "text": "uh hey micro duct can you grab that dry erase pen real fast",
+        "gold": {
+          "action": "FETCH",
+          "target": "marker",
+          "urgency": "HIGH"
+        },
+        "student": {
+          "action": "FETCH",
+          "target": "dry erase pen",
+          "urgency": "HIGH"
+        }
+      },
+      {
+        "text": "do a little jazz wok across the desk",
+        "gold": {
+          "action": "SKILL",
+          "target": "jazzwalk",
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "SKILL",
+          "target": "jazzwalk",
+          "urgency": "LOW"
+        }
+      },
+      {
+        "text": "show them your karate kick moves!",
+        "gold": {
+          "action": "SKILL",
+          "target": "karate_kicks",
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "SKILL",
+          "target": "karate_kicks",
+          "urgency": "LOW"
+        }
+      },
+      {
+        "text": "take a polite bow for the audience",
+        "gold": {
+          "action": "SKILL",
+          "target": "bow",
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "SKILL",
+          "target": "bow",
+          "urgency": "LOW"
+        }
+      },
+      {
+        "text": "give that ball a good kick",
+        "gold": {
+          "action": "SKILL",
+          "target": "kick",
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "SKILL",
+          "target": "kick",
+          "urgency": "LOW"
+        }
+      },
+      {
+        "text": "pick that up off the floor",
+        "gold": {
+          "action": "SKILL",
+          "target": "ground_pick",
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "SKILL",
+          "target": "ground_pick",
+          "urgency": "LOW"
+        }
+      },
+      {
+        "text": "head over to the charging pad",
+        "gold": {
+          "action": "GO_TO",
+          "target": "dock",
+          "urgency": "MEDIUM"
+        },
+        "student": {
+          "action": "GO_TO",
+          "target": "charging_pad",
+          "urgency": "LOW"
+        }
+      }
+    ]
+  }
+}

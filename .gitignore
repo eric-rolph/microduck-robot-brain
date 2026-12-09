@@ -3,6 +3,7 @@
 *.wav
 /assets/
 output/
+external/
 src/render_video.py
 src/audio_synth.py
 
@@ -19,9 +20,32 @@ htmlcov/
 .venv/
 venv/
 *.pt
+*.gguf
+*.safetensors
+*.zip
+events.out.tfevents.*
 *.onnx
 !models/*.onnx
+!models/colab_arena/**/*.onnx
+!models/official_pollen/*.onnx
+!models/official_pollen_v2026_12/*.onnx
+!models/colab_visuomotor/*.onnx
+!models/universal_reactor/**/*.onnx
 !microduck_brain/sim/mjcf/assets/**
+
+# Raw third-party mocap downloads & heavy LLM adapter weights
+data/raw_mocap/
+models/colab_distilled/**/lora_adapter/
+models/colab_distilled/**/adapter/
+models/colab_distilled/robotics_lora/
+models/colab_distilled/sim2real_vision_act/
+models/universal_reactor/**/run_*/
+
+# Local workspace scratch/unrelated experiments
+.agents/
+map_factory_playbook/
+terrain_forge_rsi/
+web_polish_rsi/
 
 # C++ / CMake
 bin/
