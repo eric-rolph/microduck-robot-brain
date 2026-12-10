@@ -37,37 +37,71 @@ def test_universal_mocap_banks_are_large_and_strictly_disjoint():
 
 
 def test_universal_reactor_player_obs_shape_and_step():
-    # Test every trained Universal ReActor ONNX present (v1 98-D, r2_polish 98-D, and v3_5k 120-D)
+    # Test every trained Universal ReActor ONNX present (v1 98-D, r2 98-D, v3 120-D, v4 mouth-v1 124-D)
     candidates = [
-        (ROOT / "models" / "universal_reactor" / "v1" / "universal_reactor_v1.onnx", 98),
-        (ROOT / "models" / "universal_reactor" / "r2_polish" / "universal_reactor_r2_polish.onnx", 98),
-        (ROOT / "models" / "universal_reactor" / "v3_5k" / "universal_reactor_v3_5k.onnx", 120),
+        (ROOT / "models" / "universal_reactor" / "v1" / "universal_reactor_v1.onnx", 98, 14),
+        (ROOT / "models" / "universal_reactor" / "r2_polish" / "universal_reactor_r2_polish.onnx", 98, 14),
+        (ROOT / "models" / "universal_reactor" / "v3_5k" / "universal_reactor_v3_5k.onnx", 120, 14),
+        (ROOT / "models" / "universal_reactor" / "v4_mouth_v1" / "universal_reactor_v4_mouth_v1.onnx", 124, 15),
+        (ROOT / "models" / "universal_reactor" / "v4_mouth_v1" / "universal_reactor_v4_pi_fast.onnx", 124, 15),
     ]
-    present = [(p, dim) for p, dim in candidates if p.is_file()]
+    present = [(p, odim, adim) for p, odim, adim in candidates if p.is_file()]
     assert present, "No Universal ReActor ONNX found"
 
     ho_bank = MotionBankIndex(DEFAULT_HELD_OUT_BANK)
     clip = ho_bank.get_clip(0)
-    for onnx_path, expected_dim in present:
+    for onnx_path, expected_obs, expected_act in present:
         player = UniversalReactorPlayer(onnx_path)
         player.start(clip)
 
         obs = player.build_obs(
             gyro=np.zeros(3, dtype=np.float32),
             grav=np.array([0.0, 0.0, -1.0], dtype=np.float32),
-            qpos_14=clip.qpos[0, 7:21],
-            prev_qvel_14=np.zeros(14, dtype=np.float32),
+            qpos=clip.qpos[0, 7:21],
+            prev_qvel=np.zeros(14, dtype=np.float32),
         )
-        assert obs.shape == (expected_dim,)
+        assert obs.shape == (expected_obs,)
         assert np.all(np.isfinite(obs))
 
         done, tgt, act = player.step(
             gyro=np.zeros(3, dtype=np.float32),
             grav=np.array([0.0, 0.0, -1.0], dtype=np.float32),
-            qpos_14=clip.qpos[0, 7:21],
-            prev_qvel_14=np.zeros(14, dtype=np.float32),
+            qpos=clip.qpos[0, 7:21],
+            prev_qvel=np.zeros(14, dtype=np.float32),
         )
         assert isinstance(done, bool)
-        assert tgt.shape == (14,)
-        assert act.shape == (14,)
+        assert tgt.shape == (expected_act,)
+        assert act.shape == (expected_act,)
         assert np.all(np.isfinite(tgt)) and np.all(np.isfinite(act))
+
+
+def test_prompt_to_duck_plans_and_stitches_continuously():
+    from microduck_brain.prompt_to_duck import plan_choreography_from_prompt, split_prompt_clauses
+
+    clauses = split_prompt_clauses("bow politely, dance salsa, perform spin karate, then sprint forward")
+    assert clauses == ["bow politely", "dance salsa", "perform spin karate", "sprint forward"]
+
+    plan = plan_choreography_from_prompt(
+        "bow politely, dance salsa, perform spin karate, then sprint forward",
+        max_frames_per_clip=60,
+        bridge_frames=12,
+    )
+    assert len(plan.segments) == 4
+    assert plan.trajectory.num_frames == 4 * 60 + 3 * 12
+    assert np.all(np.isfinite(plan.trajectory.qpos))
+    assert np.all(np.isfinite(plan.trajectory.grav_ref))
+
+
+def test_video2duck_translated_clips_valid():
+    v2d_dir = ROOT / "data" / "video2duck"
+    for stem in ("musepose_dance", "gvhmr_tennis"):
+        npz = v2d_dir / f"{stem}_microduck_clip.npz"
+        bvh = v2d_dir / f"{stem}.bvh"
+        if npz.is_file():
+            bank = MotionBankIndex(npz)
+            assert len(bank) == 1
+            clip = bank.get_clip(0)
+            assert clip.num_frames >= 200
+            assert clip.qpos.shape[1] == 21
+            assert np.all(np.isfinite(clip.qpos))
+            assert bvh.is_file() and bvh.stat().st_size > 1000

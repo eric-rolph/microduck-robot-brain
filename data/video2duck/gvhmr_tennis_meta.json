@@ -1,0 +1,13 @@
+{
+  "video": "gvhmr_tennis.mp4",
+  "src_fps": 29.83,
+  "src_frames": 268,
+  "pose_detection_rate": 1.0,
+  "microduck_frames_50hz": 483,
+  "duration_s": 9.66,
+  "head_ptp_deg": 147.2,
+  "leg_ptp_deg": 112.1,
+  "bvh_path": "/content/video2duck_out/gvhmr_tennis.bvh",
+  "clip_npz": "/content/video2duck_out/gvhmr_tennis_microduck_clip.npz",
+  "pose2d_npz": "/content/video2duck_out/gvhmr_tennis_pose2d.npz"
+}

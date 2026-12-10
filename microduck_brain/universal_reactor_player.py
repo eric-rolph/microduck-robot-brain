@@ -16,6 +16,8 @@ import onnx
 import onnxruntime as ort
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_UNIVERSAL_V4_ONNX: Path = ROOT / "models" / "universal_reactor" / "v4_mouth_v1" / "universal_reactor_v4_mouth_v1.onnx"
+DEFAULT_UNIVERSAL_V4_PI_ONNX: Path = ROOT / "models" / "universal_reactor" / "v4_mouth_v1" / "universal_reactor_v4_pi_fast.onnx"
 DEFAULT_UNIVERSAL_V3_ONNX: Path = ROOT / "models" / "universal_reactor" / "v3_5k" / "universal_reactor_v3_5k.onnx"
 DEFAULT_UNIVERSAL_ONNX: Path = (
     DEFAULT_UNIVERSAL_V3_ONNX
@@ -109,21 +111,29 @@ class UniversalReactorPlayer:
         self._sess = ort.InferenceSession(str(self.onnx_path), opts, providers=["CPUExecutionProvider"])
         self._in_name = self._sess.get_inputs()[0].name
         in_shape = self._sess.get_inputs()[0].shape
+        out_shape = self._sess.get_outputs()[0].shape
         self.obs_dim = int(in_shape[-1]) if in_shape and isinstance(in_shape[-1], int) else int(meta.get("obs_dim", "98"))
-        self.is_dual_horizon = (self.far_horizon_step is not None) or (self.obs_dim == 120) or ("v3" in self.schema)
+        self.action_dim = int(out_shape[-1]) if out_shape and isinstance(out_shape[-1], int) else int(meta.get("action_dim", "14"))
+        self.has_mouth = (self.action_dim == 15) or (self.obs_dim == 124) or ("mouth" in self.schema)
+        self.is_dual_horizon = (
+            (self.far_horizon_step is not None)
+            or (self.obs_dim in (120, 124))
+            or ("v3" in self.schema)
+            or ("v4" in self.schema)
+        )
         if self.is_dual_horizon and self.far_horizon_step is None:
             self.far_horizon_step = 10
         self._clip: MotionClipTrajectory | None = None
         self._cursor: int = 0
-        self._last_action = np.zeros(14, dtype=np.float32)
+        self._last_action = np.zeros(self.action_dim, dtype=np.float32)
 
     def start(self, clip: MotionClipTrajectory, start_frame: int = 0, last_action: np.ndarray | None = None) -> None:
         self._clip = clip
         self._cursor = max(0, min(int(start_frame), clip.num_frames - 1))
         self._last_action = (
-            np.asarray(last_action, dtype=np.float32).reshape(14).copy()
+            np.asarray(last_action, dtype=np.float32).reshape(self.action_dim).copy()
             if last_action is not None
-            else np.zeros(14, dtype=np.float32)
+            else np.zeros(self.action_dim, dtype=np.float32)
         )
 
     @property
@@ -139,16 +149,35 @@ class UniversalReactorPlayer:
         self,
         gyro: np.ndarray,
         grav: np.ndarray,
-        qpos_14: np.ndarray,
-        prev_qvel_14: np.ndarray,
+        qpos: np.ndarray,
+        prev_qvel: np.ndarray,
+        *,
+        mouth_target: float = 0.0,
     ) -> np.ndarray:
-        """Assemble exact 98-D (v1/r2) or 120-D (v3 dual-horizon) actor observation."""
+        """Assemble exact 98-D (v1/r2), 120-D (v3 14-DOF), or 124-D (v4 15-DOF mouth-v1) obs."""
         clip = self.clip
-        q_curr = np.asarray(qpos_14, dtype=np.float32).reshape(14)
-        q_rel = q_curr - self.default_pose
+        q_raw = np.asarray(qpos, dtype=np.float32).reshape(-1)
+        qd_raw = np.asarray(prev_qvel, dtype=np.float32).reshape(-1)
+        if self.has_mouth:
+            if q_raw.size == 14:
+                q_full = np.insert(q_raw, 9, 0.0)
+                qd_full = np.insert(qd_raw, 9, 0.0) if qd_raw.size == 14 else qd_raw[:15]
+            else:
+                q_full = q_raw[:15]
+                qd_full = qd_raw[:15]
+            q_curr14 = np.concatenate([q_full[:9], q_full[10:15]])
+            q_mouth = float(q_full[9])
+            q_rel = q_full - self.default_pose[:15]
+        else:
+            q_curr14 = q_raw[:14]
+            q_mouth = 0.0
+            q_rel = q_curr14 - self.default_pose[:14]
+            qd_full = qd_raw[:14]
+
         N = clip.num_frames
-        look = [clip.qpos[min(self._cursor + dh, N - 1), 7:21] - q_curr for dh in self.lookahead_steps]
+        look = [clip.qpos[min(self._cursor + dh, N - 1), 7:21] - q_curr14 for dh in self.lookahead_steps]
         idx1 = min(self._cursor + 1, N - 1)
+        mouth_part = [np.array([float(mouth_target) - q_mouth], dtype=np.float32)] if self.has_mouth else []
         if self.is_dual_horizon:
             idx_far = min(self._cursor + int(self.far_horizon_step or 10), N - 1)
             ref_tail = [
@@ -169,9 +198,10 @@ class UniversalReactorPlayer:
             np.asarray(gyro, dtype=np.float32).reshape(3),
             np.asarray(grav, dtype=np.float32).reshape(3),
             q_rel,
-            np.asarray(prev_qvel_14, dtype=np.float32).reshape(14),
+            qd_full,
             self._last_action,
             *look,
+            *mouth_part,
             *ref_tail,
         ]).astype(np.float32)
 
@@ -179,18 +209,19 @@ class UniversalReactorPlayer:
         self,
         gyro: np.ndarray,
         grav: np.ndarray,
-        qpos_14: np.ndarray,
-        prev_qvel_14: np.ndarray,
+        qpos: np.ndarray,
+        prev_qvel: np.ndarray,
         *,
+        mouth_target: float = 0.0,
         max_action_slew: float = 0.0,
     ) -> tuple[bool, np.ndarray, np.ndarray]:
-        """Compute one 50 Hz closed-loop step -> (done, target_q_14, raw_action_14)."""
-        obs = self.build_obs(gyro, grav, qpos_14, prev_qvel_14)
-        act = np.asarray(self._sess.run(None, {self._in_name: obs[None, :]})[0][0][:14], dtype=np.float32)
+        """Compute one 50 Hz closed-loop step -> (done, target_q, raw_action)."""
+        obs = self.build_obs(gyro, grav, qpos, prev_qvel, mouth_target=mouth_target)
+        act = np.asarray(self._sess.run(None, {self._in_name: obs[None, :]})[0][0][: self.action_dim], dtype=np.float32)
         if max_action_slew > 0.0:
             act = self._last_action + np.clip(act - self._last_action, -max_action_slew, max_action_slew)
         self._last_action = act.copy()
-        target_q = (self.default_pose + self.action_scale * act).astype(np.float64)
+        target_q = (self.default_pose[: self.action_dim] + self.action_scale * act).astype(np.float64)
         self._cursor += 1
         done = self._cursor >= self.clip.num_frames - 1
         return done, target_q, act
