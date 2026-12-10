@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
+import pytest
 
 from microduck_brain.production_suite import (
     ARENA_CHAMPION_PATHS,
@@ -60,12 +61,16 @@ def test_workstream_4_visuomotor_headcam_v3_inference():
     assert np.isfinite(pred.ball_ego_x) and np.isfinite(pred.ball_ego_y)
 
 
-def test_workstream_5_executive_v3_gguf_and_json_parser():
+def test_workstream_5_executive_v3_gguf_binary():
+    if not DEFAULT_EXECUTIVE_V3_GGUF.is_file():
+        pytest.skip(f"Local ~940 MiB GGUF weights not present in checkout: {DEFAULT_EXECUTIVE_V3_GGUF}")
     gguf_info = verify_gguf_header(DEFAULT_EXECUTIVE_V3_GGUF)
     assert gguf_info["exists"] is True
     assert gguf_info["valid_magic"] is True
     assert gguf_info["bytes"] > 500_000_000  # ~940 MiB Q4_K_M GGUF
 
+
+def test_workstream_5_executive_v3_gguf_and_json_parser():
     eval_path = ROOT / "models" / "colab_distilled" / "executive_v3" / "executive_slm_eval.json"
     ev = json.loads(eval_path.read_text(encoding="utf-8"))
     assert ev["finetuned_eval"]["exact_match"] == 1.0
