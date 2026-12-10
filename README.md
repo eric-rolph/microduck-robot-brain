@@ -189,6 +189,24 @@ microduck-sim --steps 250 --onnx models/microduck_walk.onnx --headless
 microduck-eval
 microduck-check --dry-run
 microduck-run --interactive --dashboard
+microduck-video2duck --preset dance --output-dir runs/dance_report
+```
+
+### Video-to-Duck turnkey CLI (`microduck-video2duck`)
+
+Translate and evaluate bundled presets (`dance`, `tennis`), retargeted `.npz` clips, `.bvh` files, or raw `.mp4` videos zero-shot on Universal ReActor v3 (`universal_reactor_v3_5k.onnx`) with self-contained dark-themed HTML + JSON telemetry:
+
+```bash
+# Run immediately out-of-the-box on bundled clips (zero extra downloads)
+microduck-video2duck --preset dance --output-dir runs/dance_report
+microduck-video2duck --preset tennis --max-frames 100 --json
+
+# Validate inputs, clip shapes, and ONNX contract without MuJoCo physics
+microduck-video2duck --preset dance --dry-run --json
+
+# Evaluate your own retargeted .npz clip, .bvh mocap, or raw human .mp4 video
+microduck-video2duck path/to/clip.npz --output-dir runs/custom
+microduck-video2duck path/to/dance.mp4 --output-dir runs/video_eval  # requires opencv-python + mediapipe
 ```
 
 ### Build C++ real-time daemon
