@@ -1,0 +1,17 @@
+{
+  "tag": "v1",
+  "elapsed_s": 9359.2,
+  "num_envs": 4096,
+  "iterations": 3000,
+  "num_train_clips": 438,
+  "mean_ema_completion": 0.6377,
+  "p25_ema_completion": 0.5911,
+  "p50_ema_completion": 0.6427,
+  "p90_ema_completion": 0.7178,
+  "onnx": {
+    "onnx_path": "/content/universal_reactor_out/universal_reactor_v1.onnx",
+    "bytes": 2421404,
+    "ir_version": 8,
+    "valid": true
+  }
+}

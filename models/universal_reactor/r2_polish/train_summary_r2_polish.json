@@ -1,0 +1,17 @@
+{
+  "tag": "r2_polish",
+  "elapsed_s": 2980.6,
+  "num_envs": 4096,
+  "iterations": 1200,
+  "num_train_clips": 438,
+  "mean_ema_completion": 0.6366,
+  "p25_ema_completion": 0.5857,
+  "p50_ema_completion": 0.6368,
+  "p90_ema_completion": 0.7301,
+  "onnx": {
+    "onnx_path": "/mnt/c/Users/ericr/Documents/antigravity/radiant-davinci/models/universal_reactor/r2_polish/universal_reactor_r2_polish.onnx",
+    "bytes": 2421411,
+    "ir_version": 8,
+    "valid": true
+  }
+}
