@@ -9,8 +9,14 @@ and watch Microduck perform it on real 50 Hz BAM M6 MuJoCo physics!
 from __future__ import annotations
 
 import math
+import os
+import sys
 import tempfile
+import threading
 from pathlib import Path
+
+if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
+    os.environ.setdefault("MUJOCO_GL", "osmesa")
 
 import gradio as gr
 import imageio.v2 as imageio
@@ -25,7 +31,8 @@ from microduck_brain.universal_reactor_player import (
     UniversalReactorPlayer,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent if (HERE.parent / "microduck_brain").is_dir() else HERE
 MJCF_XML = ROOT / "microduck_brain" / "sim" / "mjcf" / "microduck_walk.xml"
 JOINT_NAMES_14 = (
     "left_hip_yaw", "left_hip_roll", "left_hip_pitch", "left_knee", "left_ankle",
@@ -34,8 +41,17 @@ JOINT_NAMES_14 = (
 )
 WORLD_DOWN = np.array([0.0, 0.0, -1.0], dtype=np.float64)
 
-_PLAYER = UniversalReactorPlayer(DEFAULT_UNIVERSAL_V3_ONNX)
-_BANK = MotionBankIndex(DEFAULT_HELD_OUT_5K_BANK)
+
+def _resolve_asset(local_name: str, fallback: Path) -> Path:
+    local = HERE / local_name
+    return local if local.is_file() else fallback
+
+
+_ONNX_PATH = _resolve_asset("universal_reactor_v3_5k.onnx", DEFAULT_UNIVERSAL_V3_ONNX)
+_BANK_PATH = _resolve_asset("universal_mocap_5k_held_out.npz", DEFAULT_HELD_OUT_5K_BANK)
+_PLAYER = UniversalReactorPlayer(_ONNX_PATH)
+_BANK = MotionBankIndex(_BANK_PATH)
+_PLAYER_LOCK = threading.Lock()
 
 
 def run_prompt_demo(prompt: str, max_seconds_per_move: float = 2.5) -> tuple[str, str]:
@@ -55,7 +71,6 @@ def run_prompt_demo(prompt: str, max_seconds_per_move: float = 2.5) -> tuple[str
     data.qpos[qadr] = clip.qpos[0, 7:21]
     mujoco.mj_forward(model, data)
 
-    _PLAYER.start(clip)
     prev_qvel = np.zeros(14, dtype=np.float32)
     ren = mujoco.Renderer(model, height=480, width=640)
     cam = mujoco.MjvCamera()
@@ -67,24 +82,29 @@ def run_prompt_demo(prompt: str, max_seconds_per_move: float = 2.5) -> tuple[str
     errs = []
     fell = False
     T = clip.num_frames - 1
-    for k in range(T):
-        gr = (data.xmat[tid].reshape(3, 3).T @ WORLD_DOWN).astype(np.float32)
-        if gr[2] > -0.35:
-            fell = True
-            break
-        gyro = data.qvel[3:6].astype(np.float32)
-        _, tgt, _ = _PLAYER.step(gyro, gr, data.qpos[qadr].astype(np.float32), prev_qvel)
-        prev_qvel = data.qvel[dadr].astype(np.float32).copy()
-        data.ctrl[:14] = tgt
-        for _ in range(4):
-            mujoco.mj_step(model, data)
-        errs.append(float(np.degrees(np.sqrt(np.mean((data.qpos[qadr] - clip.qpos[min(k + 1, T), 7:21]) ** 2)))))
-        if k % 2 == 0:
-            tx, ty = float(data.xpos[tid][0]), float(data.xpos[tid][1])
-            cam.lookat[:] = [tx, ty, 0.13]
-            cam.azimuth = 115.0 + 15.0 * math.sin(k * 0.02)
-            ren.update_scene(data, camera=cam)
-            frames.append(ren.render())
+    try:
+        with _PLAYER_LOCK:
+            _PLAYER.start(clip)
+            for k in range(T):
+                gr_vec = (data.xmat[tid].reshape(3, 3).T @ WORLD_DOWN).astype(np.float32)
+                if gr_vec[2] > -0.35:
+                    fell = True
+                    break
+                gyro = data.qvel[3:6].astype(np.float32)
+                _, tgt, _ = _PLAYER.step(gyro, gr_vec, data.qpos[qadr].astype(np.float32), prev_qvel)
+                prev_qvel = data.qvel[dadr].astype(np.float32).copy()
+                data.ctrl[:14] = tgt
+                for _ in range(4):
+                    mujoco.mj_step(model, data)
+                errs.append(float(np.degrees(np.sqrt(np.mean((data.qpos[qadr] - clip.qpos[min(k + 1, T), 7:21]) ** 2)))))
+                if k % 2 == 0:
+                    tx, ty = float(data.xpos[tid][0]), float(data.xpos[tid][1])
+                    cam.lookat[:] = [tx, ty, 0.13]
+                    cam.azimuth = 115.0 + 15.0 * math.sin(k * 0.02)
+                    ren.update_scene(data, camera=cam)
+                    frames.append(ren.render())
+    finally:
+        ren.close()
 
     tmp_mp4 = Path(tempfile.mkdtemp()) / "microduck_prompt2duck.mp4"
     imageio.mimsave(str(tmp_mp4), frames, fps=25)
