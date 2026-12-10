@@ -1,0 +1,338 @@
+{
+  "gpu": "NVIDIA L4",
+  "elapsed_s": 14766.4,
+  "num_envs": 4096,
+  "iterations": 4000,
+  "num_train_clips": 4859,
+  "train_ema_completion_mean": 0.6621,
+  "train_ema_err_deg_mean": 6.6,
+  "onnx_bytes": 5250920,
+  "bam_eval_train_400": {
+    "evaluated": 400,
+    "total_in_bank": 4859,
+    "completed": 397,
+    "pass_rate": 0.9925,
+    "mean_rmse_deg": 4.74,
+    "by_source": {
+      "bandai_namco": {
+        "evaluated": 241,
+        "completed": 241,
+        "pass_rate": 1.0,
+        "mean_rmse_deg": 3.39
+      },
+      "g1_moves": {
+        "evaluated": 15,
+        "completed": 15,
+        "pass_rate": 1.0,
+        "mean_rmse_deg": 3.81
+      },
+      "lafan1": {
+        "evaluated": 144,
+        "completed": 141,
+        "pass_rate": 0.9792,
+        "mean_rmse_deg": 7.09
+      }
+    },
+    "weakest_15": [
+      {
+        "clip_id": "lafan_aiming2_subject2_p16",
+        "category": "lafan_aiming",
+        "source_set": "lafan1",
+        "completed": false,
+        "fell": true,
+        "completion": 0.0545,
+        "rmse_deg": 25.47
+      },
+      {
+        "clip_id": "lafan_obstacles2_subject1_p05",
+        "category": "lafan_obstacles",
+        "source_set": "lafan1",
+        "completed": false,
+        "fell": true,
+        "completion": 0.9532,
+        "rmse_deg": 13.01
+      },
+      {
+        "clip_id": "lafan_fallAndGetUp1_subject1_p05",
+        "category": "lafan_fallandgetup",
+        "source_set": "lafan1",
+        "completed": false,
+        "fell": true,
+        "completion": 0.9636,
+        "rmse_deg": 12.26
+      },
+      {
+        "clip_id": "bn_dataset-2_run_active_055",
+        "category": "bn_run",
+        "source_set": "bandai_namco",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 16.47
+      },
+      {
+        "clip_id": "bn_dataset-2_run_active_043",
+        "category": "bn_run",
+        "source_set": "bandai_namco",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 16.23
+      },
+      {
+        "clip_id": "bn_dataset-2_run_active_007",
+        "category": "bn_run",
+        "source_set": "bandai_namco",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 14.91
+      },
+      {
+        "clip_id": "bn_dataset-2_run_active_019",
+        "category": "bn_run",
+        "source_set": "bandai_namco",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 14.78
+      },
+      {
+        "clip_id": "bn_dataset-2_run_normal_008",
+        "category": "bn_run",
+        "source_set": "bandai_namco",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 14.7
+      },
+      {
+        "clip_id": "bn_dataset-2_run_masculine_005",
+        "category": "bn_run",
+        "source_set": "bandai_namco",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 13.95
+      },
+      {
+        "clip_id": "bn_dataset-2_run_active_031",
+        "category": "bn_run",
+        "source_set": "bandai_namco",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 13.85
+      },
+      {
+        "clip_id": "lafan_pushAndStumble1_subject2_p20",
+        "category": "lafan_pushandstumble",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 12.19
+      },
+      {
+        "clip_id": "bn_dataset-1_dash_chimpira_001",
+        "category": "bn_dash",
+        "source_set": "bandai_namco",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 12.01
+      },
+      {
+        "clip_id": "lafan_fallAndGetUp2_subject3_p04",
+        "category": "lafan_fallandgetup",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 11.89
+      },
+      {
+        "clip_id": "lafan_pushAndFall1_subject4_p18",
+        "category": "lafan_pushandfall",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 11.7
+      },
+      {
+        "clip_id": "lafan_run1_subject2_p09",
+        "category": "lafan_run",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 11.4
+      }
+    ]
+  },
+  "bam_eval_held_out_zero_shot": {
+    "evaluated": 85,
+    "total_in_bank": 85,
+    "completed": 84,
+    "pass_rate": 0.9882,
+    "mean_rmse_deg": 4.57,
+    "by_source": {
+      "bandai_namco": {
+        "evaluated": 36,
+        "completed": 36,
+        "pass_rate": 1.0,
+        "mean_rmse_deg": 3.49
+      },
+      "g1_moves": {
+        "evaluated": 17,
+        "completed": 17,
+        "pass_rate": 1.0,
+        "mean_rmse_deg": 4.45
+      },
+      "lafan1": {
+        "evaluated": 32,
+        "completed": 31,
+        "pass_rate": 0.9688,
+        "mean_rmse_deg": 5.84
+      }
+    },
+    "weakest_15": [
+      {
+        "clip_id": "lafan_multipleActions1_subject4_p07",
+        "category": "lafan_multipleactions",
+        "source_set": "lafan1",
+        "completed": false,
+        "fell": true,
+        "completion": 0.9481,
+        "rmse_deg": 8.63
+      },
+      {
+        "clip_id": "bn_dataset-2_run_exhausted_009",
+        "category": "bn_run",
+        "source_set": "bandai_namco",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 11.34
+      },
+      {
+        "clip_id": "bn_dataset-2_run_masculine_033",
+        "category": "bn_run",
+        "source_set": "bandai_namco",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 11.04
+      },
+      {
+        "clip_id": "lafan_fallAndGetUp3_subject1_p09",
+        "category": "lafan_fallandgetup",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 10.13
+      },
+      {
+        "clip_id": "lafan_run2_subject4_p28",
+        "category": "lafan_run",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 9.19
+      },
+      {
+        "clip_id": "bn_dataset-2_run_youthful_044",
+        "category": "bn_run",
+        "source_set": "bandai_namco",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 8.92
+      },
+      {
+        "clip_id": "g1_B_SpinKarate_p3",
+        "category": "g1_karate",
+        "source_set": "g1_moves",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 8.68
+      },
+      {
+        "clip_id": "lafan_obstacles6_subject5_p10",
+        "category": "lafan_obstacles",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 8.67
+      },
+      {
+        "clip_id": "lafan_run2_subject4_p10",
+        "category": "lafan_run",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 8.44
+      },
+      {
+        "clip_id": "lafan_dance2_subject5_p19",
+        "category": "lafan_dance",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 8.06
+      },
+      {
+        "clip_id": "lafan_aiming2_subject5_p10",
+        "category": "lafan_aiming",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 8.0
+      },
+      {
+        "clip_id": "g1_B_SpinKarate_p2",
+        "category": "g1_karate",
+        "source_set": "g1_moves",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 7.59
+      },
+      {
+        "clip_id": "lafan_ground2_subject3_p08",
+        "category": "lafan_ground",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 7.56
+      },
+      {
+        "clip_id": "lafan_run2_subject4_p19",
+        "category": "lafan_run",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 7.4
+      },
+      {
+        "clip_id": "lafan_obstacles6_subject5_p28",
+        "category": "lafan_obstacles",
+        "source_set": "lafan1",
+        "completed": true,
+        "fell": false,
+        "completion": 1.0,
+        "rmse_deg": 7.15
+      }
+    ]
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "elapsed_s": 2225.9,
+  "total_attempted": 5218,
+  "total_feasible": 5102,
+  "total_rejected": 116,
+  "by_source": {
+    "bandai_namco": 2967,
+    "g1_moves": 192,
+    "lafan1": 1943
+  },
+  "num_categories": 41,
+  "train": {
+    "npz_path": "/content/universal_mocap_5k/universal_mocap_5k_train.npz",
+    "bytes": 211286402,
+    "num_clips": 4859,
+    "total_frames": 1500528,
+    "total_duration_min": 500.18,
+    "by_source": {
+      "bandai_namco": 2931,
+      "g1_moves": 175,
+      "lafan1": 1753
+    }
+  },
+  "held_out_zero_shot": {
+    "npz_path": "/content/universal_mocap_5k/universal_mocap_5k_held_out.npz",
+    "bytes": 4325830,
+    "num_clips": 85,
+    "total_frames": 30111,
+    "total_duration_min": 10.04,
+    "by_source": {
+      "bandai_namco": 36,
+      "g1_moves": 17,
+      "lafan1": 32
+    },
+    "held_out_source_files": 50
+  }
+}

@@ -1,7 +1,8 @@
-"""Universal Multi-Motion ReActor Runtime Player (`universal_reactor.onnx`: 98-D -> 14-D).
+"""Universal Multi-Motion ReActor Runtime Player (`98-D -> 14-D` v1/r2 AND `120-D -> 14-D` v3 5K).
 
-Executes ANY of the 478+ retargeted human mocap clips — OR any brand-new unseen `.bvh` file
-zero-shot — on Microduck 14-DOF BAM M6 hardware / MuJoCo physics using ONE single ONNX policy!
+Executes ANY of the 5,000+ retargeted human mocap clips (Bandai-Namco + Ubisoft LAFAN1 +
+exptech/g1-moves) — OR any brand-new unseen `.bvh` file zero-shot — on Microduck 14-DOF
+BAM M6 hardware / MuJoCo physics using ONE single ONNX policy!
 """
 
 from __future__ import annotations
@@ -15,9 +16,15 @@ import onnx
 import onnxruntime as ort
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_UNIVERSAL_ONNX: Path = ROOT / "models" / "universal_reactor" / "v1" / "universal_reactor_v1.onnx"
+DEFAULT_UNIVERSAL_V3_ONNX: Path = ROOT / "models" / "universal_reactor" / "v3_5k" / "universal_reactor_v3_5k.onnx"
+DEFAULT_UNIVERSAL_ONNX: Path = (
+    DEFAULT_UNIVERSAL_V3_ONNX
+    if DEFAULT_UNIVERSAL_V3_ONNX.is_file()
+    else ROOT / "models" / "universal_reactor" / "v1" / "universal_reactor_v1.onnx"
+)
 DEFAULT_TRAIN_BANK: Path = ROOT / "data" / "universal_reactor" / "universal_mocap_train.npz"
 DEFAULT_HELD_OUT_BANK: Path = ROOT / "data" / "universal_reactor" / "universal_mocap_held_out.npz"
+DEFAULT_HELD_OUT_5K_BANK: Path = ROOT / "models" / "universal_reactor" / "v3_5k" / "universal_mocap_5k_held_out.npz"
 
 
 @dataclass
@@ -78,7 +85,7 @@ class MotionBankIndex:
 
 
 class UniversalReactorPlayer:
-    """Closed-loop 50 Hz Universal Multi-Motion ReActor controller (`98-D -> 14-D`)."""
+    """Closed-loop 50 Hz Universal Multi-Motion ReActor controller (`98-D` v1/r2 or `120-D` v3 -> `14-D`)."""
 
     def __init__(self, onnx_path: Path | str = DEFAULT_UNIVERSAL_ONNX) -> None:
         self.onnx_path = Path(onnx_path)
@@ -87,8 +94,10 @@ class UniversalReactorPlayer:
 
         m = onnx.load(str(self.onnx_path))
         meta = {p.key: p.value for p in m.metadata_props}
+        self.schema = str(meta.get("schema", "universal-reactor-v1"))
         self.action_scale = float(meta.get("action_scale", "1.0"))
         self.lookahead_steps = tuple(int(x) for x in meta.get("lookahead_steps", "1,5,12").split(","))
+        self.far_horizon_step = int(meta["far_horizon_step"]) if "far_horizon_step" in meta else None
         self.default_pose = np.array(
             [float(x) for x in meta["default_joint_pos"].split(",")],
             dtype=np.float32,
@@ -99,6 +108,11 @@ class UniversalReactorPlayer:
         opts.inter_op_num_threads = 1
         self._sess = ort.InferenceSession(str(self.onnx_path), opts, providers=["CPUExecutionProvider"])
         self._in_name = self._sess.get_inputs()[0].name
+        in_shape = self._sess.get_inputs()[0].shape
+        self.obs_dim = int(in_shape[-1]) if in_shape and isinstance(in_shape[-1], int) else int(meta.get("obs_dim", "98"))
+        self.is_dual_horizon = (self.far_horizon_step is not None) or (self.obs_dim == 120) or ("v3" in self.schema)
+        if self.is_dual_horizon and self.far_horizon_step is None:
+            self.far_horizon_step = 10
         self._clip: MotionClipTrajectory | None = None
         self._cursor: int = 0
         self._last_action = np.zeros(14, dtype=np.float32)
@@ -128,13 +142,29 @@ class UniversalReactorPlayer:
         qpos_14: np.ndarray,
         prev_qvel_14: np.ndarray,
     ) -> np.ndarray:
-        """Assemble exact 98-D actor observation matching UniversalReactorEnv."""
+        """Assemble exact 98-D (v1/r2) or 120-D (v3 dual-horizon) actor observation."""
         clip = self.clip
         q_curr = np.asarray(qpos_14, dtype=np.float32).reshape(14)
         q_rel = q_curr - self.default_pose
         N = clip.num_frames
         look = [clip.qpos[min(self._cursor + dh, N - 1), 7:21] - q_curr for dh in self.lookahead_steps]
         idx1 = min(self._cursor + 1, N - 1)
+        if self.is_dual_horizon:
+            idx_far = min(self._cursor + int(self.far_horizon_step or 10), N - 1)
+            ref_tail = [
+                clip.grav_ref[idx1],
+                clip.grav_ref[idx_far],
+                clip.root_vel_local[idx1],
+                clip.root_vel_local[idx_far],
+                clip.foot_z_ref[idx1],
+                clip.foot_z_ref[idx_far],
+            ]
+        else:
+            ref_tail = [
+                clip.grav_ref[idx1],
+                clip.root_vel_local[idx1],
+                clip.foot_z_ref[idx1],
+            ]
         return np.concatenate([
             np.asarray(gyro, dtype=np.float32).reshape(3),
             np.asarray(grav, dtype=np.float32).reshape(3),
@@ -142,9 +172,7 @@ class UniversalReactorPlayer:
             np.asarray(prev_qvel_14, dtype=np.float32).reshape(14),
             self._last_action,
             *look,
-            clip.grav_ref[idx1],
-            clip.root_vel_local[idx1],
-            clip.foot_z_ref[idx1],
+            *ref_tail,
         ]).astype(np.float32)
 
     def step(
