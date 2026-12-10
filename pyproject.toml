@@ -45,6 +45,7 @@ microduck-run = "microduck_brain.cli:run_physical"
 microduck-sim = "microduck_brain.cli:run_sim"
 microduck-eval = "microduck_brain.cli:run_eval"
 microduck-check = "microduck_brain.cli:check_duck"
+microduck-video2duck = "microduck_brain.video2duck_cli:main"
 
 [project.entry-points."inspect_robots.embodiments"]
 microduck-sim-vel = "microduck_brain.inspect_robots_adapter:MicroduckSimEmbodiment"
