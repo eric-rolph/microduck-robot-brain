@@ -10,14 +10,12 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from huggingface_hub import HfApi
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo-id", type=str, default="eric-rolph/microduck-universal-reactor")
+    parser.add_argument("--repo-id", type=str, default="SilentMrE/microduck-universal-reactor")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -37,6 +35,8 @@ def main() -> None:
         print(f"  {src.relative_to(ROOT)} ({src.stat().st_size:,} B) -> {dst}")
     if args.dry_run:
         return
+
+    from huggingface_hub import HfApi
 
     api = HfApi()
     api.create_repo(repo_id=args.repo_id, repo_type="model", exist_ok=True)
