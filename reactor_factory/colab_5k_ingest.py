@@ -404,17 +404,17 @@ def download_all_mocap_datasets(raw_root: Path) -> None:
     if not bn_dir.exists():
         _run(f"git clone --depth 1 https://github.com/BandaiNamcoResearchInc/Bandai-Namco-Research-Motiondataset.git {bn_dir}")
 
-    # 2. Ubisoft LAFAN1 (77 long studio BVHs via Git LFS -> ~2,000+ 7s phrases!)
-    lafan_dir = raw_root / "lafan1"
+    # 2. Ubisoft LAFAN1 (77 long studio BVHs via direct 137 MB zip — fast, zero git-lfs hang!)
     lafan_bvh_dir = raw_root / "lafan1_bvh"
     if not lafan_bvh_dir.exists() or len(list(lafan_bvh_dir.rglob("*.bvh"))) < 50:
-        _run("which git-lfs >/dev/null 2>&1 || (apt-get -qq update && apt-get -qq install -y git-lfs)")
-        _run("git lfs install")
-        if not lafan_dir.exists():
-            _run(f"git clone --depth 1 https://github.com/ubisoft/ubisoft-laforge-animation-dataset.git {lafan_dir}")
-        _run(f"git -C {lafan_dir} lfs pull")
-        lafan_zip = lafan_dir / "lafan1" / "lafan1.zip"
-        if lafan_zip.is_file():
+        lafan_zip = raw_root / "lafan1.zip"
+        if not lafan_zip.is_file() or lafan_zip.stat().st_size < 50_000_000:
+            _run(
+                "curl -fL --retry 4 --connect-timeout 20 --max-time 300 "
+                "https://media.githubusercontent.com/media/ubisoft/ubisoft-laforge-animation-dataset/master/lafan1/lafan1.zip "
+                f"-o {lafan_zip}"
+            )
+        if lafan_zip.is_file() and lafan_zip.stat().st_size >= 50_000_000:
             lafan_bvh_dir.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(lafan_zip, "r") as zf:
                 zf.extractall(lafan_bvh_dir)

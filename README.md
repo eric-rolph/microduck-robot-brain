@@ -15,17 +15,22 @@
 ## Verified Breakthroughs & Benchmarks (Real 50 Hz BAM M6 MuJoCo Physics)
 
 ### 1. Universal Multi-Motion ReActor (`5,102` Clips → 1 ONNX)
-A single `5.01 MiB` ONNX policy (`models/universal_reactor/v3_5k/universal_reactor_v3_5k.onnx`) trained across **Bandai-Namco Motion Dataset 1 & 2**, **Ubisoft LAFAN1**, and **`exptech/g1-moves`** (`4,859` train clips / `500.2` min across 41 categories) executes **arbitrary unseen `.bvh` files and real human videos zero-shot** with zero per-clip RL retraining:
+One compact ONNX policy trained across **Bandai-Namco Motion Dataset 1 & 2**, **Ubisoft LAFAN1**, and **`exptech/g1-moves`** (`4,859` train clips / `500.2` min across 41 categories) executes **arbitrary unseen `.bvh` files and real human videos zero-shot** with zero per-clip RL retraining:
 
-| Model | Obs → Act | Capacity | Training Bank | Original 40-Clip Held-Out | 85-Clip 3-Dataset Unseen Zero-Shot |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `universal_reactor_v1.onnx` (`2.31 MiB`) | `98-D → 14-D` | `512→512→256` | `438` clips | `40/40` (`100.0%`), `5.01°` RMSE | — |
-| `universal_reactor_r2_polish.onnx` (`2.31 MiB`) | `98-D → 14-D` | `512→512→256` | `438` clips | `39/40` (`97.5%`), `4.57°` RMSE | — |
-| **`universal_reactor_v3_5k.onnx`** (`5.01 MiB`) | **`120-D → 14-D`** | **`1024→768→512`** | **`4,859` clips** | **`40/40` (`100.0%`), `3.96°` RMSE** | **`84/85` (`98.82%`), `4.57°` RMSE** |
+| Model | Size | Obs → Act | Hardware Profile | 85-Clip 3-Dataset Unseen Zero-Shot | Push Stress (`0.25 m/s` + `±1°` Backlash) | 1-Thread CPU (`p50`) |
+| :--- | :---: | :---: | :--- | :---: | :---: | :---: |
+| `universal_reactor_v1.onnx` | `2.31 MiB` | `98-D → 14-D` | 14-DOF BAM M6 (`438` clips) | `40/40` (`100%`, `5.01°` v1 bench) | — | — |
+| `universal_reactor_r2_polish.onnx` | `2.31 MiB` | `98-D → 14-D` | 14-DOF BAM M6 (`438` clips) | `39/40` (`97.5%`, `4.57°` v1 bench) | — | — |
+| **`universal_reactor_v3_5k.onnx`** | `5.01 MiB` | `120-D → 14-D` | 14-DOF BAM M6 (`4,859` clips) | `84/85` (`98.8%`, `4.57°`) · `40/40` (`3.96°` v1 bench) | — | — |
+| **`universal_reactor_v4_mouth_v1.onnx`** | `5.03 MiB` | **`124-D → 15-D`** | **Dec 2026 `mouth-v1` + `±1°` backlash + metal-gear + voltage sag + push DR** | **`85/85` (`100.0%`)**, `5.70°` RMSE (`2.82°` beak) | **`84/85` (`98.8%`)**, `5.90°` RMSE | `0.238 ms` (`4,223 Hz`) |
+| **`universal_reactor_v4_pi_fast.onnx`** | **`521 KiB`** | **`124-D → 15-D`** | **Distilled `256→256→128` Pi-Fast Student (10× smaller & faster!)** | **`85/85` (`100.0%`)**, `5.74°` RMSE (`2.84°` beak) | **`85/85` (`100.0%`)**, **`5.87°` RMSE** | **`0.023 ms` (`41,099 Hz`)** |
 
-- **Per-Dataset Strictly Unseen Zero-Shot (`0%` source-file overlap):** Bandai-Namco **`36/36` (`100%`, `3.49°`)** · G1-Moves **`17/17` (`100%`, `4.45°`)** · Ubisoft LAFAN1 **`31/32` (`96.9%`, `5.84°`)**.
+- **Per-Dataset Strictly Unseen Zero-Shot (`0%` source-file overlap):**
+  - `v4_pi_fast` (`521 KiB`, `±1°` backlash + `0.25 m/s` push): Bandai-Namco **`36/36` (`100%`)** · G1-Moves **`17/17` (`100%`)** · Ubisoft LAFAN1 **`32/32` (`100%`)**!
+  - `v3_5k` (`5.01 MiB`, 14-DOF): Bandai-Namco **`36/36` (`100%`, `3.49°`)** · G1-Moves **`17/17` (`100%`, `4.45°`)** · Ubisoft LAFAN1 **`31/32` (`96.9%`, `5.84°`)**.
 - **Video-to-Duck (`reactor_factory/video_to_duck.py`):** Translates raw online `.mp4` human videos → 3D skeleton + `.bvh` → real BAM M6 execution zero-shot (`musepose_dance.mp4`: `100%`, `0` falls, `8.27°` RMSE; Roger Federer `gvhmr_tennis.mp4`: `100%`, `0` falls, `6.52°` RMSE).
 - **Prompt-to-Duck (`microduck_brain/prompt_to_duck.py`):** Natural-language choreography planner (`"bow politely, dance salsa, perform spin karate, then sprint forward"`) stitches unseen 3-dataset clips continuously for `11.88 s` with `0` resets, `0` falls, and `4.07°` RMSE.
+- **HuggingFace Hub:** Published at https://huggingface.co/SilentMrE/microduck-universal-reactor (models, benchmarks, and Gradio Space in [`hf_release/`](hf_release/)).
 
 ### 2. Official Pollen Robotics Arena 5/5 Grand Slam + Autonomy Stack
 - **5/5 Official Arena Sweep (`pollen-robotics/microduck-arena`):** `tug-of-war` (`+144.0 cm` 5/5 vs `+2.3 cm`), `sock-heist-6m` (`10.105 s` vs `16.982 s`, `-40.5%`), `hill-climb-1m5` (`4.690 s` vs `5.870 s`, `-20.1%`), `sprint-2m` (`4.188 s` vs `4.886 s`, `-14.3%`), `roller-sprint-2m` (`3.037 s` vs `3.132 s`, `-3.0%`).

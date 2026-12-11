@@ -495,8 +495,8 @@ def make_universal_reactor_v4_mouth_env_cfg(
                 "event_name": "push_robot",
                 "push_stages": [
                     {"step": 0, "velocity_range": {"x": (-0.05, 0.05), "y": (-0.05, 0.05)}},
-                    {"step": 800 * NUM_STEPS_PER_ENV, "velocity_range": {"x": (-0.18, 0.18), "y": (-0.18, 0.18)}},
-                    {"step": 1800 * NUM_STEPS_PER_ENV, "velocity_range": {"x": (-0.28, 0.28), "y": (-0.28, 0.28)}},
+                    {"step": 600 * NUM_STEPS_PER_ENV, "velocity_range": {"x": (-0.18, 0.18), "y": (-0.18, 0.18)}},
+                    {"step": 1300 * NUM_STEPS_PER_ENV, "velocity_range": {"x": (-0.28, 0.28), "y": (-0.28, 0.28)}},
                 ],
             },
         ),
@@ -506,8 +506,8 @@ def make_universal_reactor_v4_mouth_env_cfg(
                 "reward_name": "action_rate_l2",
                 "weight_stages": [
                     {"step": 0, "weight": -0.06},
-                    {"step": 1000 * NUM_STEPS_PER_ENV, "weight": -0.18},
-                    {"step": 2200 * NUM_STEPS_PER_ENV, "weight": -0.35},
+                    {"step": 700 * NUM_STEPS_PER_ENV, "weight": -0.18},
+                    {"step": 1500 * NUM_STEPS_PER_ENV, "weight": -0.35},
                 ],
             },
         ),
@@ -517,8 +517,8 @@ def make_universal_reactor_v4_mouth_env_cfg(
                 "reward_name": "track_leg_joints",
                 "weight_stages": [
                     {"step": 0, "weight": 5.5},
-                    {"step": 1400 * NUM_STEPS_PER_ENV, "weight": 6.8},
-                    {"step": 2600 * NUM_STEPS_PER_ENV, "weight": 7.5},
+                    {"step": 1000 * NUM_STEPS_PER_ENV, "weight": 6.8},
+                    {"step": 1800 * NUM_STEPS_PER_ENV, "weight": 7.5},
                 ],
             },
         ),
@@ -533,7 +533,7 @@ def make_universal_reactor_v4_rl_cfg() -> RslRlOnPolicyRunnerCfg:
     return RslRlOnPolicyRunnerCfg(
         seed=42,
         num_steps_per_env=NUM_STEPS_PER_ENV,
-        max_iterations=3500,
+        max_iterations=2400,
         save_interval=1000,
         experiment_name="universal_reactor_v4_mouth_v1",
         run_name="v4_mouth_v1_backlash_push",

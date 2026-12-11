@@ -12,36 +12,38 @@ tags:
 library_name: onnxruntime
 ---
 
-# Microduck Universal ReActor (`v3_5k` & `v4_mouth_v1`)
+# Microduck Universal ReActor (`v3_5k`, `v4_mouth_v1`, & `v4_pi_fast`)
 
-**One single `5.01 MiB` ONNX policy that executes 5,102 human mocap motions — AND arbitrary unseen `.bvh` files or raw human videos zero-shot — on Pollen Robotics' Microduck under real 50 Hz BAM M6 MuJoCo torque physics.**
+**Single compact ONNX policies (`521 KiB` – `5.03 MiB`) that execute 5,102 human mocap motions — AND arbitrary unseen `.bvh` files or raw online human videos zero-shot — on Pollen Robotics' Microduck under real 50 Hz BAM M6 MuJoCo torque physics (including Dec 2026 `15-DOF mouth-v1`, `±1°` serial servo backlash, metal-gear current limits, battery voltage sag, and external push perturbations).**
 
 ## Key Benchmarks (Real 50 Hz BAM M6 MuJoCo Physics)
 
-| Model | Obs → Act | Capacity | Training Bank | Original 40-Clip Held-Out | 85-Clip 3-Dataset Unseen Zero-Shot |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `universal_reactor_v1.onnx` (`2.31 MiB`) | `98-D → 14-D` | `512→512→256` | `438` clips | `40/40` (`100.0%`), `5.01°` RMSE | — |
-| `universal_reactor_r2_polish.onnx` (`2.31 MiB`) | `98-D → 14-D` | `512→512→256` | `438` clips | `39/40` (`97.5%`), `4.57°` RMSE | — |
-| **`universal_reactor_v3_5k.onnx`** (`5.01 MiB`) | **`120-D → 14-D`** | **`1024→768→512`** | **`4,859` clips (`500.2 min`)** | **`40/40` (`100.0%`), `3.96°` RMSE** | **`84/85` (`98.82%`), `4.57°` RMSE** |
+| Model | Size | Obs → Act | Hardware Profile | 85-Clip 3-Dataset Unseen Zero-Shot | Push Stress (`0.25 m/s` + `±1°` Backlash) | 1-Thread CPU (`p50` / `p99`) |
+| :--- | :---: | :---: | :--- | :---: | :---: | :---: |
+| `v3_5k/universal_reactor_v3_5k.onnx` | `5.01 MiB` | `120-D → 14-D` | 14-DOF BAM M6 (`4,859` clips) | `84/85` (`98.8%`, `4.57°`) · `40/40` (`3.96°` v1 bench) | — | — |
+| **`v4_mouth_v1/universal_reactor_v4_mouth_v1.onnx`** | `5.03 MiB` | **`124-D → 15-D`** | **Dec 2026 `mouth-v1` + `±1°` backlash + metal-gear + voltage sag + push DR** | **`85/85` (`100.0%`)**, `5.70°` RMSE (`2.82°` beak) | **`84/85` (`98.8%`)**, `5.90°` RMSE | `0.238 ms` / `0.274 ms` (`4,223 Hz`) |
+| **`v4_mouth_v1/universal_reactor_v4_pi_fast.onnx`** | **`521 KiB`** | **`124-D → 15-D`** | **Distilled `256→256→128` Raspberry Pi Student (10× smaller & faster!)** | **`85/85` (`100.0%`)**, `5.74°` RMSE (`2.84°` beak) | **`85/85` (`100.0%`)**, **`5.87°` RMSE** | **`0.023 ms` / `0.040 ms` (`41,099 Hz`)** |
 
-### Per-Dataset Unseen Zero-Shot Breakdown (`v3_5k`, 0% Source-File Overlap)
-- **Bandai-Namco Motion Dataset 1 & 2:** **`36 / 36` (`100.0%`)**, **`3.49°` RMSE**
-- **`exptech/g1-moves` (Dance & Spin Karate):** **`17 / 17` (`100.0%`)**, **`4.45°` RMSE**
-- **Ubisoft LAFAN1 (AAA Studio Mocap):** **`31 / 32` (`96.88%`)**, **`5.84°` RMSE**
-- **Video-to-Duck (Raw Online Human Videos → 3D Pose → Microduck Zero-Shot):**
+### Per-Dataset Strictly Unseen Zero-Shot (`0%` Source-File Overlap)
+- **`v4_pi_fast.onnx` (`521 KiB`, `±1°` Backlash + `0.25 m/s` Mid-Motion Shove):**
+  - Bandai-Namco: **`36 / 36` (`100.0%`)**, `4.87°` RMSE
+  - `exptech/g1-moves`: **`17 / 17` (`100.0%`)**, `5.57°` RMSE
+  - Ubisoft LAFAN1: **`32 / 32` (`100.0%`)**, `7.16°` RMSE
+- **Video-to-Duck (Raw Online Human Videos → 3D Pose → Microduck Zero-Shot on `v3_5k`):**
   - Solo Dance (`musepose_dance.mp4`): **`100.0%` completion, `0` falls** (`8.27°` RMSE)
   - Roger Federer Tennis (`gvhmr_tennis.mp4`): **`100.0%` completion, `0` falls** (`6.52°` RMSE)
 
 ## Quick Start
 
 ```python
-from microduck_brain.universal_reactor_player import UniversalReactorPlayer, MotionBankIndex
+from microduck_brain.universal_reactor_player import UniversalReactorPlayer
 from microduck_brain.prompt_to_duck import plan_choreography_from_prompt
 
-player = UniversalReactorPlayer("universal_reactor_v3_5k.onnx")
+# Auto-detects 14-DOF (v3) or 15-DOF mouth-v1 (v4 / v4_pi_fast)!
+player = UniversalReactorPlayer("v4_mouth_v1/universal_reactor_v4_pi_fast.onnx")
 plan = plan_choreography_from_prompt("bow politely, dance salsa, perform spin karate, then sprint forward")
 player.start(plan.trajectory)
 ```
 
-Full codebase, Arena Grand Slam policies, Video-to-Duck pipeline, and C++20 real-time daemon:
+Full codebase, Arena 5/5 Grand Slam policies, Video-to-Duck, Prompt-to-Duck, and C++20 real-time daemon:
 https://github.com/eric-rolph/microduck-robot-brain

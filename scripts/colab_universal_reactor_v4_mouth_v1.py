@@ -1,19 +1,19 @@
-"""100%-Colab Runner: Universal ReActor v4 (`15-DOF mouth-v1` + Backlash + Push DR + Pi-Fast Student).
+"""100%-Colab Restart-Proof Runner: Universal ReActor v4 (`15-DOF mouth-v1` + Backlash + Push DR + Pi-Fast).
 
-Runs ENTIRELY on Google Colab GPU (ZERO local RTX 5090 usage!):
-  1. Clones latest Dec 2026 `pollen-robotics/microduck_rl` (`main`) & runs `uv sync --frozen`
-  2. Builds the 5,102-clip 3-dataset bank (`colab_5k_ingest.py`)
+Fault-tolerant across Colab/host disconnects via private HF checkpoint cache
+(`SilentMrE/microduck-v4-checkpoints`, token read silently from `/content/.hf_tok`):
+  1. Clones Dec 2026 `pollen-robotics/microduck_rl` (`main`) & runs `uv sync --frozen`
+  2. Downloads cached 5,102-clip bank from private HF in ~5s (or builds once via
+     `colab_5k_ingest.py` and uploads to private HF cache so it NEVER rebuilds!)
   3. Trains Teacher `universal_reactor_v4_mouth_v1.onnx` (`124-D -> 15-D`, `1024->768->512`,
-     3,500 iters) with `±1°` real servo backlash, metal-gear XL330 + 1 A current limit,
-     battery voltage sag (`6.5-8.2 V`), firmware lag (`15-30 ms`), slippery/rough friction
-     (`0.45-1.40`), and ramped external push perturbations (`±0.28 m/s` XY)!
+     2,400 iters) in 600-iter checkpointed stages (`600 -> 1200 -> 1800 -> 2400`),
+     uploading `model_latest.pt` to private HF after every 600 iters & auto-resuming on startup!
   4. Distills Pi-Fast Student `universal_reactor_v4_pi_fast.onnx` (`256->256->128`, ~0.42 MiB)
-     on `300,000` live Teacher rollout transitions on GPU (~2 min)!
+     on `300,000` live Teacher transitions on GPU (~2 min)!
   5. Evaluates BOTH Teacher and Pi-Fast Student on ALL 85 strictly unseen zero-shot clips
-     (clean AND under random ±0.25 m/s external pushes!) on exact 15-DOF backlash BAM M6
-     physics + benchmarks single-thread CPU latency (`ms/step`) for Raspberry Pi deployment!
-  6. Bundles both ONNXs, audit JSON, and latency benchmark into
-     `/content/universal_reactor_v4_mouth_v1_results.zip`.
+     (clean AND under ±0.25 m/s external pushes!) + benchmarks single-thread CPU latency!
+  6. Bundles results into `/content/universal_reactor_v4_mouth_v1_results.zip` AND backs up
+     final artifacts to private HF (`final/`).
 """
 
 from __future__ import annotations
@@ -31,11 +31,24 @@ os.environ["WANDB_MODE"] = "disabled"
 WORK = Path("/content/microduck_rl")
 BANK_DIR = Path("/content/universal_mocap_5k")
 OUT_DIR = Path("/content/universal_reactor_v4_out")
+HF_CKPT_REPO = "SilentMrE/microduck-v4-checkpoints"
+
+
+def _load_hf_token() -> str | None:
+    p = Path("/content/.hf_tok")
+    if p.is_file():
+        tok = p.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    return os.environ.get("HF_TOKEN")
 
 
 def run(cmd: str, cwd: Path | None = None) -> None:
     env = os.environ.copy()
     env["PATH"] = f"{Path.home() / '.local/bin'}:/usr/local/bin:{env.get('PATH', '')}"
+    tok = _load_hf_token()
+    if tok:
+        env["HF_TOKEN"] = tok
     print(f"\n>>> $ {cmd}", flush=True)
     proc = subprocess.Popen(
         cmd, shell=True, cwd=str(cwd) if cwd else None, env=env,
@@ -50,13 +63,48 @@ def run(cmd: str, cwd: Path | None = None) -> None:
         raise RuntimeError(f"Command failed (exit={ret}): {cmd}")
 
 
+def write_bank_sync_script(path: Path) -> None:
+    code = r'''
+import os, shutil, sys
+from pathlib import Path
+from huggingface_hub import HfApi, hf_hub_download
+
+REPO = "SilentMrE/microduck-v4-checkpoints"
+BANK_DIR = Path("/content/universal_mocap_5k")
+BANK_DIR.mkdir(parents=True, exist_ok=True)
+tok = os.environ.get("HF_TOKEN")
+mode = sys.argv[1]
+
+if mode == "pull":
+    for fn in ("universal_mocap_5k_train.npz", "universal_mocap_5k_held_out.npz", "bank_5k_manifest.json"):
+        dst = BANK_DIR / fn
+        if dst.is_file() and dst.stat().st_size > 100:
+            continue
+        try:
+            p = hf_hub_download(REPO, filename=f"bank_5k/{fn}", repo_type="model", token=tok)
+            shutil.copyfile(p, dst)
+            print(f"[hf-cache] Pulled {fn} ({dst.stat().st_size:,} B)", flush=True)
+        except Exception:
+            print(f"[hf-cache] {fn} not cached yet.", flush=True)
+elif mode == "push":
+    api = HfApi(token=tok)
+    for fn in ("universal_mocap_5k_train.npz", "universal_mocap_5k_held_out.npz", "bank_5k_manifest.json"):
+        src = BANK_DIR / fn
+        if src.is_file():
+            api.upload_file(path_or_fileobj=str(src), path_in_repo=f"bank_5k/{fn}", repo_id=REPO, repo_type="model")
+            print(f"[hf-cache] Cached {fn} to private HF!", flush=True)
+'''
+    path.write_text(code.lstrip(), encoding="utf-8")
+
+
 def write_remote_v4_script(path: Path) -> None:
     code = r'''
 from __future__ import annotations
-import json, math, os, sys, time
+import json, math, os, shutil, sys, time
 from dataclasses import asdict
 from pathlib import Path
 import numpy as np, onnx, onnxruntime as ort, torch, torch.nn as nn
+from huggingface_hub import HfApi, hf_hub_download
 
 sys.path.insert(0, "/content")
 from mjlab.envs import ManagerBasedRlEnv
@@ -66,6 +114,9 @@ from universal_reactor_v4_mouth_v1_task import (
     ACTUATED_JOINT_NAMES_14, ACTUATED_JOINT_NAMES_15, FAR_HORIZON_STEP, LOOKAHEAD_STEPS_V4,
     make_universal_reactor_v4_mouth_env_cfg, make_universal_reactor_v4_rl_cfg,
 )
+
+HF_REPO = "SilentMrE/microduck-v4-checkpoints"
+HF_TOK = os.environ.get("HF_TOKEN")
 
 class _ActorWrap(nn.Module):
     def __init__(self, actor_mod: nn.Module) -> None:
@@ -128,9 +179,8 @@ def benchmark_cpu_latency(onnx_path: Path, n_iters: int = 2000) -> dict:
         "max_hz_single_thread": round(1000.0 / max(1e-6, float(np.mean(arr))), 1),
     }
 
-@torch.no_grad()
+@torch.inference_mode()
 def eval_policy_on_ho_gpu(policy_mod: nn.Module, ho_bank: Path, *, push_mps: float = 0.0) -> dict:
-    """Evaluate all 85 strictly unseen zero-shot clips in parallel on exact 15-DOF backlash GPU env!"""
     raw = np.load(ho_bank, allow_pickle=False)
     n_clips = len(raw["clip_ids"])
     cids = raw["clip_ids"].tolist()
@@ -139,7 +189,6 @@ def eval_policy_on_ho_gpu(policy_mod: nn.Module, ho_bank: Path, *, push_mps: flo
     cfg = make_universal_reactor_v4_mouth_env_cfg(str(ho_bank), play=True)
     cfg.scene.num_envs = n_clips
     cfg.seed = 900
-    # Disable random pushes unless stress-testing, then apply deterministic mid-clip push!
     if "push_robot" in cfg.events:
         del cfg.events["push_robot"]
     if "push_magnitude" in cfg.curriculum:
@@ -149,7 +198,6 @@ def eval_policy_on_ho_gpu(policy_mod: nn.Module, ho_bank: Path, *, push_mps: flo
     cmd = env.command_manager.get_term("mocap")
     robot = env.scene["robot"]
 
-    # Assign env i -> clip i starting at frame 0 (exact full-clip zero-shot rollout!)
     all_ids = torch.arange(n_clips, device="cuda:0")
     env.reset()
     cmd.env_clip[:] = all_ids
@@ -174,7 +222,7 @@ def eval_policy_on_ho_gpu(policy_mod: nn.Module, ho_bank: Path, *, push_mps: flo
     err_sum = np.zeros(n_clips, dtype=np.float64)
     mouth_err_sum = np.zeros(n_clips, dtype=np.float64)
 
-    push_step = 75  # Apply external shove at t=1.50s mid-motion!
+    push_step = 75
     rng = np.random.default_rng(1234)
     push_angles = rng.uniform(0.0, 2.0 * math.pi, size=n_clips)
 
@@ -245,23 +293,22 @@ def eval_policy_on_ho_gpu(policy_mod: nn.Module, ho_bank: Path, *, push_mps: flo
         "by_source": by_source,
     }
 
-def distill_pi_fast_student(teacher_wrap: nn.Module, raw_env: ManagerBasedRlEnv, n_rollout_steps: int = 80) -> nn.Module:
-    """Collect ~320k live Teacher transitions from the 15-DOF backlash+push env & distill 256-256-128 student!"""
+def distill_pi_fast_student(teacher_wrap: nn.Module, raw_env: ManagerBasedRlEnv, n_rollout_steps: int = 75) -> nn.Module:
     print(f"\n[v4-distill] Collecting {n_rollout_steps * raw_env.num_envs:,} live Teacher transitions...", flush=True)
     teacher = teacher_wrap.eval().to("cuda:0")
     obs_list, act_list = [], []
-    obs_dict, _ = raw_env.reset()
-    obs = obs_dict["actor"]
-    with torch.no_grad():
-        for step in range(n_rollout_steps):
+    with torch.inference_mode():
+        obs_dict, _ = raw_env.reset()
+        obs = obs_dict["actor"]
+        for _ in range(n_rollout_steps):
             act = teacher(obs)
-            obs_list.append(obs.cpu())
-            act_list.append(act.cpu())
+            obs_list.append(obs.cpu().numpy().copy())
+            act_list.append(act.cpu().numpy().copy())
             obs_dict, _, _, _, _ = raw_env.step(act)
             obs = obs_dict["actor"]
 
-    X = torch.cat(obs_list, dim=0)
-    Y = torch.cat(act_list, dim=0)
+    X = torch.from_numpy(np.concatenate(obs_list, axis=0))
+    Y = torch.from_numpy(np.concatenate(act_list, axis=0))
     obs_mean = X.mean(dim=0)
     obs_std = X.std(dim=0).clamp(min=1e-4)
 
@@ -274,14 +321,12 @@ def distill_pi_fast_student(teacher_wrap: nn.Module, raw_env: ManagerBasedRlEnv,
     print(f"[v4-distill] Training 256->256->128 Pi-Fast Student on {N:,} samples ({epochs} epochs)...", flush=True)
     for ep in range(epochs):
         perm = torch.randperm(N)
-        loss_acc = 0.0
-        nb = 0
+        loss_acc, nb = 0.0, 0
         for i in range(0, N, bs):
             idx = perm[i : i + bs]
             xb = X[idx].to("cuda:0", non_blocking=True)
             yb = Y[idx].to("cuda:0", non_blocking=True)
-            pred = student(xb)
-            loss = torch.nn.functional.mse_loss(pred, yb)
+            loss = torch.nn.functional.mse_loss(student(xb), yb)
             opt.zero_grad(); loss.backward(); opt.step()
             loss_acc += float(loss.item()); nb += 1
         sched.step()
@@ -289,13 +334,22 @@ def distill_pi_fast_student(teacher_wrap: nn.Module, raw_env: ManagerBasedRlEnv,
             print(f"  [distill] epoch {ep+1:2d}/{epochs} | action_mse={loss_acc/nb:.6f}", flush=True)
     return student.eval().cpu()
 
+def _upload_hf(local_path: Path, remote_path: str) -> None:
+    if not HF_TOK or not local_path.is_file():
+        return
+    try:
+        HfApi(token=HF_TOK).upload_file(path_or_fileobj=str(local_path), path_in_repo=remote_path, repo_id=HF_REPO, repo_type="model")
+        print(f"[hf-ckpt] Backed up -> {HF_REPO}/{remote_path}", flush=True)
+    except Exception as exc:
+        print(f"[hf-ckpt] Warning backup failed: {exc}", flush=True)
+
 def main():
     t0 = time.time()
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
     gpu_name = torch.cuda.get_device_properties(0).name
-    num_envs = 6144 if vram_gb >= 36.0 else 4096
-    iters = 3500
-    print(f"[v4-mouth] GPU={gpu_name} ({vram_gb:.1f} GB) -> num_envs={num_envs}, iterations={iters}", flush=True)
+    num_envs = 6144 if vram_gb >= 36.0 else (4096 if vram_gb >= 20.0 else 2048)
+    target_iters = 2400
+    print(f"[v4-mouth] GPU={gpu_name} ({vram_gb:.1f} GB) -> num_envs={num_envs}, target_iters={target_iters}", flush=True)
 
     train_bank = Path("/content/universal_mocap_5k/universal_mocap_5k_train.npz")
     ho_bank = Path("/content/universal_mocap_5k/universal_mocap_5k_held_out.npz")
@@ -309,8 +363,8 @@ def main():
     env_cfg.seed = 42
 
     rl_cfg = make_universal_reactor_v4_rl_cfg()
-    rl_cfg.max_iterations = iters
-    rl_cfg.save_interval = 1000
+    rl_cfg.max_iterations = target_iters
+    rl_cfg.save_interval = 600
     cfg_dict = asdict(rl_cfg)
     _mlp_keys = {"class_name", "hidden_dims", "activation", "obs_normalization", "distribution_cfg", "stochastic"}
     for k in ("actor", "critic"):
@@ -324,13 +378,34 @@ def main():
 
     vec_env = RslRlVecEnvWrapper(raw_env, clip_actions=rl_cfg.clip_actions)
     runner = OnPolicyRunner(vec_env, cfg_dict, log_dir=str(log_dir), device="cuda:0")
-    runner.learn(num_learning_iterations=iters, init_at_random_ep_len=True)
+
+    # Auto-resume from private HF checkpoint if a previous run was interrupted!
+    if HF_TOK:
+        try:
+            ckpt_p = hf_hub_download(HF_REPO, filename="v4_mouth_v1/model_latest.pt", repo_type="model", token=HF_TOK)
+            runner.load(str(ckpt_p), load_optimizer=True)
+            print(f"[v4-mouth] RESUMED from HF checkpoint @ iter {runner.current_learning_iteration}!", flush=True)
+            # Align env common_step_counter with resumed iteration so curriculum resumes smoothly
+            raw_env.common_step_counter = int(runner.current_learning_iteration) * int(rl_cfg.num_steps_per_env)
+        except Exception:
+            print("[v4-mouth] No prior HF checkpoint found; starting fresh from iter 0.", flush=True)
+
+    # Train in 600-iter checkpointed stages with automatic HF backup after each stage!
+    for milestone in (600, 1200, 1800, 2400):
+        cur = int(getattr(runner, "current_learning_iteration", 0))
+        if cur >= milestone:
+            continue
+        delta = milestone - cur
+        print(f"\n[v4-mouth] Stage training: iter {cur} -> {milestone} (+{delta} iters)...", flush=True)
+        runner.learn(num_learning_iterations=delta, init_at_random_ep_len=True)
+        stage_ckpt = log_dir / f"model_stage_{milestone}.pt"
+        runner.save(str(stage_ckpt))
+        _upload_hf(stage_ckpt, "v4_mouth_v1/model_latest.pt")
 
     cmd = raw_env.command_manager.get_term("mocap")
     actor_mod = runner.alg.actor if hasattr(runner.alg, "actor") else runner.alg.policy
     teacher_wrap = _ActorWrap(actor_mod).eval()
 
-    # Distill Pi-Fast 256->256->128 student while the GPU backlash+push env is still hot!
     student_mod = distill_pi_fast_student(teacher_wrap, raw_env, n_rollout_steps=75)
     raw_env.close()
 
@@ -364,7 +439,7 @@ def main():
         "gpu": gpu_name,
         "elapsed_s": round(time.time() - t0, 1),
         "num_envs": num_envs,
-        "iterations": iters,
+        "iterations": target_iters,
         "num_train_clips": int(cmd.num_clips),
         "hardware_sim_to_real": {
             "dof": 15,
@@ -388,7 +463,11 @@ def main():
             "cpu_latency_1thread": lat_student,
         },
     }
-    (out_dir / "v4_mouth_v1_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary_p = out_dir / "v4_mouth_v1_summary.json"
+    summary_p.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    _upload_hf(teacher_onnx, "final/universal_reactor_v4_mouth_v1.onnx")
+    _upload_hf(student_onnx, "final/universal_reactor_v4_pi_fast.onnx")
+    _upload_hf(summary_p, "final/v4_mouth_v1_summary.json")
     print("\n=== UNIVERSAL REACTOR V4 MOUTH-V1 + PI-FAST COMPLETE ===", json.dumps(summary, indent=2), flush=True)
 
 if __name__ == "__main__":
@@ -405,16 +484,18 @@ def main() -> None:
         run("uv sync --frozen", cwd=WORK)
     run("uv pip install --python .venv/bin/python -q onnxscript huggingface_hub", cwd=WORK)
 
-    # Stage 1: Build 5,102-clip 3-dataset bank directly on Colab CPU!
+    sync_script = Path("/content/sync_bank_hf.py")
+    write_bank_sync_script(sync_script)
+    run(f".venv/bin/python {sync_script} pull", cwd=WORK)
+
     if not (BANK_DIR / "universal_mocap_5k_train.npz").is_file():
         run(".venv/bin/python /content/colab_5k_ingest.py --target-clips 5400", cwd=WORK)
+        run(f".venv/bin/python {sync_script} push", cwd=WORK)
 
-    # Stage 2: Train 15-DOF mouth-v1 + backlash + push Teacher & distill Pi-Fast Student!
     script_path = Path("/content/run_v4_mouth_train_distill.py")
     write_remote_v4_script(script_path)
     run(f".venv/bin/python {script_path}", cwd=WORK)
 
-    # Stage 3: Bundle both ONNXs & stress-audit report
     zip_path = Path("/content/universal_reactor_v4_mouth_v1_results.zip")
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for p in (
