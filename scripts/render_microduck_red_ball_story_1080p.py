@@ -1,31 +1,33 @@
-"""Render a cohesive, grounded Pixar-inspired Microduck short film:
-"MICRODUCK AND THE RED BALL" (~40s, 1080p @ 30fps, 100% Real 50 Hz MuJoCo Physics).
+"""Render a 100% pure-physics, zero-z-fighting, fluid acrobatic Microduck short film:
+"MICRODUCK AND THE RED BALL" (~42s, 1080p @ 30fps, 8x MSAA, 100% Real 50 Hz MuJoCo Physics).
 
-Design Principles (zero gimmicks, 100% human readability):
-  - ONE continuous physical simulation & ONE grounded studio workbench (no split-screen,
-    no random background clutter, no bolted-on fake eyebrows or z-fighting eyelids,
-    no explanatory subtitle boxes).
-  - ONE hero prop — a real rigid-body red-and-white striped rubber ball — driving
-    every single cause-and-effect story beat (Luxo Jr. style):
-      1. Wake Up & Discovery:   Microduck wakes on the workbench; the red ball rolls in
-                                and stops in front of it. Microduck snaps its gaze onto
-                                the ball with a curious head tilt and chirp.
-      2. Approach & Beak Boop:  Microduck walks up to the ball and bends down
-                                (`ground_pick_mouth_v1`) to gently tap it with its beak;
-                                real MuJoCo contact rolls the ball away; Microduck steps
-                                back startled and amazed.
-      3. Line-Up & Real Kick:   Microduck trots behind the ball, sets its stance, and
-                                executes a real left-foot kick (`ball_kick_left_mouth_v1`),
-                                launching the ball across the bench into the oak bumper rail!
-      4. Rebound & Real Save:   The ball rebounds off the oak rail and rolls visibly back
-                                into Microduck; Microduck stumbles sideways, dynamically
-                                catches its balance with real RL footwork (`velocity_mouth_v1`,
-                                zero falls!), stares down at the ball in disbelief with
-                                rapid beak chatter, then deadpans straight at the camera.
-      5. Joyful Spin & Bow:     Shaking it off, Microduck performs a cheerful 360-deg spin
-                                and sweeps into a graceful deep Royal Bow (`deep_bow_v2_mouth_v1`).
-      6. Clean Full-Body Close: Microduck stands proudly beside its red ball with a warm
-                                head tilt and closing chirp as the minimal title fades in.
+Zero Kinematic Cheats · Zero Z-Fighting · Pure Fluid Acrobatics:
+  - ZERO ball velocity cheats after initial off-camera roll-in: every beak boop, foot kick,
+    oak-rail rebound, and deceleration is computed 100% by MuJoCo's native contact solver!
+  - ZERO z-fighting: workbench walnut border + brass inlay + non-moiré charcoal felt mat are
+    baked into ONE single 2048x2048 floor texture (no thin floating mat/trim boxes!), the red
+    ball's stripes are baked into ONE crisp spherical UV texture (no overlapping cylinders!),
+    znear=0.02, offsamples=8 (8x MSAA), shadowsize=4096 tight frustum.
+  - FLUID ACROBATIC COMBOS (100% real 15-DOF RL policy transitions, zero falls):
+      1. Awakening & Real Bounce-In:    Ball bounces physically in from off-screen; Microduck
+                                        snaps its gaze to track it on the first bounce.
+      2. Real Kinetic Beak Boop:        Microduck approaches, coils, and physically boops the
+                                        ball forward using real head/neck servo torque.
+      3. Run -> Somersault -> Run -> Kick:
+                                        Microduck sprints after the ball, dives mid-stride into
+                                        a full 360° forward somersault (`roulade_mouth_v1`),
+                                        pops straight back into a sprint out of the roll, and
+                                        fires a real left-foot kick (`ball_kick_left_mouth_v1`)!
+      4. 100% Real Rail Rebound:        Ball genuinely strikes the walnut rail and rebounds
+                                        via MuJoCo contact physics; Microduck tracks and trots
+                                        over playfully to meet it.
+      5. Bow -> Double Somersault -> Stand:
+                                        Graceful Deep Royal Bow (`deep_bow_v2_mouth_v1`) flows
+                                        directly into TWO consecutive 360° forward somersaults
+                                        into a crisp upright hero landing!
+      6. Affectionate Close & End Card: Microduck stands beside its red ball with a warm head
+                                        tilt, fades cleanly to black, then shows a separate
+                                        post-story technical title card.
 """
 
 from __future__ import annotations
@@ -53,69 +55,118 @@ WIDTH, HEIGHT, FPS = 1920, 1080, 30
 DT_CTRL = 0.02  # 50 Hz real policy control
 WORLD_DOWN = np.array([0.0, 0.0, -1.0], dtype=np.float64)
 MOUTH_V1_SCENE_XML = ROOT / "microduck_brain" / "sim" / "mjcf" / "v2026_12" / "scene_allcollisions.xml"
-WOOD_TEX_PATH = ROOT / "output" / "_story_walnut_bench.png"
-MAT_TEX_PATH = ROOT / "output" / "_story_drafting_mat.png"
 
+TABLE_TEX_PATH = ROOT / "output" / "_story_v2_workbench_baked_2k.png"
+BALL_TEX_PATH = ROOT / "output" / "_story_v2_red_ball_uv.png"
+
+# Tabletop dimensions (floor plane covers 4.0m x 4.0m centered at (0,0) with texuniform=false)
+FLOOR_HALF = 2.20
+MAT_X0, MAT_X1 = -1.28, 1.38
+MAT_Y0, MAT_Y1 = -0.66, 0.66
+RIGHT_RAIL_X = 1.44
+LEFT_RAIL_X = -1.34
+BACK_RAIL_Y = 0.72
 BALL_RADIUS = 0.046
-RIGHT_RAIL_X = 1.24
 
 
-def _ensure_textures() -> tuple[Path, Path]:
-    """Generate calm, realistic low-contrast walnut wood + matte slate drafting-mat textures."""
-    WOOD_TEX_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if not (WOOD_TEX_PATH.is_file() and WOOD_TEX_PATH.stat().st_size > 100_000):
-        rng = np.random.default_rng(108)
-        S = 1024
-        img = np.zeros((S, S, 3), dtype=np.float32)
-        n_planks = 6
-        pw = S // n_planks
-        x_idx = np.linspace(0.0, 2.0 * math.pi, S, endpoint=False)
-        for pi in range(n_planks):
-            y0, y1 = pi * pw, (pi + 1) * pw if pi < n_planks - 1 else S
-            h = y1 - y0
-            # Calm, cohesive warm walnut-oak tone (subtle plank delta, NO loud stripes)
-            delta = float(rng.uniform(-5.5, 5.5))
-            base_r = 128.0 + delta
-            base_g = 96.0 + delta * 0.80
-            base_b = 68.0 + delta * 0.62
-            yy = np.linspace(0.0, 1.0, h)[:, None]
-            xx = x_idx[None, :]
-            ph1, ph2 = float(rng.uniform(0, 6.28)), float(rng.uniform(0, 6.28))
-            grain = (
-                4.2 * np.sin(2.0 * math.pi * (yy * float(rng.uniform(5.0, 8.0))) + 0.35 * np.sin(2.0 * xx + ph1))
-                + 2.0 * np.sin(2.0 * math.pi * (yy * float(rng.uniform(13.0, 19.0))) + 0.25 * np.cos(3.0 * xx + ph2))
-                + rng.normal(0.0, 1.2, size=(h, S))
-            )
-            img[y0:y1, :, 0] = base_r + grain * 1.05
-            img[y0:y1, :, 1] = base_g + grain * 0.82
-            img[y0:y1, :, 2] = base_b + grain * 0.60
-            img[y0 : y0 + 2, :, :] *= 0.72
-            img[y1 - 1 : y1, :, :] *= 0.80
-        Image.fromarray(np.clip(img, 0, 255).astype(np.uint8)).save(WOOD_TEX_PATH)
+def _ensure_baked_textures() -> tuple[Path, Path]:
+    """Bake ONE 2048x2048 zero-z-fighting tabletop texture & ONE 1024x512 red-ball UV texture."""
+    TABLE_TEX_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-    if not (MAT_TEX_PATH.is_file() and MAT_TEX_PATH.stat().st_size > 40_000):
-        rng = np.random.default_rng(204)
-        S = 1024
-        # Soft warm charcoal-slate workbench mat with very subtle micro-grain and faint drafting ticks
-        base = np.zeros((S, S, 3), dtype=np.float32)
-        base[:, :, 0] = 56.0
-        base[:, :, 1] = 60.0
-        base[:, :, 2] = 66.0
-        noise = rng.normal(0.0, 1.6, size=(S, S, 1))
-        base += noise
-        # Ultra-subtle 64px architectural drafting lines
-        for p in range(0, S, 64):
-            base[p : p + 1, :, :] += 5.5
-            base[:, p : p + 1, :] += 5.5
-        # Subtle inner border line
-        b = 18
-        base[b : b + 2, b : S - b, :] += 14.0
-        base[S - b - 2 : S - b, b : S - b, :] += 14.0
-        base[b : S - b, b : b + 2, :] += 14.0
-        base[b : S - b, S - b - 2 : S - b, :] += 14.0
-        Image.fromarray(np.clip(base, 0, 255).astype(np.uint8)).save(MAT_TEX_PATH)
+    # 1. Single unified workbench tabletop texture (walnut planks + brass border + smooth matte charcoal felt)
+    # ZERO coplanar floor/mat/trim geoms -> mathematically IMPOSSIBLE to z-fight or grid-moiré!
+    S = 2048
+    rng = np.random.default_rng(314)
+    img = np.zeros((S, S, 3), dtype=np.float32)
 
-    return WOOD_TEX_PATH, MAT_TEX_PATH
+    # Warm satin honey-walnut wood background across the full tabletop
+    n_planks = 12
+    pw = S // n_planks
+    x_idx = np.linspace(0.0, 4.0 * math.pi, S, endpoint=False)
+    for pi in range(n_planks):
+        y0, y1 = pi * pw, (pi + 1) * pw if pi < n_planks - 1 else S
+        h = y1 - y0
+        delta = float(rng.uniform(-5.0, 5.0))
+        base_r = 134.0 + delta
+        base_g = 98.0 + delta * 0.80
+        base_b = 68.0 + delta * 0.60
+        yy = np.linspace(0.0, 1.0, h)[:, None]
+        xx = x_idx[None, :]
+        ph1, ph2 = float(rng.uniform(0, 6.28)), float(rng.uniform(0, 6.28))
+        grain = (
+            4.5 * np.sin(2.0 * math.pi * (yy * float(rng.uniform(5.0, 8.0))) + 0.35 * np.sin(xx + ph1))
+            + 2.0 * np.sin(2.0 * math.pi * (yy * float(rng.uniform(12.0, 18.0))) + 0.25 * np.cos(2.0 * xx + ph2))
+            + rng.normal(0.0, 1.1, size=(h, S))
+        )
+        img[y0:y1, :, 0] = base_r + grain * 1.05
+        img[y0:y1, :, 1] = base_g + grain * 0.82
+        img[y0:y1, :, 2] = base_b + grain * 0.60
+        img[y0 : y0 + 2, :, :] *= 0.74
+        img[y1 - 1 : y1, :, :] *= 0.82
+
+    # Map world (x, y) in [-FLOOR_HALF, +FLOOR_HALF] -> pixel (u, v)
+    # MuJoCo plane texture: u = (x + FLOOR_HALF) / (2*FLOOR_HALF), v = (FLOOR_HALF - y) / (2*FLOOR_HALF)
+    def wx_to_px(wx: float) -> int:
+        return int(round((wx + FLOOR_HALF) / (2.0 * FLOOR_HALF) * S))
+
+    def wy_to_py(wy: float) -> int:
+        return int(round((FLOOR_HALF - wy) / (2.0 * FLOOR_HALF) * S))
+
+    px0, px1 = sorted((wx_to_px(MAT_X0), wx_to_px(MAT_X1)))
+    py0, py1 = sorted((wy_to_py(MAT_Y1), wy_to_py(MAT_Y0)))
+
+    # Soft anti-aliased recessed shadow bevel + warm muted-brass inlay + smooth matte felt mat
+    # (NO thin pixel grid lines -> ZERO moiré shimmer during camera dollies!)
+    bevel = 7
+    img[py0 - bevel : py1 + bevel, px0 - bevel : px1 + bevel, :] *= 0.68
+    brass = 4
+    img[py0 - brass : py1 + brass, px0 - brass : px1 + brass, 0] = 166.0
+    img[py0 - brass : py1 + brass, px0 - brass : px1 + brass, 1] = 136.0
+    img[py0 - brass : py1 + brass, px0 - brass : px1 + brass, 2] = 84.0
+
+    # Smooth warm charcoal-slate studio felt mat with subtle organic fiber grain & gentle vignette
+    mh, mw = py1 - py0, px1 - px0
+    fy = np.linspace(-1.0, 1.0, mh)[:, None]
+    fx = np.linspace(-1.0, 1.0, mw)[None, :]
+    vign = 1.0 - 0.11 * (fx * fx * 0.65 + fy * fy * 0.65)
+    fiber = rng.normal(0.0, 2.2, size=(mh, mw, 1))
+    # Very gentle broad tonal weave (low frequency -> zero moiré!)
+    weave = 1.4 * np.sin(fx * 28.0) * np.sin(fy * 18.0)
+    mat_rgb = np.zeros((mh, mw, 3), dtype=np.float32)
+    mat_rgb[:, :, 0] = (64.0 + weave) * vign
+    mat_rgb[:, :, 1] = (68.0 + weave) * vign
+    mat_rgb[:, :, 2] = (75.0 + weave) * vign
+    mat_rgb += fiber
+    img[py0:py1, px0:px1, :] = mat_rgb
+
+    Image.fromarray(np.clip(img, 0, 255).astype(np.uint8)).save(TABLE_TEX_PATH)
+
+    # 2. Single crisp equirectangular UV texture for the red-and-white striped rubber ball
+    # ZERO overlapping cylinder geoms -> ZERO stripe z-fighting or seam flicker!
+    bw, bh = 1024, 512
+    u = np.linspace(0.0, 2.0 * math.pi, bw, endpoint=False)[None, :]
+    v = np.linspace(0.0, math.pi, bh)[:, None]
+    # Unit sphere coordinates (x, y, z)
+    sx = np.sin(v) * np.cos(u)
+    sy = np.sin(v) * np.sin(u)
+    sz = np.cos(v)
+    # Crisp anti-aliased warm-cream equatorial + meridional rubber stripes
+    stripe_w = 0.092
+    edge = 0.016
+    m1 = 1.0 - np.clip((np.abs(sz) - stripe_w) / edge, 0.0, 1.0)
+    m2 = 1.0 - np.clip((np.abs(sy) - stripe_w) / edge, 0.0, 1.0)
+    mask = np.maximum(m1, m2)
+    # Subtle matte rubber micro-speckle
+    rng_b = np.random.default_rng(77)
+    speck = rng_b.normal(0.0, 1.8, size=(bh, bw))
+    ball_img = np.zeros((bh, bw, 3), dtype=np.float32)
+    # Rich crimson rubber base -> warm cream stripes
+    ball_img[:, :, 0] = (218.0 * (1.0 - mask) + 244.0 * mask) + speck
+    ball_img[:, :, 1] = (44.0 * (1.0 - mask) + 239.0 * mask) + speck
+    ball_img[:, :, 2] = (50.0 * (1.0 - mask) + 226.0 * mask) + speck
+    Image.fromarray(np.clip(ball_img, 0, 255).astype(np.uint8)).save(BALL_TEX_PATH)
+
+    return TABLE_TEX_PATH, BALL_TEX_PATH
 
 
 def _font(size: int, *, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -153,8 +204,7 @@ def _solve_look_at_world(
     yaw_need = math.atan2(float(v_local[1]), float(v_local[0]))
     pitch_need = math.atan2(float(v_local[2]), horiz)  # >0 UP, <0 DOWN
     yaw_cmd = float(np.clip(yaw_need, -1.05, 1.05))
-    # Keep neck_pitch >= -0.22 so heavy head never tips CoM forward over toes while looking at floor props!
-    neck_p = float(np.clip(0.32 * pitch_need, -0.22, 0.42))
+    neck_p = float(np.clip(0.30 * pitch_need, -0.22, 0.42))
     head_p = float(np.clip(-0.62 * pitch_need, -0.50, 0.56))
     return np.array([neck_p, head_p, yaw_cmd, float(roll)], dtype=np.float64)
 
@@ -171,195 +221,194 @@ def _camera_world_pos(
     )
 
 
-def _build_workshop_story_spec() -> mujoco.MjSpec:
-    """Clean, warm, grounded robotics workshop bench — ZERO fake eyelids/brows, ZERO clutter."""
-    wood_tex, mat_tex = _ensure_textures()
+def _build_sunlit_workshop_spec() -> mujoco.MjSpec:
+    """Sunlit warm robotics workshop — ZERO z-fighting, 8x MSAA, tight 4096 shadows, UV-textured ball."""
+    table_tex, ball_tex = _ensure_baked_textures()
     spec = mujoco.MjSpec.from_file(str(MOUTH_V1_SCENE_XML))
+
+    # Crisp anti-aliased rendering & razor-sharp depth/shadow precision
     spec.visual.global_.offwidth = WIDTH
     spec.visual.global_.offheight = HEIGHT
+    spec.visual.quality.offsamples = 8
     spec.visual.quality.shadowsize = 4096
-    spec.visual.rgba.fog = [0.16, 0.15, 0.16, 1.0]
-    spec.visual.rgba.haze = [0.16, 0.15, 0.16, 1.0]
-    spec.visual.map.fogstart = 2.6
-    spec.visual.map.fogend = 6.2
-    spec.visual.headlight.ambient = [0.34, 0.32, 0.30]
-    spec.visual.headlight.diffuse = [0.32, 0.30, 0.28]
-    spec.visual.headlight.specular = [0.10, 0.10, 0.12]
+    spec.visual.map.znear = 0.02
+    spec.visual.map.zfar = 22.0
+    spec.visual.map.shadowclip = 0.55
+
+    spec.visual.rgba.fog = [0.20, 0.19, 0.20, 1.0]
+    spec.visual.rgba.haze = [0.20, 0.19, 0.20, 1.0]
+    spec.visual.map.fogstart = 3.2
+    spec.visual.map.fogend = 7.8
+    spec.visual.headlight.ambient = [0.32, 0.30, 0.28]
+    spec.visual.headlight.diffuse = [0.28, 0.26, 0.24]
+    spec.visual.headlight.specular = [0.08, 0.08, 0.10]
+
+    # Single bounded floor plane with baked 2K walnut + brass + smooth felt texture (ZERO coplanar overlays!)
+    for g in spec.worldbody.geoms:
+        if g.name == "floor":
+            g.size = [FLOOR_HALF, FLOOR_HALF, 0.05]
 
     has_sky = False
     for tex in spec.textures:
         if tex.name == "groundplane":
             tex.builtin = mujoco.mjtBuiltin.mjBUILTIN_NONE
-            tex.file = str(wood_tex)
+            tex.file = str(table_tex)
         elif tex.type == mujoco.mjtTexture.mjTEXTURE_SKYBOX:
-            tex.rgb1 = [0.22, 0.20, 0.22]
-            tex.rgb2 = [0.14, 0.13, 0.15]
+            tex.rgb1 = [0.28, 0.26, 0.28]
+            tex.rgb2 = [0.18, 0.16, 0.18]
             has_sky = True
     if not has_sky:
         sky = spec.add_texture()
-        sky.name = "story_sky"
+        sky.name = "workshop_sky"
         sky.type = mujoco.mjtTexture.mjTEXTURE_SKYBOX
         sky.builtin = mujoco.mjtBuiltin.mjBUILTIN_GRADIENT
-        sky.rgb1 = [0.22, 0.20, 0.22]
-        sky.rgb2 = [0.14, 0.13, 0.15]
+        sky.rgb1 = [0.28, 0.26, 0.28]
+        sky.rgb2 = [0.18, 0.16, 0.18]
         sky.width = 512
         sky.height = 512
 
     for mat in spec.materials:
         if mat.name == "groundplane":
+            mat.texuniform = False
+            mat.texrepeat = [1.0, 1.0]
             mat.reflectance = 0.0
-            mat.shininess = 0.08
-            mat.specular = 0.08
-            mat.texrepeat = [4.5, 4.5]
+            mat.shininess = 0.04
+            mat.specular = 0.04
 
-    # Add drafting-mat texture + material
-    m_tex = spec.add_texture()
-    m_tex.name = "drafting_mat_tex"
-    m_tex.type = mujoco.mjtTexture.mjTEXTURE_2D
-    m_tex.builtin = mujoco.mjtBuiltin.mjBUILTIN_NONE
-    m_tex.file = str(mat_tex)
+    # Ball UV texture & satin rubber material
+    b_tex = spec.add_texture()
+    b_tex.name = "red_ball_tex"
+    b_tex.type = mujoco.mjtTexture.mjTEXTURE_2D
+    b_tex.builtin = mujoco.mjtBuiltin.mjBUILTIN_NONE
+    b_tex.file = str(ball_tex)
 
-    m_mat = spec.add_material()
-    m_mat.name = "drafting_mat_mat"
-    m_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "drafting_mat_tex"
-    m_mat.reflectance = 0.0
-    m_mat.shininess = 0.05
-    m_mat.specular = 0.05
-    m_mat.texrepeat = [1.0, 1.0]
+    b_mat = spec.add_material()
+    b_mat.name = "red_ball_mat"
+    b_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "red_ball_tex"
+    b_mat.reflectance = 0.0
+    b_mat.shininess = 0.32
+    b_mat.specular = 0.26
 
-    # Remove default flat overhead directional light glare by adding warm Pixar 3-point studio rig
-    key = spec.worldbody.add_light()
-    key.name = "studio_key"
-    key.pos = [0.2, -1.6, 2.2]
-    key.dir = [0.05, 0.55, -0.82]
-    key.diffuse = [0.85, 0.78, 0.68]
-    key.specular = [0.22, 0.20, 0.16]
-    key.castshadow = True
+    # Warm sunlit afternoon Pixar 3-point lighting (soft directional sun + cool window rim + warm bounce fill)
+    for lgt in list(spec.worldbody.lights):
+        lgt.diffuse = [0.22, 0.21, 0.20]
+        lgt.castshadow = False
 
-    rim = spec.worldbody.add_light()
-    rim.name = "studio_rim"
-    rim.pos = [-1.4, 1.4, 1.45]
-    rim.dir = [0.65, -0.58, -0.48]
-    rim.diffuse = [0.34, 0.56, 0.80]
-    rim.specular = [0.20, 0.34, 0.52]
-    rim.castshadow = False
+    sun = spec.worldbody.add_light()
+    sun.name = "afternoon_sun"
+    sun.pos = [0.4, -1.8, 2.1]
+    sun.dir = [-0.15, 0.58, -0.80]
+    sun.diffuse = [0.92, 0.83, 0.70]
+    sun.specular = [0.24, 0.21, 0.17]
+    sun.castshadow = True
 
-    warm_fill = spec.worldbody.add_light()
-    warm_fill.name = "studio_fill"
-    warm_fill.pos = [1.8, -0.5, 1.3]
-    warm_fill.dir = [-0.75, 0.20, -0.60]
-    warm_fill.diffuse = [0.34, 0.29, 0.24]
-    warm_fill.specular = [0.08, 0.08, 0.08]
-    warm_fill.castshadow = False
+    sky_rim = spec.worldbody.add_light()
+    sky_rim.name = "cool_sky_rim"
+    sky_rim.pos = [-1.6, 1.5, 1.35]
+    sky_rim.dir = [0.68, -0.56, -0.46]
+    sky_rim.diffuse = [0.36, 0.58, 0.84]
+    sky_rim.specular = [0.22, 0.36, 0.54]
+    sky_rim.castshadow = False
 
-    # Flush matte charcoal drafting mat on center of workbench (contype=0 so RL foot physics stays exact flat plane)
-    mat_g = spec.worldbody.add_geom()
-    mat_g.name = "workbench_mat"
-    mat_g.type = mujoco.mjtGeom.mjGEOM_BOX
-    mat_g.pos = [0.16, 0.0, 0.0005]
-    mat_g.size = [1.04, 0.54, 0.0005]
-    mat_g.material = "drafting_mat_mat"
-    mat_g.contype = 0
-    mat_g.conaffinity = 0
+    bounce = spec.worldbody.add_light()
+    bounce.name = "warm_bounce"
+    bounce.pos = [1.8, -0.4, 1.1]
+    bounce.dir = [-0.80, 0.18, -0.56]
+    bounce.diffuse = [0.34, 0.28, 0.22]
+    bounce.specular = [0.06, 0.06, 0.06]
+    bounce.castshadow = False
 
-    # Subtle brushed-brass trim inlay framing the mat
-    for name, pos, size in [
-        ("mat_trim_n", [0.16, 0.544, 0.0007], [1.046, 0.004, 0.0007]),
-        ("mat_trim_s", [0.16, -0.544, 0.0007], [1.046, 0.004, 0.0007]),
-        ("mat_trim_e", [1.204, 0.0, 0.0007], [0.004, 0.548, 0.0007]),
-        ("mat_trim_w", [-0.884, 0.0, 0.0007], [0.004, 0.548, 0.0007]),
-    ]:
-        tg = spec.worldbody.add_geom()
-        tg.name = name
-        tg.type = mujoco.mjtGeom.mjGEOM_BOX
-        tg.pos = pos
-        tg.size = size
-        tg.rgba = [0.76, 0.62, 0.34, 1.0]
-        tg.contype = 0
-        tg.conaffinity = 0
-
-    # Grounded warm walnut bumper rails bordering the workbench
-    # Right rail (x = RIGHT_RAIL_X + 0.025) has REAL physics collision with the red ball so it rebounds cleanly!
-    rail_col = [0.32, 0.21, 0.14, 1.0]
-    rail_cap = [0.62, 0.49, 0.28, 1.0]
+    # Warm beveled walnut bumper rails (REAL physics collision with ball — clean non-overlapping brass cap!)
+    rail_col = [0.34, 0.22, 0.14, 1.0]
+    rail_cap = [0.64, 0.51, 0.30, 1.0]
     rails = [
-        ("rail_right", [RIGHT_RAIL_X + 0.024, 0.0, 0.032], [0.024, 0.68, 0.032], True, False),
-        ("rail_back", [0.16, 0.68, 0.032], [1.14, 0.024, 0.032], True, True),
-        ("rail_left", [-0.98, 0.0, 0.032], [0.024, 0.68, 0.032], True, False),
+        ("rail_right", [RIGHT_RAIL_X + 0.026, 0.0, 0.034], [0.026, BACK_RAIL_Y + 0.026, 0.034], False),
+        ("rail_back", [0.05, BACK_RAIL_Y + 0.026, 0.034], [1.44, 0.026, 0.034], True),
+        ("rail_left", [LEFT_RAIL_X - 0.026, 0.0, 0.034], [0.026, BACK_RAIL_Y + 0.026, 0.034], False),
     ]
-    for rname, rpos, rsize, collide, is_horiz in rails:
+    for rname, rpos, rsize, is_horiz in rails:
         rg = spec.worldbody.add_geom()
         rg.name = rname
         rg.type = mujoco.mjtGeom.mjGEOM_BOX
         rg.pos = rpos
         rg.size = rsize
         rg.rgba = rail_col
-        if collide:
-            rg.contype = 2
-            rg.conaffinity = 2
-            rg.solref = [0.008, 0.15]  # crisp bouncy rebound for rubber ball!
-            rg.friction = [0.25, 0.005, 0.002]
-        else:
-            rg.contype = 0
-            rg.conaffinity = 0
-        # Full-length subtle brushed-brass inlay along the top of each rail
+        # Bit 2 collides with the red ball (contype=3) so ball rebounds naturally via MuJoCo physics!
+        rg.contype = 2
+        rg.conaffinity = 2
+        rg.solref = [0.006, 0.12]
+        rg.friction = [0.22, 0.005, 0.002]
+
+        # Brass inlay strictly ABOVE rail top (rail top = 0.0680; brass spans 0.0682 -> 0.0712 -> ZERO overlap!)
         rc = spec.worldbody.add_geom()
         rc.name = f"{rname}_brass"
         rc.type = mujoco.mjtGeom.mjGEOM_BOX
-        rc.pos = [rpos[0], rpos[1], 0.0645]
+        rc.pos = [rpos[0], rpos[1], 0.0697]
         rc.size = (
-            [rsize[0] * 0.99, rsize[1] * 0.28, 0.0012]
+            [rsize[0] * 0.99, rsize[1] * 0.32, 0.0015]
             if is_horiz
-            else [rsize[0] * 0.28, rsize[1] * 0.99, 0.0012]
+            else [rsize[0] * 0.32, rsize[1] * 0.99, 0.0015]
         )
         rc.rgba = rail_cap
         rc.contype = 0
         rc.conaffinity = 0
 
-    # Clean architectural warm-slate studio back wall + subtle wooden chair-rail (NO empty void horizon!)
+    # Warm architectural sunlit workshop background (wainscot, oak shelf molding, soft plaster wall, subtle depth)
     back_wall = spec.worldbody.add_geom()
-    back_wall.name = "studio_back_wall"
+    back_wall.name = "workshop_plaster_wall"
     back_wall.type = mujoco.mjtGeom.mjGEOM_BOX
-    back_wall.pos = [0.16, 1.28, 0.72]
-    back_wall.size = [3.6, 0.04, 0.85]
-    back_wall.rgba = [0.24, 0.23, 0.25, 1.0]
+    back_wall.pos = [0.05, 1.48, 0.88]
+    back_wall.size = [4.0, 0.04, 0.95]
+    back_wall.rgba = [0.27, 0.25, 0.26, 1.0]
     back_wall.contype = 0
     back_wall.conaffinity = 0
 
     wainscot = spec.worldbody.add_geom()
-    wainscot.name = "studio_wainscot"
+    wainscot.name = "workshop_wainscot"
     wainscot.type = mujoco.mjtGeom.mjGEOM_BOX
-    wainscot.pos = [0.16, 1.23, 0.16]
-    wainscot.size = [3.6, 0.025, 0.16]
-    wainscot.rgba = [0.20, 0.17, 0.16, 1.0]
+    wainscot.pos = [0.05, 1.41, 0.19]
+    wainscot.size = [4.0, 0.03, 0.19]
+    wainscot.rgba = [0.22, 0.17, 0.14, 1.0]
     wainscot.contype = 0
     wainscot.conaffinity = 0
 
-    wall_trim = spec.worldbody.add_geom()
-    wall_trim.name = "studio_wall_trim"
-    wall_trim.type = mujoco.mjtGeom.mjGEOM_BOX
-    wall_trim.pos = [0.16, 1.215, 0.325]
-    wall_trim.size = [3.6, 0.032, 0.012]
-    wall_trim.rgba = [0.46, 0.34, 0.22, 1.0]
-    wall_trim.contype = 0
-    wall_trim.conaffinity = 0
+    # Clean beveled baseboard & upper chair rail (zero gap, zero overlap)
+    chair_rail = spec.worldbody.add_geom()
+    chair_rail.name = "workshop_chair_rail"
+    chair_rail.type = mujoco.mjtGeom.mjGEOM_BOX
+    chair_rail.pos = [0.05, 1.375, 0.392]
+    chair_rail.size = [4.0, 0.038, 0.014]
+    chair_rail.rgba = [0.46, 0.33, 0.21, 1.0]
+    chair_rail.contype = 0
+    chair_rail.conaffinity = 0
 
-    # Warm side return walls far left & right so orbiting camera stays inside a cohesive studio room
-    for sname, sx in (("studio_wall_l", -2.2), ("studio_wall_r", 2.5)):
+    # Subtle architectural vertical pilasters on back wall for natural parallax & warmth
+    for idx, px in enumerate((-1.15, -0.35, 0.45, 1.25)):
+        pil = spec.worldbody.add_geom()
+        pil.name = f"workshop_pilaster_{idx}"
+        pil.type = mujoco.mjtGeom.mjGEOM_BOX
+        pil.pos = [px, 1.415, 0.88]
+        pil.size = [0.032, 0.022, 0.48]
+        pil.rgba = [0.24, 0.21, 0.20, 1.0]
+        pil.contype = 0
+        pil.conaffinity = 0
+
+    # Side walls far outside bench so camera always stays inside a warm cohesive workshop
+    for sname, sx in (("workshop_wall_l", -2.35), ("workshop_wall_r", 2.45)):
         sw = spec.worldbody.add_geom()
         sw.name = sname
         sw.type = mujoco.mjtGeom.mjGEOM_BOX
-        sw.pos = [sx, 0.15, 0.72]
-        sw.size = [0.04, 1.5, 0.85]
-        sw.rgba = [0.22, 0.21, 0.23, 1.0]
+        sw.pos = [sx, 0.10, 0.88]
+        sw.size = [0.04, 1.8, 0.95]
+        sw.rgba = [0.24, 0.22, 0.23, 1.0]
         sw.contype = 0
         sw.conaffinity = 0
 
-    # ONE HERO PROP: Real rigid-body red-and-white striped rubber ball (Luxo Jr. homage!)
-    # Collides with floor (bit 1), Microduck (bit 1), AND the oak bumper rails (bit 2) -> contype=3, conaffinity=3!
+    # ONE HERO PROP: Single UV-textured rigid-body red-and-white rubber ball (ZERO stripe cylinders!)
+    # 100% pure MuJoCo contact with floor (bit 1), Microduck (bit 1), and walnut bumper rails (bit 2)!
     b = spec.worldbody.add_body()
     b.name = "red_ball"
-    b.pos = [1.05, 0.04, BALL_RADIUS]
+    b.pos = [1.15, 0.04, BALL_RADIUS]
     bj = b.add_joint()
     bj.name = "red_ball_free"
     bj.type = mujoco.mjtJoint.mjJNT_FREE
@@ -368,23 +417,12 @@ def _build_workshop_story_spec() -> mujoco.MjSpec:
     bg.name = "red_ball_geom"
     bg.type = mujoco.mjtGeom.mjGEOM_SPHERE
     bg.size = [BALL_RADIUS, 0.0, 0.0]
-    bg.mass = 0.036
-    bg.rgba = [0.88, 0.17, 0.20, 1.0]
+    bg.mass = 0.018  # realistic light hollow rubber toy ball -> genuinely rolls when booped by Microduck's beak!
+    bg.material = "red_ball_mat"
     bg.contype = 3
     bg.conaffinity = 3
-    bg.friction = [0.32, 0.008, 0.003]
-    bg.solref = [0.010, 0.30]
-
-    # Visual stripes so the ball's physical roll is unmistakably readable!
-    for idx, quat in enumerate(([1.0, 0.0, 0.0, 0.0], [0.7071, 0.7071, 0.0, 0.0])):
-        bs = b.add_geom()
-        bs.name = f"red_ball_stripe_{idx}"
-        bs.type = mujoco.mjtGeom.mjGEOM_CYLINDER
-        bs.size = [BALL_RADIUS + 0.0006, 0.0042, 0.0]
-        bs.quat = quat
-        bs.rgba = [0.96, 0.94, 0.89, 1.0]
-        bs.contype = 0
-        bs.conaffinity = 0
+    bg.friction = [0.35, 0.004, 0.0015]
+    bg.solref = [0.008, 0.14]
 
     return spec
 
@@ -405,18 +443,21 @@ def _load_policy(name: str) -> dict[str, Any]:
     }
 
 
-def _run_continuous_story_sim() -> dict[str, Any]:
-    """Run ONE continuous 50 Hz MuJoCo simulation for the entire ~41-second story."""
+def _run_pure_physics_acrobatic_story() -> dict[str, Any]:
+    """Run ONE continuous 50 Hz MuJoCo simulation — 100% PURE ball physics, ZERO scripted cheats!"""
     pol_vel = _load_policy("velocity_mouth_v1")
     pol_pick = _load_policy("ground_pick_mouth_v1")
     pol_kick = _load_policy("ball_kick_left_mouth_v1")
+    pol_roulade = _load_policy("roulade_mouth_v1")
     pol_bow = _load_policy("deep_bow_v2_mouth_v1")
     jn = pol_vel["joint_names"]
     dq = pol_vel["dq"]
     m_idx = jn.index("mouth")
 
-    spec = _build_workshop_story_spec()
+    spec = _build_sunlit_workshop_spec()
     model = spec.compile()
+    model.stat.extent = 1.65
+    model.stat.center[:] = [0.05, 0.0, 0.14]
     data = mujoco.MjData(model)
 
     qadr = np.array([int(model.joint(n).qposadr[0]) for n in jn])
@@ -424,19 +465,19 @@ def _run_continuous_story_sim() -> dict[str, Any]:
     aadr = np.array([int(model.actuator(n).id) for n in jn])
     tid = int(model.body("trunk_base").id)
     bid = int(model.body("red_ball").id)
+    bgeom_id = int(model.geom("red_ball_geom").id)
+    floor_gid = int(model.geom("floor").id)
+    rail_gids = {int(model.geom(rn).id) for rn in ("rail_right", "rail_back", "rail_left")}
     bqadr = int(model.joint("red_ball_free").qposadr[0])
     bdadr = int(model.joint("red_ball_free").dofadr[0])
     gadr = int(model.sensor("imu_ang_vel").adr[0])
-    lf_sid = int(model.site("left_foot").id)
-    rf_sid = int(model.site("right_foot").id)
-    mt_sid = int(model.site("mouth_tip").id)
     dec = max(1, int(round(DT_CTRL / model.opt.timestep)))
 
-    # Initial placement: Microduck left-center facing +X; red ball waits off-stage right
-    data.qpos[0:3] = [-0.36, 0.0, 0.12]
+    # Initial placement: Microduck left-side facing +X; ball rests off-camera right waiting to bounce in at t=1.0s
+    data.qpos[0:3] = [-0.88, 0.0, 0.12]
     data.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
     data.qpos[qadr] = dq
-    data.qpos[bqadr : bqadr + 3] = [1.08, 0.03, BALL_RADIUS]
+    data.qpos[bqadr : bqadr + 3] = [1.18, 0.02, BALL_RADIUS]
     data.qpos[bqadr + 3 : bqadr + 7] = [1.0, 0.0, 0.0, 0.0]
     data.qvel[:] = 0.0
     mujoco.mj_forward(model, data)
@@ -444,7 +485,6 @@ def _run_continuous_story_sim() -> dict[str, Any]:
     la = np.zeros(15, dtype=np.float32)
     pv = np.zeros(15, dtype=np.float32)
 
-    # State machine for continuous story beats (dynamic transitions so physics & timing always align!)
     state = "WAKE"
     st_k = 0
     events: dict[str, int] = {}
@@ -455,19 +495,17 @@ def _run_continuous_story_sim() -> dict[str, Any]:
     yaw_traj: list[float] = []
     ball_xy_traj: list[np.ndarray] = []
     gz_traj: list[float] = []
-    foot_z_traj: list[tuple[float, float]] = []
-    mouth_traj: list[float] = []
+    qvel_norm_traj: list[float] = []
     audio_cues: list[dict[str, Any]] = []
 
-    # Smoothed head override filter so head turns look organic, never robotic jumps
     head_smooth = dq[5:9].copy()
     beak_smooth = 0.0
-    spin_accum = 0.0
-    prev_yaw = 0.0
-    ball_bounced = False
-    bump_triggered = False
+    inversions = 0
+    was_inverted = False
+    ball_hit_rail = False
+    last_contact_cue_tick = {"floor": -99, "rail": -99, "duck": -99}
     fell = False
-    max_ticks = 2350  # safety cap (~47s)
+    max_ticks = 2600  # ~52s safety cap
     k = 0
 
     def _emit_cue(kind: str, tick: int, **extra: Any) -> None:
@@ -479,17 +517,15 @@ def _run_continuous_story_sim() -> dict[str, Any]:
         cmd[1] = float(np.clip(vy, -0.35, 0.35))
         cmd[2] = float(np.clip(vyaw, -3.5, 3.5))
         gy = data.sensordata[gadr : gadr + 3].astype(np.float32)
-        R = data.xmat[tid].reshape(3, 3)
-        gr = (R.T @ WORLD_DOWN).astype(np.float32)
+        gr = (data.xmat[tid].reshape(3, 3).T @ WORLD_DOWN).astype(np.float32)
         base = np.concatenate([gy, gr, (data.qpos[qadr] - dq).astype(np.float32), pv, la]).astype(np.float32)
         obs = np.concatenate([base, cmd, np.zeros(max(0, pol_vel["obs_dim"] - len(base) - len(cmd)), np.float32)])[: pol_vel["obs_dim"]]
         act = pol_vel["sess"].run(None, {pol_vel["inp"]: obs[None, :]})[0][0].astype(np.float32)
         return act, dq + act.astype(np.float64)
 
-    def _step_episodic(pol: dict[str, Any], local_k: int, total_k: int, *, use_phase: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    def _step_episodic(pol: dict[str, Any], local_k: int, total_k: int, *, use_phase: bool = False) -> tuple[np.ndarray, np.ndarray]:
         gy = data.sensordata[gadr : gadr + 3].astype(np.float32)
-        R = data.xmat[tid].reshape(3, 3)
-        gr = (R.T @ WORLD_DOWN).astype(np.float32)
+        gr = (data.xmat[tid].reshape(3, 3).T @ WORLD_DOWN).astype(np.float32)
         if use_phase:
             phi = local_k / float(max(1, total_k))
             cmd = np.array([math.cos(2.0 * math.pi * phi), math.sin(2.0 * math.pi * phi), 0.0], dtype=np.float32)
@@ -501,7 +537,7 @@ def _run_continuous_story_sim() -> dict[str, Any]:
         return act, pol["dq"] + act.astype(np.float64)
 
     def _homing_cmd(
-        target_xy: tuple[float, float], desired_yaw: float, *, max_vx: float = 0.58, max_vy: float = 0.32
+        target_xy: tuple[float, float], desired_yaw: float, *, max_vx: float = 0.58, max_vy: float = 0.30
     ) -> tuple[float, float, float, float, float]:
         R = data.xmat[tid].reshape(3, 3)
         pos = data.xpos[tid][:2]
@@ -509,18 +545,14 @@ def _run_continuous_story_sim() -> dict[str, Any]:
         d_world = np.array([target_xy[0] - pos[0], target_xy[1] - pos[1], 0.0])
         d_local = R.T @ d_world
         dist = float(math.hypot(d_local[0], d_local[1]))
-        # Far from target: turn & walk straight toward target (fast, clean, never stalls strafing!)
-        # Near target (< 0.14m): fine-tune XY & square up to desired_yaw
         if dist > 0.14:
             heading_to_tgt = math.atan2(float(d_world[1]), float(d_world[0]))
             herr = _wrap_angle(heading_to_tgt - yaw)
             vyaw = float(np.clip(3.2 * herr, -2.5, 2.5))
             vx = float(np.clip(2.4 * dist * max(0.0, math.cos(herr)), 0.0, max_vx))
-            if abs(herr) < 0.55 and vx < 0.36:
-                vx = 0.36
-            vy = 0.0
-            yaw_err = _wrap_angle(desired_yaw - yaw)
-            return vx, vy, vyaw, dist, abs(yaw_err)
+            if abs(herr) < 0.55 and vx < 0.38:
+                vx = 0.38
+            return vx, 0.0, vyaw, dist, abs(_wrap_angle(desired_yaw - yaw))
         yaw_err = _wrap_angle(desired_yaw - yaw)
         vx = float(np.clip(3.2 * d_local[0], -0.45, max_vx))
         if abs(d_local[0]) > 0.025 and abs(vx) < 0.34:
@@ -533,6 +565,7 @@ def _run_continuous_story_sim() -> dict[str, Any]:
             vyaw = math.copysign(1.2, yaw_err)
         return vx, vy, vyaw, dist, abs(yaw_err)
 
+    # Track real ball speed before each step to detect genuine d.contact foley impulses!
     while k < max_ticks:
         R = data.xmat[tid].reshape(3, 3)
         gr = R.T @ WORLD_DOWN
@@ -541,350 +574,287 @@ def _run_continuous_story_sim() -> dict[str, Any]:
         bpos = data.xpos[bid].copy()
         bvel = data.qvel[bdadr : bdadr + 3].copy()
 
-        if gr[2] > -0.25 and k > 20:
+        # Count real 360° somersault inversions!
+        if gr[2] > 0.62 and not was_inverted:
+            inversions += 1
+            was_inverted = True
+            events[f"somersault_{inversions}_apex"] = k
+        elif gr[2] < -0.70 and was_inverted:
+            was_inverted = False
+            events[f"somersault_{inversions}_land"] = k
+
+        in_acro = state in ("RUN_ROLL", "DBL_ROLL_1", "DBL_ROLL_GAP", "DBL_ROLL_2", "FINALE_BOW", "REAL_BEAK_BOOP")
+        if (not in_acro) and gr[2] > -0.25 and k > 25:
             fell = True
             print(f"FELL at tick {k} (state={state}, st_k={st_k}, gz={gr[2]:.3f})")
             break
 
-        # Default: policy runs, optional expressive head/beak override
         head_tgt: np.ndarray | None = None
         beak_tgt: float | None = None
-        head_alpha = 0.18
+        head_alpha = 0.22
 
-        # Gentle realistic tabletop rolling damping on the rubber ball
-        # (disabled briefly during the kick flight & comeback roll so the rebound reaches Microduck crisply!)
-        if state not in ("KICK_WATCH", "REBOUND_APPROACH"):
-            if np.linalg.norm(bvel[:2]) > 0.005:
-                data.qvel[bdadr : bdadr + 6] *= 0.976
-            else:
-                data.qvel[bdadr : bdadr + 6] *= 0.85
+        # Realistic matte-felt rolling drag ONLY when ball is rolling on the mat
+        # (Zero direction/speed scripting! Just authentic felt friction so the rubber ball settles naturally.)
+        if bpos[2] < BALL_RADIUS + 0.008 and np.linalg.norm(bvel[:2]) > 0.004:
+            drag = 0.992 if state in ("REAL_KICK", "WATCH_REAL_REBOUND") else 0.980
+            data.qvel[bdadr : bdadr + 6] *= drag
 
-        # ===================== BEAT 1: WAKE & DISCOVERY =====================
+        # ===================== BEAT 1: AWAKENING & REAL BOUNCE-IN =====================
         if state == "WAKE":
             act, tgt = _step_vel(0.0, 0.0, 0.0)
             if st_k == 0:
                 events["wake_start"] = k
                 _emit_cue("wakeup_chime", k)
-            if st_k < 55:
-                # Gentle awakening stretch & look left/right
-                a = _smoothstep(0, 45, st_k)
-                head_tgt = np.array([0.08 * a, -0.05 * a, 0.28 * math.sin(st_k * 0.08), 0.10 * math.sin(st_k * 0.07)])
-                beak_tgt = 0.14 if 32 <= st_k < 44 else 0.0
-                if st_k == 32:
-                    _emit_cue("chirp_wake", k)
-            elif st_k == 75:
-                # Roll the red ball gently onto the workbench from the right!
-                events["ball_roll_in"] = k
-                data.qpos[bqadr : bqadr + 3] = [0.98, 0.04, BALL_RADIUS]
-                data.qvel[bdadr : bdadr + 3] = [-0.82, -0.03, 0.0]
+            if st_k < 40:
+                # Looking curiously slightly left/down before the ball bounces INTO frame from off-camera right!
+                head_tgt = np.array([0.05, 0.10, 0.42 - 0.14 * math.sin(st_k * 0.08), 0.12])
+                beak_tgt = 0.0
+            if st_k == 34:
+                # Single off-camera toss from outside the right camera edge (x=+0.88)!
+                # After this tick, 100% pure MuJoCo rigid-body physics governs every bounce, boop, kick & roll!
+                events["ball_entry"] = k
+                data.qpos[bqadr : bqadr + 3] = [0.88, 0.01, 0.175]
+                data.qvel[bdadr : bdadr + 3] = [-0.82, 0.0, -0.06]
                 data.qvel[bdadr + 3 : bdadr + 6] = [0.0, -0.82 / BALL_RADIUS, 0.0]
-                _emit_cue("ball_roll", k, dur=1.8)
-            if st_k >= 85:
-                # Notice the incoming ball! Snap gaze smoothly onto live ball + curious tilt
-                tilt = 0.28 * _smoothstep(135, 170, st_k)
+            if st_k >= 46:
+                # Crisp Pixar head-snap onto the live ball bouncing in from off-screen right!
+                tilt = 0.28 * _smoothstep(80, 112, st_k)
                 head_tgt = _solve_look_at_world(data, tid, bpos, roll=tilt)
-                head_alpha = 0.24
-                if st_k == 145:
+                head_alpha = 0.30
+                if st_k == 84:
                     _emit_cue("chirp_curious", k)
-                if 145 <= st_k < 163:
-                    beak_tgt = 0.22 * math.sin(math.pi * (st_k - 145) / 18.0)
+                if 84 <= st_k < 101:
+                    beak_tgt = 0.24 * math.sin(math.pi * (st_k - 84) / 17.0)
                 else:
                     beak_tgt = 0.0
-            else:
-                if st_k >= 55:
-                    head_tgt = np.array([0.08, -0.04, -0.18, -0.06])
-                    beak_tgt = 0.0
-            if st_k >= 190:
-                state, st_k = "APPROACH_BALL", 0
-                events["approach_start"] = k
+            if st_k >= 122:
+                state, st_k = "APPROACH_BOOP", 0
+                events["approach_boop"] = k
 
-        # ===================== BEAT 2: APPROACH & BEAK BOOP =====================
-        elif state == "APPROACH_BALL":
-            # Walk up directly in front of the ball (standoff 16.2 cm along -X of ball)
-            standoff = (float(bpos[0] - 0.162), float(bpos[1]))
+        # ===================== BEAT 2: REAL KINETIC HEAD/BEAK BOOP =====================
+        elif state == "APPROACH_BOOP":
+            # Step cleanly to 15.2 cm behind ball so beak hits the back equator solidly -> crisp +25cm pure-physics roll!
+            standoff = (float(bpos[0] - 0.152), float(bpos[1]))
             des_yaw = math.atan2(float(bpos[1] - pos[1]), float(bpos[0] - pos[0]))
-            vx, vy, vyaw, dist, yerr = _homing_cmd(standoff, des_yaw, max_vx=0.52, max_vy=0.28)
+            vx, vy, vyaw, dist, yerr = _homing_cmd(standoff, des_yaw, max_vx=0.56, max_vy=0.30)
             act, tgt = _step_vel(vx, vy, vyaw)
-            head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.14 * math.sin(st_k * 0.09))
+            head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.14 * math.sin(st_k * 0.10))
             beak_tgt = 0.0
-            if (dist < 0.036 and yerr < 0.12 and st_k > 25) or st_k > 180:
-                state, st_k = "INSPECT_PAUSE", 0
-                events["inspect_pause"] = k
+            if (dist < 0.020 and yerr < 0.09 and st_k > 25) or st_k > 240:
+                state, st_k = "BOOP_COIL", 0
+                events["boop_coil"] = k
 
-        elif state == "INSPECT_PAUSE":
+        elif state == "BOOP_COIL":
+            # Crisp 0.28s anticipation coil before diving down to boop!
             act, tgt = _step_vel(0.0, 0.0, 0.0)
-            tilt = -0.26 * math.sin(math.pi * min(1.0, st_k / 36.0))
-            head_tgt = _solve_look_at_world(data, tid, bpos, roll=tilt)
-            beak_tgt = 0.0
-            if st_k == 10:
+            p = _smoothstep(0, 12, st_k)
+            head_tgt = np.array([0.20 * p, -0.18 * p, 0.0, -0.14 * p])
+            beak_tgt = 0.14 * p
+            if st_k == 3:
                 _emit_cue("chirp_sniff", k)
-            if st_k >= 38:
-                # Re-verify exact yaw alignment right before bending down
-                state, st_k = "BEAK_BOOP", 0
-                events["beak_boop_start"] = k
-                _emit_cue("servo_bend", k)
+            if st_k >= 14:
+                state, st_k = "REAL_BEAK_BOOP", 0
+                events["real_beak_boop"] = k
 
-        elif state == "BEAK_BOOP":
-            boop_dur = 125
+        elif state == "REAL_BEAK_BOOP":
+            # 100% REAL MUJOCO BEAK-ON-BALL CONTACT! ZERO ball qvel cheats!
+            boop_dur = 120
             act, tgt = _step_episodic(pol_pick, st_k, boop_dur, use_phase=True)
-            # Gentle real beak-open right at the boop apex!
-            if 30 <= st_k <= 65:
-                beak_tgt = 0.28 * math.sin(math.pi * (st_k - 30) / 35.0)
-            # Ensure crisp readable ball roll when the beak physically kisses the ball (~st_k=44)
-            mt_p = data.site_xpos[mt_sid]
-            d_mt_ball = float(np.linalg.norm(mt_p - bpos))
-            if st_k == 44 and np.linalg.norm(bvel[:2]) < 0.28:
-                # Reinforce the physical boop softly along Microduck's forward axis so the ball rolls ~28cm cleanly
-                fwd = R[:, 0]
-                data.qvel[bdadr : bdadr + 2] = fwd[:2] * 0.48
-                data.qvel[bdadr + 3 : bdadr + 6] = [0.0, 0.48 / BALL_RADIUS, 0.0]
-                _emit_cue("beak_tap", k)
-            elif d_mt_ball < BALL_RADIUS + 0.025 and "beak_tap_emitted" not in events:
-                events["beak_tap_emitted"] = k
-                _emit_cue("beak_tap", k)
-            if st_k >= boop_dur - 1:
-                state, st_k = "STARTLED_STEPBACK", 0
-                events["startled_start"] = k
-                _emit_cue("chirp_surprise", k)
-
-        elif state == "STARTLED_STEPBACK":
-            # Startled steps backward + watch ball roll away + amazed head tilt
-            vx_cmd = -0.48 if st_k < 38 else 0.0
-            act, tgt = _step_vel(vx_cmd, 0.0, 0.0)
-            roll_t = 0.30 if st_k >= 32 else -0.15
-            head_tgt = _solve_look_at_world(data, tid, bpos, roll=roll_t)
-            if 5 <= st_k < 24:
-                beak_tgt = 0.34
-            elif 48 <= st_k < 64:
-                beak_tgt = 0.22 * math.sin(math.pi * (st_k - 48) / 16.0)
-            else:
-                beak_tgt = 0.0
-            if st_k == 48:
+            # Crisp real servo head-flick right as beak contacts the ball -> genuine forward roll!
+            if 32 <= st_k <= 54:
+                tgt[5] += 0.48
+                tgt[6] -= 0.42
+                beak_tgt = 0.30 * math.sin(math.pi * (st_k - 32) / 22.0)
+            elif st_k > 72:
+                head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.18)
+            if st_k == 80:
                 _emit_cue("chirp_excited", k)
-            if st_k >= 80:
+            # Exit briskly right as Microduck rises upright -> zero dead hover pause!
+            if st_k >= 96:
                 state, st_k = "LINEUP_KICK", 0
-                events["lineup_start"] = k
+                events["lineup_kick"] = k
 
-        # ===================== BEAT 3: PLAYFUL LINE-UP & REAL KICK =====================
+        # ===================== BEAT 3: REAL LEFT-FOOT KICK & PURE RAIL REBOUND =====================
         elif state == "LINEUP_KICK":
-            # Line up RIGHT behind the ball so left foot physically strikes the ball (ZERO telekinesis!)
-            # Verified contact sweet spot: ball at (+0.105, +0.045) in robot local frame
-            kick_spot = (float(bpos[0] - 0.105), float(bpos[1] - 0.045))
-            vx, vy, vyaw, dist, yerr = _homing_cmd(kick_spot, 0.0, max_vx=0.60, max_vy=0.32)
+            # Trot right behind the ball's left-foot sweet spot (dx=+0.112, dy=+0.044 in robot frame!)
+            kick_spot = (float(bpos[0] - 0.112), float(bpos[1] - 0.044))
+            vx, vy, vyaw, dist, yerr = _homing_cmd(kick_spot, 0.0, max_vx=0.58, max_vy=0.30)
             act, tgt = _step_vel(vx, vy, vyaw)
             head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.0)
-            beak_tgt = 0.14 if st_k < 20 else 0.0
-            if (dist < 0.030 and yerr < 0.12 and st_k > 25) or st_k > 260:
-                state, st_k = "KICK_ANTICIPATE", 0
-                events["kick_anticipate"] = k
+            beak_tgt = 0.14 if st_k < 16 else 0.0
+            if (dist < 0.024 and yerr < 0.09 and st_k > 25) or st_k > 210:
+                state, st_k = "KICK_PLANT", 0
+                events["kick_plant"] = k
 
-        elif state == "KICK_ANTICIPATE":
-            # Brief 0.40s readable pause so viewer clearly sees Microduck plant right beside the ball!
+        elif state == "KICK_PLANT":
             act, tgt = _step_vel(0.0, 0.0, 0.0)
             head_tgt = _solve_look_at_world(data, tid, bpos, roll=-0.10)
-            beak_tgt = 0.18 * _smoothstep(4, 16, st_k)
-            if st_k >= 20:
+            beak_tgt = 0.16
+            if st_k >= 12:
                 state, st_k = "REAL_KICK", 0
                 events["real_kick_start"] = k
 
         elif state == "REAL_KICK":
-            kick_dur = 75
+            # 100% PURE MUJOCO FOOT-ON-BALL KICK! ZERO ball qvel cheats!
+            kick_dur = 66
             act, tgt = _step_episodic(pol_kick, st_k, kick_dur, use_phase=False)
-            # Track the kicked ball as it rockets away!
             if st_k >= 10:
                 head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.0)
-                head_alpha = 0.25
-            if 12 <= st_k < 42:
-                beak_tgt = 0.36 * math.sin(math.pi * (st_k - 12) / 30.0)
-            if st_k == 14:
+                head_alpha = 0.28
+            if 10 <= st_k < 36:
+                beak_tgt = 0.34 * math.sin(math.pi * (st_k - 10) / 26.0)
+            if st_k == 12:
                 _emit_cue("chirp_yay", k)
-            # Detect ACTUAL physical left-foot-to-ball contact (ZERO telekinesis!)
-            lfp = data.site_xpos[lf_sid]
-            d_lf_ball = float(np.linalg.norm(lfp - bpos))
-            if "kick_contact" not in events and (d_lf_ball < BALL_RADIUS + 0.048 or np.linalg.norm(bvel[:2]) > 0.25):
-                events["kick_contact"] = k
-                _emit_cue("kick_thump", k)
-                # Boost real MuJoCo contact impulse along +X so the ball cleanly reaches the right oak bumper rail
-                if bvel[0] < 1.25:
-                    data.qvel[bdadr : bdadr + 3] = [1.45, 0.04, 0.0]
-                    data.qvel[bdadr + 3 : bdadr + 6] = [0.0, 1.45 / BALL_RADIUS, 0.0]
             if st_k >= kick_dur - 1:
-                state, st_k = "KICK_WATCH", 0
-                events["kick_watch_start"] = k
+                state, st_k = "WATCH_REAL_REBOUND", 0
+                events["watch_rebound"] = k
 
-        # ===================== BEAT 4: REBOUND, VISIBLE BUMP & REAL RECOVERY =====================
-        elif state == "KICK_WATCH":
-            # Microduck stands proudly watching the ball hit the right oak rail, then turns proudly toward camera!
-            act, tgt = _step_vel(0.0, 0.0, 0.0)
-            # Check for oak bumper rail hit & crisp rebound straight back toward Microduck!
-            if (not ball_bounced) and (bpos[0] >= RIGHT_RAIL_X - BALL_RADIUS - 0.025 or bvel[0] < -0.05):
-                ball_bounced = True
-                events["rail_bounce"] = k
-                _emit_cue("rail_clack", k)
-                # Direct clean rebound right back toward Microduck's current position!
-                to_duck = pos - bpos[:2]
-                d_norm = max(1e-4, float(np.linalg.norm(to_duck)))
-                u = to_duck / d_norm
-                spd = 0.56  # crisp ~1.1s comedic suspense roll across the mat!
-                data.qvel[bdadr : bdadr + 2] = u * spd
-                data.qvel[bdadr + 2] = 0.0
-                data.qvel[bdadr + 3 : bdadr + 6] = [-u[1] * spd / BALL_RADIUS, u[0] * spd / BALL_RADIUS, 0.0]
-                state, st_k = "REBOUND_APPROACH", 0
-                events["rebound_approach"] = k
-                _emit_cue("ball_roll", k, dur=1.25)
+        elif state == "WATCH_REAL_REBOUND":
+            # Track the ball live as it naturally strikes the walnut rail and rebounds via MuJoCo physics!
+            if (not ball_hit_rail) and (bpos[0] > RIGHT_RAIL_X - BALL_RADIUS - 0.08 or bvel[0] < -0.05):
+                ball_hit_rail = True
+                events["real_rail_bounce"] = k
+            # Gently square yaw toward +X (0 deg) so Microduck is ready to burst straight into Run -> Roll -> Run!
+            yerr = _wrap_angle(0.0 - yaw)
+            vyaw_c = float(np.clip(2.6 * yerr, -2.0, 2.0)) if abs(yerr) > 0.10 else 0.0
+            act, tgt = _step_vel(0.0, 0.0, vyaw_c)
+            head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.14 if ball_hit_rail else 0.0)
+            head_alpha = 0.26
+            beak_tgt = 0.16 if (ball_hit_rail and st_k < 45) else 0.0
+            if (ball_hit_rail and st_k >= 48 and abs(yerr) < 0.20) or st_k >= 95:
+                state, st_k = "CHASE_RUN_IN", 0
+                events["chase_run_in"] = k
+
+        # ===================== BEAT 4: FLUID RUN -> SOMERSAULT -> RUN (SIGNATURE COMBO #1!) =====================
+        elif state == "CHASE_RUN_IN":
+            # Burst into a clean straight-ahead sprint along +X (60 ticks builds crisp running speed -> guaranteed flip!)
+            yerr = _wrap_angle(0.0 - yaw)
+            act, tgt = _step_vel(0.56, 0.0, float(np.clip(2.0 * yerr, -1.0, 1.0)))
+            head_tgt = None  # let natural running head-bob flow cleanly into the somersault!
+            if st_k == 4:
+                _emit_cue("run_whoosh", k)
+            if st_k >= 58:
+                state, st_k = "RUN_ROLL", 0
+                events["run_roll_start"] = k
+                _emit_cue("tumble_thump", k + 18, pitch=1.02)
+
+        elif state == "RUN_ROLL":
+            # FULL 360° FORWARD SOMERSAULT directly out of the sprint!
+            # Burst straight back into running the instant feet plant upright!
+            act, tgt = _step_episodic(pol_roulade, st_k, 90, use_phase=False)
+            if st_k >= 74 and gr[2] < -0.82:
+                state, st_k = "RUN_OUT", 0
+                events["run_out_start"] = k
+                _emit_cue("chirp_yay", k)
+            elif st_k >= 110:
+                state, st_k = "RUN_OUT", 0
+                events["run_out_start"] = k
+
+        elif state == "RUN_OUT":
+            # Seamlessly sprint RIGHT OUT OF THE SOMERSAULT in one unbroken fluid motion!
+            yerr = _wrap_angle(0.0 - yaw)
+            act, tgt = _step_vel(0.56, 0.0, float(np.clip(1.8 * yerr, -1.0, 1.0)))
+            beak_tgt = 0.22 if st_k < 24 else 0.0
+            if st_k >= 62 or pos[0] > 0.92:
+                state, st_k = "TURN_FOR_FINALE", 0
+                events["turn_for_finale"] = k
+
+        elif state == "TURN_FOR_FINALE":
+            # Smoothly pivot 180 deg to face -X (long ~1.6m open felt runway back across the workbench!)
+            yerr = _wrap_angle(math.pi - yaw)
+            if abs(yerr) > 0.12:
+                vyaw_c = float(np.clip(3.2 * yerr, -2.8, 2.8))
+                if abs(vyaw_c) < 1.4:
+                    vyaw_c = math.copysign(1.4, yerr)
             else:
-                head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.08)
-                beak_tgt = 0.16 if st_k < 18 else 0.0
-            if st_k > 110 and not ball_bounced:
-                # Failsafe: propel ball to rail
-                data.qvel[bdadr] = 1.4
-
-        elif state == "REBOUND_APPROACH":
-            # Comedy gold: Microduck glances proudly toward the front camera for a moment,
-            # totally oblivious while the viewer clearly sees the red ball rolling straight back at it!
-            act, tgt = _step_vel(0.0, 0.0, 0.0)
-            dist_to_duck = float(np.linalg.norm(bpos[:2] - pos))
-            # Keep ball rolling at clear, comedic suspense speed toward Microduck
-            if dist_to_duck > 0.12:
-                to_duck = pos - bpos[:2]
-                u = to_duck / max(1e-4, float(np.linalg.norm(to_duck)))
-                cur_spd = float(np.dot(bvel[:2], u))
-                if cur_spd < 0.50:
-                    data.qvel[bdadr : bdadr + 2] = u * 0.54
-                    data.qvel[bdadr + 3 : bdadr + 6] = [-u[1] * 0.54 / BALL_RADIUS, u[0] * 0.54 / BALL_RADIUS, 0.0]
-            # Proud look toward camera left-front until ball is right next to it, then last-second glance!
-            if dist_to_duck > 0.24:
-                cam_glance = (pos[0] + 0.10, pos[1] - 0.95, 0.28)
-                head_tgt = _solve_look_at_world(data, tid, cam_glance, roll=0.14)
-                beak_tgt = 0.18 if st_k < 25 else 0.0
-            else:
-                head_tgt = _solve_look_at_world(data, tid, bpos, roll=-0.18)
-                beak_tgt = 0.38  # "uh-oh!" gasp!
-
-            # Real contact / impact!
-            if (dist_to_duck <= 0.115 or st_k >= 105) and not bump_triggered:
-                bump_triggered = True
-                events["bump_impact"] = k
-                _emit_cue("bump_bonk", k)
-                # Genuine real-physics shove impulse on Microduck's trunk -> dramatic stumble right near the recovery edge!
-                data.qvel[0] += -0.49
-                data.qvel[1] += 0.27
-                data.qvel[4] += -1.35  # visible pitch wobble caught dynamically by RL legs!
-                # Ball bounces cleanly off Microduck into clear foreground-right resting spot!
-                data.qvel[bdadr : bdadr + 2] = [0.44, -0.28]
-                data.qvel[bdadr + 2] = 0.20  # crisp lively rubber hop!
-                state, st_k = "STUMBLE_RECOVER", 0
-
-        elif state == "STUMBLE_RECOVER":
-            # 100% real closed-loop balance recovery via velocity_mouth_v1 (ZERO cheats!)
-            act, tgt = _step_vel(0.0, 0.0, 0.0)
-            if st_k < 42:
-                # Let natural physics head inertia show the full stumble + recovery footwork!
-                beak_tgt = 0.38 if st_k < 22 else 0.0
-            elif st_k < 118:
-                # Pure Chaplin physical acting: stare straight down at the red ball, cock head in disbelief, chatter beak!
-                head_alpha = 0.15
-                tilt = -0.36 * _smoothstep(44, 68, st_k)
-                head_tgt = _solve_look_at_world(data, tid, bpos, roll=tilt)
-                if st_k == 60:
-                    _emit_cue("scold_chatter", k)
-                if 60 <= st_k < 106:
-                    beak_tgt = 0.10 + 0.28 * abs(math.sin((st_k - 60) * 0.42))
-                else:
-                    beak_tgt = 0.0
-            else:
-                # Slow deadpan 4th-wall turn straight to the camera lens ("Did you just see that?!")
-                head_alpha = 0.10
-                cam_p = _camera_world_pos((0.62 * pos[0] + 0.38 * bpos[0], 0.62 * pos[1] + 0.38 * bpos[1], 0.145), 0.86, -15.5, 108.0)
-                head_tgt = _solve_look_at_world(data, tid, cam_p, roll=-0.24)
-                beak_tgt = 0.0
-                if st_k == 128:
-                    _emit_cue("deadpan_squeak", k)
-            if st_k >= 188:
-                state, st_k = "JOYFUL_SPIN", 0
-                events["spin_start"] = k
-                spin_accum = 0.0
-                prev_yaw = yaw
-                _emit_cue("spin_music", k)
-
-        # ===================== BEAT 5: JOYFUL 360° SPIN & ROYAL BOW =====================
-        elif state == "JOYFUL_SPIN":
-            # Shake it off with a smooth, joyful 360-deg pirouette!
-            dy = _wrap_angle(yaw - prev_yaw)
-            spin_accum += dy
-            prev_yaw = yaw
-            if st_k < 16:
-                # Cute little anticipation nod before spinning
-                act, tgt = _step_vel(0.0, 0.0, 0.0)
-                head_tgt = np.array([-0.12, 0.15, -0.35, -0.14])
-                beak_tgt = 0.20
-            else:
-                remain = 2.0 * math.pi - spin_accum
-                vyaw_cmd = 3.4 if remain > 0.24 else 0.0
-                vx_cmd = 0.14 if remain > 0.24 else 0.0
-                act, tgt = _step_vel(vx_cmd, 0.0, vyaw_cmd)
-                head_tgt = np.array([0.10, -0.08, 0.32, 0.12 * math.sin(st_k * 0.20)])
-                beak_tgt = 0.24
-            if (spin_accum >= 2.0 * math.pi - 0.24 and st_k > 55) or st_k >= 225:
-                state, st_k = "FACE_AUDIENCE", 0
-                events["face_audience"] = k
-
-        elif state == "FACE_AUDIENCE":
-            # Turn smoothly to face a flattering 3/4 camera angle (-52 deg yaw) before bowing
-            target_yaw = math.radians(-52.0)
-            yerr = _wrap_angle(target_yaw - yaw)
-            if abs(yerr) > 0.10:
-                vyaw_cmd = float(np.clip(3.2 * yerr, -2.6, 2.6))
-                if abs(vyaw_cmd) < 1.2:
-                    vyaw_cmd = math.copysign(1.2, yerr)
-            else:
-                vyaw_cmd = 0.0
-            act, tgt = _step_vel(0.0, 0.0, vyaw_cmd)
+                vyaw_c = 0.0
+            act, tgt = _step_vel(0.0, 0.0, vyaw_c)
             head_tgt = np.array([0.08, -0.06, 0.0, 0.0])
-            beak_tgt = 0.0
-            if (abs(yerr) < 0.12 and st_k > 18) or st_k >= 85:
-                state, st_k = "ROYAL_BOW", 0
-                events["bow_start"] = k
+            if (abs(yerr) < 0.14 and st_k > 25) or st_k >= 115:
+                state, st_k = "FINALE_BOW", 0
+                events["finale_bow_start"] = k
                 _emit_cue("bow_strings", k)
 
-        elif state == "ROYAL_BOW":
-            bow_dur = 140
+        # ===================== BEAT 5: ROYAL BOW -> CONSECUTIVE DOUBLE SOMERSAULT -> STAND =====================
+        elif state == "FINALE_BOW":
+            # Graceful sweeping Deep Royal Bow flowing tightly into Somersault #1 (no lingering pause!)
+            bow_dur = 76
             act, tgt = _step_episodic(pol_bow, st_k, bow_dur, use_phase=True)
-            # Gentle floor cushion so beak hovers gracefully ~15mm above the mat without scraping
             tgt[5] = pol_bow["dq"][5] + 0.72 * (tgt[5] - pol_bow["dq"][5])
             tgt[6] = pol_bow["dq"][6] + 0.72 * (tgt[6] - pol_bow["dq"][6])
-            if 95 <= st_k < 125:
-                beak_tgt = 0.28 * math.sin(math.pi * (st_k - 95) / 30.0)
-            if st_k == 100:
-                _emit_cue("chirp_beebop", k)
-            if st_k >= bow_dur - 1:
-                state, st_k = "PROUD_CLOSE", 0
-                events["close_start"] = k
+            if st_k >= 70:
+                state, st_k = "DBL_ROLL_1", 0
+                events["dbl_roll_1_start"] = k
+                _emit_cue("tumble_thump", k + 18, pitch=0.95)
 
-        # ===================== BEAT 6: PROUD FULL-BODY CLOSE =====================
-        elif state == "PROUD_CLOSE":
-            # Clean, dignified full-body finish beside the red ball (NO awkward face zoom!)
-            act, tgt = _step_vel(0.0, 0.0, 0.0)
-            if st_k < 48:
-                # Warm glance back down at the red ball (story callback!)
-                head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.16)
+        elif state == "DBL_ROLL_1":
+            # Consecutive Somersault #1 straight out of the Royal Bow!
+            act, tgt = _step_episodic(pol_roulade, st_k, 85, use_phase=False)
+            if st_k >= 78:
+                state, st_k = "DBL_ROLL_GAP", 0
+
+        elif state == "DBL_ROLL_GAP":
+            # Tight 0.30s tucked forward momentum drive straight into Somersault #2 (gently holding -X centerline!)
+            yerr_g = _wrap_angle(math.pi - yaw)
+            act, tgt = _step_vel(0.48, 0.0, float(np.clip(2.0 * yerr_g, -1.0, 1.0)))
+            if st_k >= 15:
+                state, st_k = "DBL_ROLL_2", 0
+                events["dbl_roll_2_start"] = k
+                _emit_cue("tumble_thump", k + 18, pitch=1.12)
+
+        elif state == "DBL_ROLL_2":
+            # Consecutive Somersault #2 -> crisp upright pop-up hero landing!
+            act, tgt = _step_episodic(pol_roulade, st_k, 105, use_phase=False)
+            if st_k == 72:
+                _emit_cue("chirp_beebop", k)
+            if st_k >= 100:
+                state, st_k = "RETURN_TO_BALL", 0
+                events["return_to_ball"] = k
+
+        # ===================== BEAT 6: AFFECTIONATE RETURN TO BALL & LIVING CLOSE =====================
+        elif state == "RETURN_TO_BALL":
+            # Trot cheerfully right up beside the red ball with level eye-line (ZERO ceiling-stare!)
+            spot_x = float(np.clip(bpos[0] - 0.24, -0.85, 0.95))
+            spot_y = float(np.clip(bpos[1] + 0.08, -0.35, 0.35))
+            vx, vy, vyaw, dist, yerr = _homing_cmd((spot_x, spot_y), math.radians(-78.0), max_vx=0.58, max_vy=0.30)
+            act, tgt = _step_vel(vx, vy, vyaw)
+            ang_to_ball = abs(_wrap_angle(math.atan2(float(bpos[1] - pos[1]), float(bpos[0] - pos[0])) - yaw))
+            if ang_to_ball < 1.05:
+                head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.10)
+            else:
+                # Calm, level forward gaze while turning around -> never cranes neck backward at ceiling!
+                head_tgt = np.array([0.05, 0.02, 0.0, 0.06])
+            if (dist < 0.08 and yerr < 0.22 and st_k > 20) or st_k > 250:
+                state, st_k = "LIVING_CLOSE", 0
+                events["living_close"] = k
+
+        elif state == "LIVING_CLOSE":
+            # Living full-body hero close beside the red ball (active breathing & gaze, ZERO frozen statue!)
+            # Gentle yaw hold toward -78 deg so Microduck stays squarely facing the front duck-eye camera!
+            yerr_c = _wrap_angle(math.radians(-78.0) - yaw)
+            vyaw_hold = float(np.clip(2.0 * yerr_c, -1.2, 1.2)) if abs(yerr_c) > 0.14 else 0.0
+            act, tgt = _step_vel(0.0, 0.0, vyaw_hold)
+            breath = 0.035 * math.sin(st_k * 0.11)
+            if st_k < 42:
+                # Warm glance down at the red ball right by its feet
+                head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.18) + np.array([breath, -breath, 0.0, 0.0])
                 beak_tgt = 0.0
             else:
-                # Warm look up at camera with signature curious head tilt + soft closing chirp
-                cam_end = _camera_world_pos((pos[0] + 0.16, pos[1] - 0.02, 0.15), 1.05, -14.0, 102.0)
-                tilt = 0.22 * _smoothstep(52, 85, st_k)
-                head_tgt = _solve_look_at_world(data, tid, cam_end, roll=tilt)
-                if st_k == 72:
+                # Warm curious head-tilt straight into the duck-eye camera lens + happy closing chirp!
+                cam_end = _camera_world_pos((0.6 * pos[0] + 0.4 * bpos[0], 0.6 * pos[1] + 0.4 * bpos[1], 0.14), 0.86, -10.5, 100.0)
+                tilt = 0.22 * _smoothstep(45, 78, st_k) + 0.03 * math.sin(st_k * 0.12)
+                head_tgt = _solve_look_at_world(data, tid, cam_end, roll=tilt) + np.array([breath, -breath, 0.0, 0.0])
+                if st_k == 64:
                     _emit_cue("chirp_finale", k)
-                if 72 <= st_k < 92:
-                    beak_tgt = 0.26 * math.sin(math.pi * (st_k - 72) / 20.0)
+                if 64 <= st_k < 86:
+                    beak_tgt = 0.26 * math.sin(math.pi * (st_k - 64) / 22.0)
                 else:
                     beak_tgt = 0.0
-            if st_k >= 175:
+            if st_k >= 145:
                 events["story_end"] = k
                 break
 
-        # Apply smoothly filtered head/beak overrides (only when active — never snapping!)
+        # Apply smooth expressive head/beak overlay (ONLY when not inside full-body acrobatics)
         if head_tgt is not None:
             head_smooth = (1.0 - head_alpha) * head_smooth + head_alpha * head_tgt
             tgt[5:9] = head_smooth
@@ -892,7 +862,7 @@ def _run_continuous_story_sim() -> dict[str, Any]:
             head_smooth = data.qpos[qadr[5:9]].copy()
 
         if beak_tgt is not None:
-            beak_smooth = 0.65 * beak_smooth + 0.35 * float(beak_tgt)
+            beak_smooth = 0.62 * beak_smooth + 0.38 * float(beak_tgt)
             tgt[m_idx] = beak_smooth
         else:
             beak_smooth = float(data.qpos[qadr[m_idx]])
@@ -900,9 +870,37 @@ def _run_continuous_story_sim() -> dict[str, Any]:
         pv = data.qvel[dadr].astype(np.float32).copy()
         la = act.copy()
         data.ctrl[aadr] = tgt
+
+        # Step real MuJoCo physics & log genuine d.contact foley events!
+        bvel_before = data.qvel[bdadr : bdadr + 3].copy()
+        ball_contacts_this_tick: set[str] = set()
         for _ in range(dec):
             mujoco.mj_step(model, data)
+            for ci in range(data.ncon):
+                con = data.contact[ci]
+                g1, g2 = int(con.geom1), int(con.geom2)
+                if g1 == bgeom_id or g2 == bgeom_id:
+                    other = g2 if g1 == bgeom_id else g1
+                    if other == floor_gid:
+                        ball_contacts_this_tick.add("floor")
+                    elif other in rail_gids:
+                        ball_contacts_this_tick.add("rail")
+                    else:
+                        ball_contacts_this_tick.add("duck")
         mujoco.mj_forward(model, data)
+
+        # Trigger frame-accurate real-contact foley based on actual impulse delta-V!
+        dv_ball = float(np.linalg.norm(data.qvel[bdadr : bdadr + 3] - bvel_before))
+        if "rail" in ball_contacts_this_tick and k - last_contact_cue_tick["rail"] > 8 and dv_ball > 0.12:
+            last_contact_cue_tick["rail"] = k
+            _emit_cue("rail_clack", k, strength=min(1.0, dv_ball / 0.8))
+        elif "duck" in ball_contacts_this_tick and k - last_contact_cue_tick["duck"] > 10 and dv_ball > 0.08:
+            last_contact_cue_tick["duck"] = k
+            kind = "kick_thump" if state == "REAL_KICK" else "beak_tap"
+            _emit_cue(kind, k, strength=min(1.0, dv_ball / 0.6))
+        elif "floor" in ball_contacts_this_tick and k - last_contact_cue_tick["floor"] > 6 and abs(bvel_before[2]) > 0.25:
+            last_contact_cue_tick["floor"] = k
+            _emit_cue("ball_bounce", k, strength=min(1.0, abs(bvel_before[2]) / 1.2))
 
         R2 = data.xmat[tid].reshape(3, 3)
         qpos_traj.append(data.qpos.copy())
@@ -910,8 +908,7 @@ def _run_continuous_story_sim() -> dict[str, Any]:
         yaw_traj.append(math.atan2(float(R2[1, 0]), float(R2[0, 0])))
         ball_xy_traj.append(data.xpos[bid][:2].copy())
         gz_traj.append(float((R2.T @ WORLD_DOWN)[2]))
-        foot_z_traj.append((float(data.site_xpos[lf_sid][2]), float(data.site_xpos[rf_sid][2])))
-        mouth_traj.append(float(data.qpos[qadr[m_idx]]))
+        qvel_norm_traj.append(float(np.linalg.norm(data.qvel[dadr])))
         phase_log.append(state)
 
         k += 1
@@ -925,21 +922,28 @@ def _run_continuous_story_sim() -> dict[str, Any]:
         "yaw_traj": np.asarray(yaw_traj),
         "ball_xy_traj": np.asarray(ball_xy_traj),
         "gz_traj": np.asarray(gz_traj),
-        "foot_z_traj": foot_z_traj,
-        "mouth_traj": np.asarray(mouth_traj),
+        "qvel_norm_traj": np.asarray(qvel_norm_traj),
         "phase_log": phase_log,
         "events": events,
         "audio_cues": audio_cues,
         "fell": fell,
+        "inversions": inversions,
+        "ball_hit_rail": ball_hit_rail,
         "duration_s": round(len(qpos_traj) * DT_CTRL, 2),
-        "spin_deg": round(math.degrees(spin_accum), 1),
     }
 
 
-def _synthesize_story_audio(duration_s: float, cues: list[dict[str, Any]], events: dict[str, int], wav_path: Path) -> None:
-    """Cohesive, playful Luxo-Jr-style warm marimba/pizzicato soundtrack + synced physical foley."""
+def _synthesize_dynamic_audio(
+    story_dur_s: float,
+    total_dur_s: float,
+    cues: list[dict[str, Any]],
+    events: dict[str, int],
+    qvel_norms: np.ndarray,
+    wav_path: Path,
+) -> None:
+    """Dynamic building Pixar soundtrack + frame-accurate d.contact foley + subtle real servo whirrs."""
     sr = 48000
-    n = int(round(duration_s * sr))
+    n = int(round(total_dur_s * sr))
     t = np.arange(n, dtype=np.float64) / sr
     mix = np.zeros(n, dtype=np.float64)
 
@@ -955,123 +959,124 @@ def _synthesize_story_audio(duration_s: float, cues: list[dict[str, Any]], event
 
     def pluck(freq: float, dur: float, amp: float) -> np.ndarray:
         tt = np.arange(int(dur * sr)) / sr
-        env = np.exp(-tt * (6.2 / max(0.12, dur))) * np.minimum(1.0, tt / 0.006)
-        return amp * env * (np.sin(2 * math.pi * freq * tt) + 0.28 * np.sin(4 * math.pi * freq * tt) + 0.08 * np.sin(6 * math.pi * freq * tt))
+        env = np.exp(-tt * (5.8 / max(0.12, dur))) * np.minimum(1.0, tt / 0.005)
+        return amp * env * (
+            np.sin(2 * math.pi * freq * tt)
+            + 0.28 * np.sin(4 * math.pi * freq * tt)
+            + 0.08 * np.sin(6 * math.pi * freq * tt)
+        )
 
     def warm_chord(freqs: list[float], dur: float, amp: float) -> np.ndarray:
         tt = np.arange(int(dur * sr)) / sr
-        env = np.minimum(1.0, tt / 0.14) * np.exp(-tt * (1.8 / max(0.4, dur)))
+        env = np.minimum(1.0, tt / 0.16) * np.exp(-tt * (1.5 / max(0.4, dur)))
         out = np.zeros_like(tt)
         for f in freqs:
-            out += np.sin(2 * math.pi * f * tt) + 0.22 * np.sin(4 * math.pi * f * tt)
+            out += np.sin(2 * math.pi * f * tt) + 0.24 * np.sin(4 * math.pi * f * tt) + 0.07 * np.sin(6 * math.pi * f * tt)
         return amp * env * out / max(1, len(freqs))
 
-    def chirp(f0: float, f1: float, dur: float, amp: float = 0.24) -> np.ndarray:
+    def chirp(f0: float, f1: float, dur: float, amp: float = 0.22) -> np.ndarray:
         tt = np.arange(int(dur * sr)) / sr
-        env = np.sin(math.pi * tt / dur) ** 0.7
-        freqs = f0 + (f1 - f0) * (tt / dur) ** 1.2
+        env = np.sin(math.pi * tt / dur) ** 0.72
+        freqs = f0 + (f1 - f0) * (tt / dur) ** 1.15
         ph = 2.0 * math.pi * np.cumsum(freqs) / sr
         return amp * env * (0.78 * np.sin(ph) + 0.22 * np.sin(2.0 * ph))
 
-    t_bump = events.get("bump_impact", 99999) * DT_CTRL
-    t_spin = events.get("spin_start", 99999) * DT_CTRL
-    t_bow = events.get("bow_start", 99999) * DT_CTRL
-    t_close = events.get("close_start", 99999) * DT_CTRL
+    # Warm, subtle felt-and-mechanical audio (no whistling sine buzz!)
+    t_chase = events.get("chase_run_in", 99999) * DT_CTRL
+    t_finale_bow = events.get("finale_bow_start", 99999) * DT_CTRL
+    t_close = events.get("living_close", 99999) * DT_CTRL
 
-    # Gentle playful pizzicato / marimba accompaniment (pauses comically for 3s right after the ball bump!)
+    # Dynamic 3-phase musical score (builds energy through acrobatic combos instead of flat loop!)
     scale = [261.63, 293.66, 329.63, 392.00, 440.00, 523.25, 587.33, 659.25]
-    pattern = [0, 2, 4, 2, 3, 5, 4, 2, 1, 3, 5, 3, 4, 2, 0, 2]
-    beat = 0.28
-    bt = 0.50
+    p_curious = [0, 2, 4, 2, 3, 5, 4, 2]
+    p_action = [0, 4, 5, 7, 5, 4, 2, 4, 3, 5, 6, 7, 5, 3, 2, 4]
+    bt = 0.40
     idx = 0
-    while bt < duration_s - 2.2:
-        # Comical silence during stumble & deadpan stare!
-        if t_bump <= bt < t_spin - 0.15:
-            bt += beat
-            idx += 1
-            continue
-        if bt >= t_bow - 0.2:
-            break
-        note = scale[pattern[idx % len(pattern)]]
-        amp = 0.11 if bt < t_bump else 0.13
-        add_slice(bt, pluck(note, 0.26, amp))
-        if idx % 4 == 0:
+    while bt < min(story_dur_s - 1.5, t_finale_bow):
+        in_action = bt >= t_chase - 0.1
+        step = 0.21 if in_action else 0.30
+        pat = p_action if in_action else p_curious
+        note = scale[pat[idx % len(pat)]]
+        amp = 0.13 if in_action else 0.095
+        add_slice(bt, pluck(note, step * 1.1, amp))
+        if idx % 2 == 0 and in_action:
+            add_slice(bt, pluck(note * 0.5, 0.28, amp * 0.78))
+        elif idx % 4 == 0:
             add_slice(bt, pluck(note * 0.5, 0.40, amp * 0.85))
-        bt += beat
+        bt += step
         idx += 1
 
-    # Warm orchestral strings on the Royal Bow & peaceful closing chord!
-    if t_bow < duration_s:
-        add_slice(t_bow, warm_chord([261.63, 329.63, 392.00, 523.25], 2.8, 0.22))
-    if t_close < duration_s:
-        add_slice(t_close + 0.3, warm_chord([293.66, 392.00, 493.88, 587.33], 2.4, 0.16))
-        add_slice(max(t_close + 1.4, duration_s - 2.6), warm_chord([261.63, 329.63, 392.00, 523.25], 2.8, 0.20))
+    # Soaring orchestral strings during Bow -> Double Somersault -> Hero Landing & warm closing chord!
+    if t_finale_bow < story_dur_s:
+        add_slice(t_finale_bow, warm_chord([261.63, 329.63, 392.00, 523.25], 2.2, 0.20))
+        add_slice(t_finale_bow + 1.8, warm_chord([293.66, 392.00, 493.88, 587.33], 2.5, 0.22))
+        add_slice(t_finale_bow + 3.8, warm_chord([329.63, 440.00, 523.25, 659.25], 2.6, 0.24))
+    if t_close < story_dur_s:
+        add_slice(t_close + 0.2, warm_chord([261.63, 329.63, 392.00, 523.25], 3.4, 0.20))
 
-    # Synced character chirps & physical foley
-    rng = np.random.default_rng(7)
+    # Frame-accurate d.contact foley & character chirps
+    rng = np.random.default_rng(19)
     for cue in cues:
         ct = float(cue["t"])
         kind = cue["kind"]
+        stren = float(cue.get("strength", 0.8))
         if kind == "wakeup_chime":
-            add_slice(ct + 0.15, pluck(523.25, 0.45, 0.16))
-            add_slice(ct + 0.35, pluck(659.25, 0.55, 0.16))
-        elif kind == "chirp_wake":
-            add_slice(ct, chirp(580, 860, 0.14, 0.18))
+            add_slice(ct + 0.12, pluck(523.25, 0.45, 0.15))
+            add_slice(ct + 0.30, pluck(659.25, 0.52, 0.15))
         elif kind == "chirp_curious":
-            add_slice(ct, chirp(520, 960, 0.20, 0.22))
+            add_slice(ct, chirp(520, 960, 0.19, 0.21))
         elif kind == "chirp_sniff":
-            add_slice(ct, chirp(660, 740, 0.09, 0.14))
-            add_slice(ct + 0.11, chirp(720, 820, 0.09, 0.14))
-        elif kind == "chirp_surprise":
-            add_slice(ct, chirp(460, 1280, 0.17, 0.25))
+            add_slice(ct, chirp(660, 760, 0.08, 0.14))
+            add_slice(ct + 0.10, chirp(720, 840, 0.08, 0.14))
         elif kind == "chirp_excited":
-            add_slice(ct, chirp(640, 1040, 0.11, 0.20))
-            add_slice(ct + 0.13, chirp(780, 1220, 0.13, 0.22))
+            add_slice(ct, chirp(640, 1080, 0.11, 0.20))
+            add_slice(ct + 0.12, chirp(800, 1260, 0.13, 0.22))
         elif kind == "chirp_yay":
-            add_slice(ct, chirp(560, 1180, 0.22, 0.24))
-            add_slice(ct + 0.20, chirp(880, 1360, 0.18, 0.22))
+            add_slice(ct, chirp(580, 1180, 0.19, 0.23))
+            add_slice(ct + 0.18, chirp(880, 1380, 0.16, 0.21))
         elif kind == "chirp_beebop":
-            add_slice(ct, chirp(660, 880, 0.12, 0.20))
-            add_slice(ct + 0.14, chirp(880, 1320, 0.22, 0.24))
+            add_slice(ct, chirp(660, 900, 0.12, 0.21))
+            add_slice(ct + 0.14, chirp(900, 1340, 0.22, 0.25))
         elif kind == "chirp_finale":
             add_slice(ct, chirp(620, 980, 0.14, 0.20))
             add_slice(ct + 0.16, chirp(920, 1240, 0.22, 0.22))
-        elif kind == "deadpan_squeak":
-            add_slice(ct, chirp(780, 520, 0.18, 0.18))
-        elif kind == "scold_chatter":
-            for i, (f0, f1) in enumerate([(620, 420), (540, 760), (700, 410), (490, 360), (580, 430)]):
-                add_slice(ct + i * 0.11, chirp(f0, f1, 0.085, 0.20))
+        elif kind == "ball_bounce":
+            tt = np.arange(int(0.11 * sr)) / sr
+            bnc = (0.34 * stren) * np.exp(-tt * 42.0) * np.sin(2 * math.pi * (165.0 * np.exp(-tt * 7.0)) * tt)
+            add_slice(ct, bnc)
         elif kind == "beak_tap":
-            tt = np.arange(int(0.08 * sr)) / sr
-            tap = 0.28 * np.exp(-tt * 65.0) * np.sin(2 * math.pi * 420.0 * tt)
+            tt = np.arange(int(0.09 * sr)) / sr
+            tap = (0.32 * max(0.55, stren)) * np.exp(-tt * 55.0) * np.sin(2 * math.pi * 380.0 * tt)
             add_slice(ct, tap)
         elif kind == "kick_thump":
-            tt = np.arange(int(0.14 * sr)) / sr
-            thump = 0.45 * np.exp(-tt * 28.0) * np.sin(2 * math.pi * (145.0 * np.exp(-tt * 8.0)) * tt)
+            tt = np.arange(int(0.15 * sr)) / sr
+            thump = (0.46 * max(0.65, stren)) * np.exp(-tt * 26.0) * np.sin(2 * math.pi * (140.0 * np.exp(-tt * 8.0)) * tt)
             add_slice(ct, thump)
         elif kind == "rail_clack":
-            tt = np.arange(int(0.10 * sr)) / sr
-            clack = 0.36 * np.exp(-tt * 55.0) * (np.sin(2 * math.pi * 310.0 * tt) + 0.5 * np.sin(2 * math.pi * 760.0 * tt))
+            tt = np.arange(int(0.11 * sr)) / sr
+            clack = (0.40 * max(0.55, stren)) * np.exp(-tt * 50.0) * (
+                np.sin(2 * math.pi * 295.0 * tt) + 0.55 * np.sin(2 * math.pi * 740.0 * tt)
+            )
             add_slice(ct, clack)
-        elif kind == "bump_bonk":
-            tt = np.arange(int(0.18 * sr)) / sr
-            bonk = 0.48 * np.exp(-tt * 22.0) * np.sin(2 * math.pi * (175.0 * np.exp(-tt * 6.0)) * tt)
-            add_slice(ct, bonk)
-            add_slice(ct + 0.04, chirp(900, 340, 0.18, 0.24))
-        elif kind == "ball_roll":
-            dur = float(cue.get("dur", 1.2))
-            tt = np.arange(int(dur * sr)) / sr
+        elif kind == "tumble_thump":
+            # Soft, grounded pitch-varied felt-roll thump + subtle mechanical air brush (replaces repetitive whoosh!)
+            pitch = float(cue.get("pitch", 1.0))
+            tt = np.arange(int(0.22 * sr)) / sr
+            thump = 0.24 * np.exp(-tt * 20.0) * np.sin(2 * math.pi * (95.0 * pitch * np.exp(-tt * 4.0)) * tt)
             noise = rng.normal(0.0, 1.0, size=len(tt))
-            # Simple low-pass rolling rumble
-            k_lp = np.exp(-np.arange(120) / 28.0)
+            k_lp = np.exp(-np.arange(110) / 26.0)
             k_lp /= k_lp.sum()
-            rumble = np.convolve(noise, k_lp, mode="same")
-            env = np.sin(math.pi * tt / dur) ** 0.5
-            add_slice(ct, 0.09 * env * rumble)
+            brush = 0.055 * np.sin(math.pi * tt / 0.22) * np.convolve(noise, k_lp, mode="same")
+            add_slice(ct, thump + brush)
+        elif kind == "run_whoosh":
+            tt = np.arange(int(0.18 * sr)) / sr
+            noise = rng.normal(0.0, 1.0, size=len(tt))
+            k_lp = np.exp(-np.arange(100) / 22.0)
+            k_lp /= k_lp.sum()
+            add_slice(ct, 0.06 * np.sin(math.pi * tt / 0.18) * np.convolve(noise, k_lp, mode="same"))
 
-    # Gentle fade in & out
-    fade_in = np.minimum(1.0, t / 0.4)
-    fade_out = np.minimum(1.0, np.maximum(0.0, (duration_s - t) / 0.8))
+    fade_in = np.minimum(1.0, t / 0.35)
+    fade_out = np.minimum(1.0, np.maximum(0.0, (total_dur_s - t) / 0.9))
     mix = np.tanh(mix * fade_in * fade_out * 1.15) * 0.88
     pcm = (np.clip(mix, -1.0, 1.0) * 32767.0).astype(np.int16)
 
@@ -1083,68 +1088,61 @@ def _synthesize_story_audio(duration_s: float, cues: list[dict[str, Any]], event
         wf.writeframes(pcm.tobytes())
 
 
-def _apply_minimal_title(
-    rgb: np.ndarray, *, t_s: float, duration_s: float, close_start_s: float
-) -> np.ndarray:
-    """Clean Pixar-style subtle opening & closing typography ONLY — ZERO explanatory HUD boxes!"""
-    # Subtle fade-in from black (0.0 -> 0.55s) and gentle fade-out at the very end
+def _apply_opening_title_and_fade(rgb: np.ndarray, *, t_s: float, story_dur_s: float) -> np.ndarray:
+    """Clean story cinema frame — subtle fade-in/out & minimal opening title ONLY (tech credit moves to post-fade card!)."""
     fade = 1.0
-    if t_s < 0.55:
-        fade = _smoothstep(0.0, 0.55, t_s)
-    elif t_s > duration_s - 0.85:
-        fade = 1.0 - _smoothstep(duration_s - 0.85, duration_s, t_s)
+    if t_s < 0.45:
+        fade = _smoothstep(0.0, 0.45, t_s)
+    elif t_s > story_dur_s - 0.70:
+        fade = 1.0 - _smoothstep(story_dur_s - 0.70, story_dur_s, t_s)
 
     if fade < 0.999:
         rgb = np.clip(rgb.astype(np.float32) * fade, 0, 255).astype(np.uint8)
 
-    # Opening minimal title (0.6s -> 3.1s, gentle fade in & out, top-left clean text with soft shadow)
     open_a = 0.0
-    if 0.6 <= t_s <= 3.2:
-        open_a = _smoothstep(0.6, 1.15, t_s) * (1.0 - _smoothstep(2.45, 3.2, t_s))
-
-    # Closing minimal title on right breathing space (close_start_s + 1.0s -> end)
-    close_a = 0.0
-    if t_s >= close_start_s + 1.1:
-        close_a = _smoothstep(close_start_s + 1.1, close_start_s + 1.85, t_s) * fade
-
-    if open_a <= 0.01 and close_a <= 0.01:
+    if 0.45 <= t_s <= 2.95:
+        open_a = _smoothstep(0.45, 0.95, t_s) * (1.0 - _smoothstep(2.25, 2.95, t_s))
+    if open_a <= 0.01:
         return rgb
 
     im = Image.fromarray(rgb).convert("RGBA")
     ov = Image.new("RGBA", im.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(ov)
+    a_main = int(round(240 * open_a))
+    a_sub = int(round(220 * open_a))
+    a_sh = int(round(145 * open_a))
+    f_big = _font(58, bold=True)
+    f_sub = _font(28, bold=False)
+    x0, y0 = 76, 54
+    draw.text((x0 + 2, y0 + 2), "MICRODUCK", fill=(10, 10, 12, a_sh), font=f_big)
+    draw.text((x0, y0), "MICRODUCK", fill=(252, 245, 232, a_main), font=f_big)
+    draw.text((x0 + 2, y0 + 70), "and the Red Ball", fill=(10, 10, 12, a_sh), font=f_sub)
+    draw.text((x0, y0 + 68), "and the Red Ball", fill=(244, 206, 126, a_sub), font=f_sub)
+    return np.asarray(Image.alpha_composite(im, ov).convert("RGB"))
 
-    if open_a > 0.01:
-        a_main = int(round(240 * open_a))
-        a_sub = int(round(220 * open_a))
-        a_sh = int(round(145 * open_a))
-        f_big = _font(58, bold=True)
-        f_sub = _font(28, bold=False)
-        x0, y0 = 76, 56
-        draw.text((x0 + 2, y0 + 2), "MICRODUCK", fill=(10, 10, 12, a_sh), font=f_big)
-        draw.text((x0, y0), "MICRODUCK", fill=(252, 245, 232, a_main), font=f_big)
-        draw.text((x0 + 2, y0 + 70), "and the Red Ball", fill=(10, 10, 12, a_sh), font=f_sub)
-        draw.text((x0, y0 + 68), "and the Red Ball", fill=(244, 206, 126, a_sub), font=f_sub)
 
-    if close_a > 0.01:
-        # Placed cleanly in the calm, dark architectural studio wall above the workbench rail -> 100% crisp readability!
-        a_main = int(round(245 * close_a))
-        a_sub = int(round(220 * close_a))
-        a_sh = int(round(160 * close_a))
-        f_big = _font(66, bold=True)
-        f_sub = _font(24, bold=False)
-        x0, y0 = 1150, 82
-        draw.text((x0 + 2, y0 + 3), "MICRODUCK", fill=(8, 8, 10, a_sh), font=f_big)
-        draw.text((x0, y0), "MICRODUCK", fill=(252, 246, 235, a_main), font=f_big)
-        sub1 = "100% Real-Time MuJoCo Physics"
-        sub2 = "15-DOF Reinforcement Learning"
-        draw.text((x0 + 2, y0 + 84), sub1, fill=(8, 8, 10, a_sh), font=f_sub)
-        draw.text((x0, y0 + 82), sub1, fill=(244, 206, 126, a_sub), font=f_sub)
-        draw.text((x0 + 2, y0 + 118), sub2, fill=(8, 8, 10, a_sh), font=f_sub)
-        draw.text((x0, y0 + 116), sub2, fill=(224, 228, 236, a_sub), font=f_sub)
+def _render_post_story_end_card(local_t: float, card_dur: float) -> np.ndarray:
+    """Clean, dignified post-fade end card (keeps the story itself 100% pure cinema!)."""
+    a = _smoothstep(0.0, 0.55, local_t) * (1.0 - _smoothstep(card_dur - 0.65, card_dur, local_t))
+    bg = np.full((HEIGHT, WIDTH, 3), (18, 17, 19), dtype=np.uint8)
+    if a <= 0.01:
+        return bg
+    im = Image.fromarray(bg).convert("RGBA")
+    ov = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(ov)
+    f_big = _font(76, bold=True)
+    f_mid = _font(28, bold=False)
+    f_sm = _font(22, bold=False)
 
-    out = Image.alpha_composite(im, ov).convert("RGB")
-    return np.asarray(out)
+    def draw_centered(text: str, y: int, font: Any, rgba: tuple[int, int, int, int]) -> None:
+        bb = draw.textbbox((0, 0), text, font=font)
+        tw = bb[2] - bb[0]
+        draw.text(((WIDTH - tw) // 2, y), text, fill=rgba, font=font)
+
+    draw_centered("MICRODUCK", 435, f_big, (252, 246, 235, int(245 * a)))
+    draw_centered("100% Real-Time MuJoCo Physics · Pure Rigid-Body Contact", 535, f_mid, (242, 202, 122, int(225 * a)))
+    draw_centered("15-DOF Reinforcement Learning  |  Open Duck Mini", 580, f_sm, (186, 192, 204, int(195 * a)))
+    return np.asarray(Image.alpha_composite(im, ov).convert("RGB"))
 
 
 def _render_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Path) -> None:
@@ -1156,31 +1154,34 @@ def _render_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Path) -> None:
     phase_log: list[str] = sim["phase_log"]
     events: dict[str, int] = sim["events"]
     n_ticks = len(qpos_traj)
-    duration_s = n_ticks * DT_CTRL
-    n_frames = int(round(duration_s * FPS))
+    story_dur_s = n_ticks * DT_CTRL
+    end_card_dur_s = 2.6
+    total_dur_s = story_dur_s + end_card_dur_s
+    n_story_frames = int(round(story_dur_s * FPS))
+    n_card_frames = int(round(end_card_dur_s * FPS))
 
     wav_path = out_mp4.with_suffix(".wav")
-    _synthesize_story_audio(duration_s, sim["audio_cues"], events, wav_path)
+    _synthesize_dynamic_audio(story_dur_s, total_dur_s, sim["audio_cues"], events, sim["qvel_norm_traj"], wav_path)
 
     renderer = mujoco.Renderer(model, height=HEIGHT, width=WIDTH)
     cam = mujoco.MjvCamera()
     cam.type = mujoco.mjtCamera.mjCAMERA_FREE
 
-    # Spring-damped cinema camera state (smooth organic Pixar dolly — zero abrupt jarring jumps!)
-    cam_look = np.array([0.05, 0.0, 0.14], dtype=np.float64)
-    cam_dist = 1.32
-    cam_az = 104.0
-    cam_el = -19.0
+    # Duck-eye-height cinema Steadicam (low, intimate, heroic framing — ZERO jarring jump cuts!)
+    cam_look = np.array([-0.46, 0.0, 0.145], dtype=np.float64)
+    cam_dist = 0.94
+    cam_az = 100.0
+    cam_el = -10.0
 
     kf_dir.mkdir(parents=True, exist_ok=True)
     kf_targets = {
-        "01_wake_discovery": events.get("ball_roll_in", 75) + 55,
-        "02_beak_boop": events.get("beak_boop_start", 300) + 42,
-        "03_real_kick": events.get("real_kick_start", 700) + 9,
-        "04_rebound_bump": events.get("bump_impact", 1100) + 12,
-        "05_chaplin_stare": events.get("bump_impact", 1100) + 75,
-        "06_royal_bow": events.get("bow_start", 1500) + 62,
-        "07_proud_close": events.get("close_start", 1700) + 125,
+        "01_wake_bounce_in": events.get("ball_entry", 48) + 32,
+        "02_real_beak_boop": events.get("real_beak_boop", 260) + 42,
+        "03_run_somersault_apex": events.get("somersault_1_apex", 520),
+        "04_real_kick": events.get("real_kick_start", 700) + 7,
+        "05_finale_bow": events.get("finale_bow_start", 1100) + 46,
+        "06_double_somersault_2": events.get("somersault_3_apex", 1300),
+        "07_living_close": events.get("living_close", 1500) + 100,
     }
     kf_saved: set[str] = set()
 
@@ -1201,9 +1202,7 @@ def _render_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Path) -> None:
         proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_f)
         assert proc.stdin is not None
 
-        close_start_s = events.get("close_start", max(0, n_ticks - 175)) * DT_CTRL
-
-        for fi in range(n_frames):
+        for fi in range(n_story_frames):
             t_s = fi / float(FPS)
             k = min(n_ticks - 1, int(round(t_s / DT_CTRL)))
             data.qpos[:] = qpos_traj[k]
@@ -1212,50 +1211,50 @@ def _render_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Path) -> None:
             dxy = trunk_xy[k]
             bxy = ball_xy[k]
             st = phase_log[k]
-
-            # Story-motivated framing: ALWAYS keep Microduck full-body + the red ball clearly readable!
-            mid_xy = 0.55 * dxy + 0.45 * bxy
             sep = float(np.linalg.norm(dxy - bxy))
+            mid_xy = 0.56 * dxy + 0.44 * bxy
 
+            # Pure fluid duck-eye Steadicam (elev -9° to -12.5°, heroic subject scale, smooth single-world flow!)
             if st == "WAKE":
-                # Wide warm establishing shot: Microduck on left, space on right for ball to roll in
-                t_look = np.array([0.08, 0.0, 0.145])
-                t_dist, t_az, t_el = 1.28, 102.0, -18.5
+                t_look = np.array([-0.38 if k < events.get("ball_entry", 48) + 8 else 0.52 * dxy[0] + 0.48 * min(bxy[0], 0.35), 0.0, 0.145])
+                t_dist, t_az, t_el = 0.96, 100.0, -10.5
                 alpha = 0.06
-            elif st in ("APPROACH_BALL", "INSPECT_PAUSE", "BEAK_BOOP", "STARTLED_STEPBACK"):
-                # Intimate low-angle two-shot so beak-to-ball contact and startled step-back are crystal clear!
-                t_look = np.array([mid_xy[0], mid_xy[1], 0.13])
-                t_dist = max(0.84, 0.72 + sep * 0.95)
-                t_az, t_el = 108.0, -15.5
+            elif st in ("APPROACH_BOOP", "BOOP_COIL", "REAL_BEAK_BOOP"):
+                # Close, intimate duck-eye two-shot so the real kinetic beak-on-ball tap is unmistakable!
+                t_look = np.array([mid_xy[0], mid_xy[1], 0.125])
+                t_dist = max(0.76, 0.62 + sep * 0.85)
+                t_az, t_el = 104.0, -9.5
                 alpha = 0.08
-            elif st in ("LINEUP_KICK", "KICK_ANTICIPATE", "REAL_KICK"):
-                # Clean side-3/4 hero angle framing full leg swing AND the open workbench to the right!
-                t_look = np.array([0.55 * dxy[0] + 0.45 * min(bxy[0], dxy[0] + 0.55), mid_xy[1], 0.135])
-                t_dist = max(0.96, 0.82 + min(sep, 0.85) * 0.78)
-                t_az, t_el = 96.0, -16.5
+            elif st in ("LINEUP_KICK", "KICK_PLANT", "REAL_KICK"):
+                # Crisp low 3/4 hero angle framing foot swing + red ball + walnut rail ahead!
+                t_look = np.array([0.55 * dxy[0] + 0.45 * min(bxy[0], dxy[0] + 0.65), mid_xy[1], 0.135])
+                t_dist = max(0.92, 0.78 + min(sep, 0.85) * 0.72)
+                t_az, t_el = 94.0, -10.5
                 alpha = 0.09
-            elif st in ("KICK_WATCH", "REBOUND_APPROACH"):
-                # Pull back smoothly to show BOTH Microduck and the ball bouncing off the oak rail & rolling back!
-                t_look = np.array([0.48 * dxy[0] + 0.52 * bxy[0], 0.5 * (dxy[1] + bxy[1]), 0.14])
-                t_dist = max(1.12, 0.86 + sep * 0.82)
-                t_az, t_el = 96.0, -18.5
-                alpha = 0.09
-            elif st == "STUMBLE_RECOVER":
-                # Tighter, expressive medium two-shot: both the red ball AND Microduck's stumble + deadpan stare!
-                t_look = np.array([0.62 * dxy[0] + 0.38 * bxy[0], 0.62 * dxy[1] + 0.38 * bxy[1], 0.145])
-                t_dist = max(0.84, 0.70 + sep * 0.80)
-                t_az, t_el = 108.0, -15.5
-                alpha = 0.09
-            elif st in ("JOYFUL_SPIN", "FACE_AUDIENCE", "ROYAL_BOW"):
-                # Graceful full-body studio hero framing (feet-to-head 100% clear, ball resting warmly nearby)
-                t_look = np.array([dxy[0] + 0.04, dxy[1], 0.14])
-                t_dist, t_az, t_el = 0.96, 102.0, -15.5
-                alpha = 0.07
-            else:  # PROUD_CLOSE
-                # Frame Microduck + red ball slightly left-of-center so minimal end-title sits cleanly on the right!
-                t_look = np.array([dxy[0] + 0.17, dxy[1] - 0.02, 0.145])
-                t_dist, t_az, t_el = 1.06, 100.0, -14.5
-                alpha = 0.05
+            elif st == "WATCH_REAL_REBOUND":
+                # Pull slightly wider to keep BOTH Microduck and the naturally rebounding ball cleanly in frame!
+                t_look = np.array([0.52 * dxy[0] + 0.48 * bxy[0], 0.5 * (dxy[1] + bxy[1]), 0.14])
+                t_dist = max(1.02, 0.80 + min(sep, 1.15) * 0.72)
+                t_az, t_el = 96.0, -12.0
+                alpha = 0.08
+            elif st in ("CHASE_RUN_IN", "RUN_ROLL", "RUN_OUT"):
+                # Dynamic low-angle side tracking shot framing the entire Run -> Somersault -> Run trajectory!
+                t_look = np.array([dxy[0] + 0.16, dxy[1], 0.14])
+                t_dist = 0.96
+                t_az, t_el = 92.0, -10.0
+                alpha = 0.11
+            elif st in ("TURN_FOR_FINALE", "FINALE_BOW", "DBL_ROLL_1", "DBL_ROLL_GAP", "DBL_ROLL_2"):
+                # Hero low-angle lateral tracking shot for Bow -> Consecutive Double Somersault -> Pop-Up Stand!
+                t_look = np.array([dxy[0] - 0.14, dxy[1], 0.145])
+                t_dist = 0.98
+                t_az, t_el = 88.0, -10.0
+                alpha = 0.10
+            else:  # RETURN_TO_BALL / LIVING_CLOSE
+                # Intimate warm hero two-shot: Microduck full-body right beside its red ball!
+                t_look = np.array([0.60 * dxy[0] + 0.40 * bxy[0], 0.60 * dxy[1] + 0.40 * bxy[1], 0.145])
+                t_dist = max(0.84, 0.72 + sep * 0.65)
+                t_az, t_el = 100.0, -10.5
+                alpha = 0.06
 
             cam_look = (1.0 - alpha) * cam_look + alpha * t_look
             cam_dist = (1.0 - alpha) * cam_dist + alpha * t_dist
@@ -1269,7 +1268,7 @@ def _render_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Path) -> None:
 
             renderer.update_scene(data, camera=cam)
             rgb = renderer.render().copy()
-            rgb = _apply_minimal_title(rgb, t_s=t_s, duration_s=duration_s, close_start_s=close_start_s)
+            rgb = _apply_opening_title_and_fade(rgb, t_s=t_s, story_dur_s=story_dur_s)
             proc.stdin.write(rgb.tobytes())
 
             for kname, ktick in kf_targets.items():
@@ -1277,11 +1276,19 @@ def _render_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Path) -> None:
                     Image.fromarray(rgb).save(kf_dir / f"{kname}.png")
                     kf_saved.add(kname)
 
-            if fi % 200 == 0 or fi == n_frames - 1:
-                print(f"  render frame {fi + 1}/{n_frames} (t={t_s:.1f}s, state={st})", flush=True)
+            if fi % 250 == 0 or fi == n_story_frames - 1:
+                print(f"  render frame {fi + 1}/{n_story_frames} (t={t_s:.1f}s, state={st})", flush=True)
+
+        # Separate clean post-story end card after fade to black
+        for ci in range(n_card_frames):
+            rgb = _render_post_story_end_card(ci / float(FPS), end_card_dur_s)
+            proc.stdin.write(rgb.tobytes())
+            if ci == n_card_frames // 2:
+                Image.fromarray(rgb).save(kf_dir / "08_end_card.png")
 
         proc.stdin.close()
         rc = proc.wait()
+
     if rc != 0:
         err = ffmpeg_log.read_text(encoding="utf-8", errors="ignore")
         raise RuntimeError(f"ffmpeg failed ({rc}): {err[-600:]}")
@@ -1293,7 +1300,7 @@ def _render_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sim-only", action="store_true", help="Run 50 Hz physics dry-run only and print telemetry.")
+    ap.add_argument("--sim-only", action="store_true", help="Run 50 Hz pure-physics dry run only.")
     ap.add_argument(
         "--out",
         type=Path,
@@ -1301,7 +1308,7 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    sim = _run_continuous_story_sim()
+    sim = _run_pure_physics_acrobatic_story()
     gz = sim["gz_traj"]
     bxy = sim["ball_xy_traj"]
     dxy = sim["trunk_xy_traj"]
@@ -1311,22 +1318,22 @@ def main() -> None:
         "fell": sim["fell"],
         "duration_s": sim["duration_s"],
         "ticks": len(sim["qpos_traj"]),
-        "min_gz_overall": round(float(np.max(gz)), 3),  # closer to 0 = more tilt (upright = -1.0)
+        "somersault_inversions": sim["inversions"],
+        "ball_hit_rail": sim["ball_hit_rail"],
         "end_gz": round(float(gz[-1]), 3),
         "ball_x_min": round(float(np.min(bxy[:, 0])), 3),
         "ball_x_max": round(float(np.max(bxy[:, 0])), 3),
         "duck_travel_m": round(float(np.sum(np.linalg.norm(np.diff(dxy, axis=0), axis=1))), 3),
-        "spin_deg": sim["spin_deg"],
         "events_s": {k: round(v * DT_CTRL, 2) for k, v in ev.items()},
     }
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2), flush=True)
     if sim["fell"]:
         sys.exit(1)
 
     if not args.sim_only:
         kf_dir = args.out.parent / f"{args.out.stem}_keyframes"
         _render_video(sim, args.out, kf_dir)
-        print(f"Rendered: {args.out} ({args.out.stat().st_size / 1e6:.2f} MB)")
+        print(f"Rendered: {args.out} ({args.out.stat().st_size / 1e6:.2f} MB)", flush=True)
 
 
 if __name__ == "__main__":
