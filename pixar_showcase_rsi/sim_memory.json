@@ -1,0 +1,272 @@
+{
+  "rounds": [
+    {
+      "round": 0,
+      "label": "baseline_v2d_p2d",
+      "video": "output/microduck_video2duck_and_prompt2duck_1080p.mp4",
+      "director_score": 3.5,
+      "quantitative_gate": "FAIL",
+      "root_causes": [
+        "14-DOF policy froze actuated beak (0 deg mouth_ptp) for all 27.1s",
+        "Arm-heavy human videos (TikTok hand dance, Roger Federer tennis) collapsed on armless biped",
+        "Quadruple 3.5-5 Hz Butterworth lowpass + 4.5cm foot cap + +-34 deg turn cap straightjacketed motion",
+        "Monocular nose-vector droop pitched head down when hand crossed face",
+        "Prompt-to-Duck matched 'bow politely' to bow_tired and sliced SpinKarate before spin/kick",
+        "High-angle -15 deg security cam + sinusoidal wobble + sterile checkerboard + 24% HUD with 4 '...' truncations + flat 110Hz drone"
+      ]
+    },
+    {
+      "round": 1,
+      "status": "evaluated",
+      "video": "output/microduck_pixar_feature_showcase_r1_1080p.mp4",
+      "director_score": 4.0,
+      "scores": {
+        "character_appeal_and_acting": 4.5,
+        "motion_amplitude_and_physics": 4.0,
+        "video_to_duck_correspondence": 3.0,
+        "cinematography_and_framing": 3.0,
+        "pacing_editing_and_audio": 4.0,
+        "ui_typography_and_polish": 5.5
+      },
+      "quantitative_gate": "FAIL (8/9: foot_lift_fidelity_ge_75pct=0.363)",
+      "hypothesis": "Upgrading to 15-DOF Dec 2026 mouth-v1 (v5_expressive + v4_pi_fast + deep_bow_v2 + roulade) with expressive procedural beak acting, solo karate kata Video-to-Duck, Pixar studio stage, eye-level -5 deg hero cameras, <8% zero-truncation cinema titles, and physics-synced audio will lift director_score from 3.5/10 to >= 8.0/10 and pass all quantitative gates.",
+      "critic_findings": [
+        "Act IIIb (roulade_mouth_v1 T=155) cut off at 00:13 while still upside-down/feet up before standing up",
+        "Act II karate_kata_solo sliding stances gave 16.9mm lift (0.255 ratio) and unreadable tiny corner PiP with random ceiling-stare",
+        "Act V tall cyan/yellow runway poles swept directly across the camera-to-Microduck ray in 3 of 4 seconds and cut mid-stride before brake/chirp",
+        "Act I stared at empty floor ignoring the orange cube; Act IV tiny ball graze (1.9cm shift) lacked head-whip back at ball",
+        "22s choppy cuts, duplicate ACT III pill, slack-jawed 21-27 deg beak chatter instead of crisp 0-deg shut vs 30-deg gasp, 17 metronome chirps, and contradicting engineering boasts"
+      ]
+    },
+    {
+      "round": 2,
+      "status": "evaluated",
+      "video": "output/microduck_pixar_feature_showcase_r2_1080p.mp4",
+      "director_score": 4.6,
+      "scores": {
+        "character_appeal_and_acting": 4.2,
+        "motion_amplitude_and_physics": 5.0,
+        "video_to_duck_correspondence": 4.5,
+        "cinematography_and_framing": 3.5,
+        "pacing_editing_and_audio": 4.3,
+        "ui_typography_and_polish": 5.8
+      },
+      "quantitative_gate": "PASS (9/9: mean_foot_lift_ratio=1.555, zero_falls=True, hud=7.04%, sprint=0.901m)",
+      "hypothesis": "Fixing all 5 native-video critic directives in scripts/render_pixar_feature_showcase_1080p.py would pass 9/9 quantitative gates and lift director_score from 4.0/10 to >= 8.5/10.",
+      "critic_findings": [
+        "SHOWSTOPPER: Act VI camera az=36 deg was 180 deg inverted in MuJoCo — filmed Microduck's grey battery backpack from behind for all 6.7s instead of frontal hero dolly!",
+        "Acts III & IV cut in mid-faceplant/crouch during cross-dissolve because policies started immediately at k=0 without upright anticipation",
+        "Act II dataset-2_run_youthful_037.bvh ended with a 160-deg vertical splits kick while Microduck stood flat, plus left pane had #000000 black void & floor-clipping triangle",
+        "Act I cube pop was too small (6.5cm) to read on 1fps frames and startled recoil lacked brisk step; Act V started mid-hurdle pitched backward before ball arrived and ended facing away",
+        "HUD text was burned in BEFORE cross-dissolves (double-exposing titles at 00:06 and stacking center title cards over Act HUDs at 00:00 and 00:29); checkerboard floor contradicted 'oak stage'; repeated identical whistle"
+      ]
+    },
+    {
+      "round": 3,
+      "status": "evaluated",
+      "video": "output/microduck_pixar_feature_showcase_r3_1080p.mp4",
+      "director_score": 5.7,
+      "scores": {
+        "character_appeal_and_acting": 5.5,
+        "motion_amplitude_and_physics": 5.4,
+        "video_to_duck_correspondence": 4.8,
+        "cinematography_and_framing": 5.8,
+        "pacing_editing_and_audio": 5.6,
+        "ui_typography_and_polish": 7.2
+      },
+      "quantitative_gate": "PASS (9/9: mean_foot_lift_ratio=1.561, zero_falls=True, hud=7.04%, sprint=0.90m)",
+      "hypothesis": "Flipping Act VI camera to frontal-3/4, adding 0.6s upright anticipation on Acts III/IV, unwrapping BVH Euler angles in Act II, 28cm orb launch in Act I, and decoupling HUD from RGB cross-dissolves would lift director_score from 4.6/10 to >= 8.5/10.",
+      "critic_findings": [
+        "Added pixar_eye_iris sphere sat in wrong local frame of bottom_head_shell, visibly floating ~10cm behind head at t=19s; stray root joint_0 cyan dot on Act II floor at t=08s",
+        "Eye blink was invisible because it animated the misplaced sphere instead of real upper/lower eyelid shutters over the built-in Cyclops lens",
+        "Act II left panel used backface-culled cylinder -> #000000 black void; right panel started in ceiling-stare squat at t=07s then turned sideways; 3 top pills cluttered header",
+        "Act IV stood up facing away from camera at t=18-19s; Act V snapped head up at t=21s and stared off-screen right away from red ball at t=23s",
+        "Faceted box cyclorama walls showed vertical stripes & diagonal floor seam; Act VI close-up was full-body with end title stamped over pelvis; music lacked hard silence drops and Act IV lacked tumble/contact foley"
+      ]
+    },
+    {
+      "round": 4,
+      "status": "evaluated",
+      "video": "output/microduck_pixar_feature_showcase_r4_1080p.mp4",
+      "director_score": 6.2,
+      "scores": {
+        "character_appeal_and_acting": 6.4,
+        "motion_amplitude_and_physics": 5.2,
+        "video_to_duck_correspondence": 4.8,
+        "cinematography_and_framing": 7.0,
+        "pacing_editing_and_audio": 6.2,
+        "ui_typography_and_polish": 7.4
+      },
+      "quantitative_gate": "PASS (9/9: mean_foot_lift_ratio=1.559, zero_falls=True, hud=7.04%, sprint=1.142m)",
+      "hypothesis": "Installing local-frame eyelid shutters, unified Infinity Cove studio, dynamic front-3/4 Act IV/V angles, left-third chest-up Act VI portrait with right-side title, and hard silence drops would lift director_score from 5.7/10 to >= 8.5/10.",
+      "critic_findings": [
+        "Act V red ball penetrated pelvis/thighs at t=21-22s (4cm offset < 12cm tangent clearance) and glare aimed slightly high/subtle squint at medium range",
+        "Act II opened on a t=07s nose-plant tumble then human stopped at t=08-10s; left floor darker than right",
+        "Act III beak tip still rested flat on floor as kickstand at t=12-13s; Act IV stalled on crown >1s before sideways flop",
+        "Act I orb overlapped open beak at t=04s and duck stared ahead instead of peeking back down at landed orb at t=05-06s",
+        "0.30s cross-dissolves created double-duck hologram ghosting at t=15s & t=20s; t=00s title overlapped chest; Act VI froze like statue during t=30-31s end-card & clipped yellow curb at t=26s",
+        "320-520Hz sine servo_profile sounded like closed-beak 'woo/peep' chirp spam across t=05-28s"
+      ]
+    },
+    {
+      "round": 5,
+      "status": "evaluated",
+      "video": "output/microduck_pixar_feature_showcase_r5_1080p.mp4",
+      "director_score": 6.5,
+      "scores": {
+        "character_appeal_and_acting": 6.6,
+        "motion_amplitude_and_physics": 6.6,
+        "video_to_duck_correspondence": 5.4,
+        "cinematography_and_framing": 6.1,
+        "pacing_editing_and_audio": 7.0,
+        "ui_typography_and_polish": 7.0
+      },
+      "quantitative_gate": "PASS (9/9: mean_foot_lift_ratio=1.361, zero_falls=True, hud=7.04%, sprint=1.136m)",
+      "hypothesis": "Fixing R4 ball clipping, Act II sf=8 upright start, 4.3cm hover bow, dip-to-black cuts, living end-card, and mechanical gear-whir audio would lift director_score from 6.2/10 to >= 8.5/10.",
+      "critic_findings": [
+        "Act V stared straight/up-right ~90 deg away from red ball because neck_pitch (+UP) cancelled head_pitch (+DOWN) and yaw sign was inverted; camera stayed too wide for angry squint to read",
+        "Act VI drifted laterally and stepped onto raised cyan curb at 00:27; portrait cropped mid-shin with curb blocks poking into lower edge",
+        "Act II passed Microduck's yaw to h_cam causing human to turn away while Microduck whipped head_pitch 50 deg upward at 00:09",
+        "Act I had orange cube sliver at 00:00, orb popped without poke, and head looked level instead of tracking landed orb down",
+        "Act III cut in half-bowed & froze motionless 2s; Act IV cut out right after landing upright without celebratory hold; 5/6 acts felt static-tripod with persistent 30s engineering footer and uniform marimba loop"
+      ]
+    },
+    {
+      "round": 6,
+      "status": "evaluated",
+      "video": "output/microduck_pixar_feature_showcase_r6_1080p.mp4",
+      "director_score": 6.7,
+      "scores": {
+        "character_appeal_and_acting": 6.4,
+        "motion_amplitude_and_physics": 7.1,
+        "video_to_duck_correspondence": 5.4,
+        "cinematography_and_framing": 5.8,
+        "pacing_editing_and_audio": 7.6,
+        "ui_typography_and_polish": 7.8
+      },
+      "quantitative_gate": "PASS (9/9: mean_foot_lift_ratio=1.365, foot_lift=198.1mm, zero_falls=True, hud=6.85%, sprint=1.061m)",
+      "hypothesis": "Engineering all 5 R5 Pixar Director breakthroughs into scripts/render_pixar_feature_showcase_1080p.py: (1) Exact 3D world-space gaze-solver (_solve_look_at_world with verified neck_pitch<0 DOWN / head_pitch>0 DOWN / head_yaw>0 LEFT) locking Microduck's Cyclops eye within 1 deg onto the flying & landed orb in Act I (with real poke-to-pop + clean offscreen 00:00 open) and laser-locking DOWN+LEFT onto the red ball in a true 0.36m eye-level close-up with 75% flat angry orange visor squint in Act V; (2) Closed-loop lateral lane-centering (|y|<3cm) + flush recessed glowing runway strips (ZERO raised curbs!) + true chest-up 0.27m portrait crop in Act VI; (3) Independent matched front-3/4 cameras for BOTH Human (h_yaw+144) and Microduck (tyaw+144) in Act II + soft head_pitch ceiling clamp preserving 92mm high-knee balance; (4) Full 0.9s upright start + sneaky upward eye-glance/breathing during Act III bow hold, full 2.0s triumphant upright bounce hold in Act IV, motivated camera dollies/orbits across every act, sleek 1.8s fading cinema chapter titles (dropping persistent 30s footer), and dynamic multi-mood Pixar score with hard comedic silence drops will pass 9/9 quantitative checks and cross >= 8.5/10.",
+      "critic_findings": [
+        "3 Frame-Edge Head Crops: Act IV chest-centered 0.42m zoom sliced top half of head off top border (t=20s); Act V 0.36m zoom clipped back of head off right border (t=25s); Act VI ty+0.095 offset pushed Microduck's cheek & half its Cyclops eye off the left border (t=31-33s)",
+        "Act V Red Ball Placed 180 deg Behind Microduck's Live Heading (-158 deg yaw): caused yaw_cmd saturation to -1.05 rad staring RIGHT instead of LEFT at red ball; also flat inner orange eyelid stayed inside yellow ring instead of breaking the circular O silhouette with an angled opaque brow plate",
+        "Act I Phantom No-Contact Poke & Offscreen Cube: cube at x=0.36m was 15cm beyond beak reach at pop tick, white hood hid eye at t=02-05s, and cube slid off-screen right at t=06s",
+        "Act II 3-Second Stall & Mismatch: bn_dataset-2_run_youthful_037 stalled flat-footed at k=50..140 while BVH diverged; needs continuous 4.5s lafan_run2_subject4_p02 with phase-locked reference target",
+        "Dead-Black Inter-Act Frames (dip_n=4 hit t=10s, 20s, 25s), faint vertical gradient seam at t=00s, and identical repeated 'woop!' vocal in Acts I/III/IV"
+      ]
+    },
+    {
+      "round": 7,
+      "status": "evaluated",
+      "video": "output/microduck_pixar_feature_showcase_r7_1080p.mp4",
+      "director_score": 7.0,
+      "scores": {
+        "character_appeal_and_acting": 6.8,
+        "motion_amplitude_and_physics": 7.4,
+        "video_to_duck_correspondence": 6.4,
+        "cinematography_and_framing": 7.1,
+        "pacing_editing_and_audio": 6.9,
+        "ui_typography_and_polish": 7.3
+      },
+      "quantitative_gate": "PASS (9/9: mean_foot_lift_ratio=0.776, foot_lift=198.1mm, zero_falls=True, hud=6.85%, sprint=1.061m)",
+      "hypothesis": "Eliminating all 5 R6 critic defects in scripts/render_pixar_feature_showcase_1080p.py: (1) Exact 2D-projected safe framing across ALL 6 acts (Act IV dist=0.55m lookat_z=0.175m; Act V 0.50m two-shot centered between head & ball; Act VI camera-right offset with dist=0.38m lookat_z=0.205m pinning full head+cheeks cleanly at x=0.30; Act I front-3/4 framing keeping eye + cube + orb in-frame throughout); (2) Act V red ball routed in Microduck's live forward-left local frame (yaw=-158 deg -> ball rests ~28cm forward-left so _solve_look_at_world achieves <2 deg laser eye-lock without yaw saturation!) + bold 17-deg angled silhouette-breaking matte-charcoal/shell Pixar angry brow plate overhanging the top 45% of the yellow Cyclops bezel (O -> >); (3) Act I cube moved to x=0.24m so beak tip physically reaches <2cm of the cyan orb right before launch; (4) Act II rebuilt on continuous upright lafan_run2_subject4_p02 (sf=30, 4.4s active stride, zero nose-dive, 94.5mm lift) paired side-by-side with a Pixar holographic cyan/gold 3D articulated mocap target driven by the exact 50 Hz LAFAN1 reference kinematics from the exact matched front-3/4 camera angle (100% phase-locked heading, footfalls, and lean!); (5) Crisp hard editorial cuts (dip_n=0, ZERO dead-black frames), smooth cosine S-curve title vignette (zero vertical seam), and distinct emotional voice contours across Acts I/III/IV/V/VI will pass 9/9 immutable gate checks and lift director_score from 6.7/10 to >= 8.5/10.",
+      "critic_findings": [
+        "Act I t=03s-06s: downward neck pitch clipped yellow chin/beak into cyan orb & pedestal while hiding eye; orb shot up at t=04s while head lagged looking down; recoil was timid 22mm shuffle instead of crisp startled step + 3-beat double-take",
+        "Act II t=07s-09s: left panel showed cyan duck CAD instead of real human mocap skeleton; sim duck stayed bow-legged crouched (0.102m travel, 0.708 ratio) with frozen 5-deg beak",
+        "Act III t=10s-15.9s: 6s straight-on 0-deg frontal camera folded white head dome into an opaque white slab hiding the sneaky eye glance",
+        "Act IV t=16s-20s: lacked coiled wind-up anticipation crouch before dive and stood stiffly after landing instead of springy landing bounce + celebratory hop",
+        "Act V t=23.5s-25.9s: white angry brow plate camouflaged against white head shell; Microduck froze like a motionless statue during 2.8s silence instead of ball->camera->ball double-take + forward angry lean + muttered beak chatter",
+        "Act VI t=26s-32.8s: runway dash looked slow (0.30 m/s) over featureless grey mirror floor and froze pixel-identical at t=31s-32.8s",
+        "Global world & audio: sterile mirror-grey MuJoCo void, monotone sine-marimba timbre, and tiny jargon-heavy subtitles"
+      ]
+    },
+    {
+      "round": 8,
+      "status": "evaluated",
+      "video": "output/microduck_pixar_feature_showcase_r8_1080p.mp4",
+      "director_score": 7.6,
+      "scores": {
+        "character_appeal_and_acting": 7.8,
+        "motion_amplitude_and_physics": 8.0,
+        "video_to_duck_correspondence": 7.0,
+        "cinematography_and_framing": 7.1,
+        "pacing_editing_and_audio": 7.6,
+        "ui_typography_and_polish": 7.5
+      },
+      "quantitative_gate": "PASS (9/9: mean_foot_lift_ratio=0.773, foot_lift=198.3mm, zero_falls=True, hud=7.96%, sprint=0.881m)",
+      "hypothesis": "Executing all 5 R7 Pixar Director directives in scripts/render_pixar_feature_showcase_1080p.py: (1) Matte-satin warm hardwood studio stage texture + architectural depth monoliths + sculpted 3-tier matte-slate/brass/coral plinth (replacing mirror-grey void); (2) Act I zero-clip eye-visible beak tap + lead-compensated upward orb tracking + crisp startled recoil & 3-beat orb->camera->orb double-take; Act III compact 4.2s 38-deg 3/4 hero angle revealing neck C-curve & lens-locked sideways sneaky glance + smirk; Act V high-contrast matte charcoal-black 19-deg angry brow plate + active ball->camera->ball 4th-wall take + coiled forward angry lean + rapid muttered beak chatter & foot-tap through the 2.8s silence; (3) Act II real human articulated capsule skeleton on left synced with high-lift energetic tracking clip (ratio >= 0.85, 12-deg effort breathing); Act IV coiled anticipation squat + joyful landing celebration hop; Act VI fast 1.05 cmd sprint + truly living micro-idle end-card (continuous head sway, eye scan, double-blink, beak nibble, slow dolly); (4) Rich multi-timbre Pixar score (pizzicato strings -> funky bass/shaker -> warm string swell -> timpani/brass fanfare -> record-sting + servo-whir/mutter silence -> upbeat brass/bells finale); (5) +35% larger bright jargon-free story subtitles (7.8% HUD height) will pass 9/9 immutable checks and cross >= 8.5/10 (ship_ready=true).",
+      "critic_findings": [
+        "Set & World Greybox: floating untextured dark-grey cubes in empty horizon void + floor reflectance=0.025 still created vertical ghost reflections behind Microduck (t=22s-23s, t=28s-30s); raw CAD orb/ball",
+        "Under-cooked 4th-wall double-takes: Act I (t=05s-06s) and Act V (t=22s-23s) used hardcoded yaw offsets instead of solving exact camera-lens 3D gaze; Act V pre-crouched at t=19s and foot-shift/beak-chatter were too subtle",
+        "Act IV roll stall & 140-deg camera whip (t=15s-17s): T_cyc=205 stalled inverted >1.1s while camera orbited 140 deg",
+        "Act II brevity (~2.8s), darker left pane lighting, angle mismatch, and bottom-left HUD box overlapping the human runner's feet at t=07s-08s",
+        "Act III glued feet (3.2mm lift) + 90-deg sideways head twist turning dome into vertical slab at t=11s",
+        "Act VI mid-shin leg crop at t=28s-30s, subtle blinks, and dead-silent static t=00s opening with '15-DOF' jargon"
+      ]
+    },
+    {
+      "round": 9,
+      "status": "evaluated",
+      "video": "output/microduck_pixar_feature_showcase_r9_1080p.mp4",
+      "director_score": 7.9,
+      "scores": {
+        "character_appeal_and_acting": 7.8,
+        "motion_amplitude_and_physics": 7.4,
+        "video_to_duck_correspondence": 7.0,
+        "cinematography_and_framing": 7.8,
+        "pacing_editing_and_audio": 7.9,
+        "ui_typography_and_polish": 9.0
+      },
+      "quantitative_gate": "PASS (9/9: mean_foot_lift_ratio=0.861, foot_lift=206.7mm, zero_falls=True, hud=7.96%, sprint=0.881m)",
+      "hypothesis": "Executing all 3 R8 Pixar Director directives in scripts/render_pixar_feature_showcase_1080p.py: (1) Zero-reflectance (0.0) pure matte honey-oak workbench eliminating ALL floor ghost reflections + replacing dark-grey cubes with grounded warm Pixar miniature workbench props (brass-ticked walnut drafting ruler, ceramic studio mug, chamfered pastel wood toy blocks) + brass-ringed pulsing orb & spinning striped rubber dodgeball + clean chest-up Act VI close-up (ZERO mid-shin crop!) with crisp 8-tick blinks + alive t=00s opening blink/boot-chime & jargon-free lockup; (2) Exact camera-world 3D gaze solver (_solve_look_at_world(cam_xyz)) driving unmistakable dead-eye 4th-wall double-takes in BOTH Act I & Act V, upright Act V entry + real indignant stepping stomp + wide 24-deg beak chatter & loud BD-1 grumpy chirps, faster continuous Act IV roll without 140-deg camera whip + generous victory double-bounce, and Act III theatrical entry step + softer graceful 35-deg sneaky eye-peek; (3) Extended ~4.0s Act II with matched warm honey-oak lighting, matched 35-deg 3/4 tracking angle, higher Microduck displacement, and pulled-back/raised left pane keeping human feet 100% clear above the bottom-left HUD card will pass 9/9 immutable checks and cross >= 8.5/10 (ship_ready=true).",
+      "critic_findings": [
+        "Act II (t=07s-10s): Microduck whipped head 132.6 deg ptp and faceplanted ~90 deg downward at t=07s/t=09s while human ran upright; stopped standing still at t=10s while human still airborne; left-pane dark boards had specular glare hotspot at t=08s",
+        "Act IV (t=14s-18s): Forward roll still rested white head dome flat on planks for ~1s (t=15s-16s) with audible head-bonk thud then popped vertically stiff-legged at t=17s; background props vanished by t=17s-18s",
+        "Act III (t=11s-13s): Feet barely moved (3.4mm lift) and bowed head aimed straight down hiding the yellow eye behind the white dome instead of peeking out at camera at t=12s",
+        "Act I (t=05s): 4th-wall camera glance stayed angled ~25-30 deg toward pedestal and orb had already dropped before reaction beat finished",
+        "Act V (t=23s): Walking forward during angry step pushed ball behind shoulder so scolding chatter aimed up-right at empty ceiling instead of down-left at red ball",
+        "Act VI (t=27s-29s): Bottom portrait edge still sliced across black hip servo brackets; flat floor ended abruptly at stark dark-grey horizon"
+      ]
+    },
+    {
+      "round": 10,
+      "status": "evaluated",
+      "video": "output/microduck_pixar_feature_showcase_r10_1080p.mp4",
+      "director_score": 8.0,
+      "scores": {
+        "character_appeal_and_acting": 8.2,
+        "motion_amplitude_and_physics": 8.3,
+        "video_to_duck_correspondence": 6.8,
+        "cinematography_and_framing": 7.3,
+        "pacing_editing_and_audio": 8.4,
+        "ui_typography_and_polish": 8.5
+      },
+      "quantitative_gate": "PASS (9/9: mean_foot_lift_ratio=0.825, foot_lift=95.2mm, zero_falls=True, body_impacts=0, hud=7.96%, sprint=0.881m)",
+      "hypothesis": "Executing all 3 R9 Pixar Director directives in scripts/render_pixar_feature_showcase_1080p.py: (1) Act II horizon-locked neck/head stabilization (clamp_neck_and_head=(-0.20, 0.20) on upright sf=30 -> ZERO faceplants, 95.1mm lift!) + post_hold_ticks=0 (exact active-stride end-sync!) + zero-specular left-pane lighting + deeper woody footstep foley; (2) Pivoting Act IV from head-grinding somersault to a physically natural, joyous full 360-deg pirouette spin & celebration on velocity_mouth_v1 (ZERO head-on-floor bonk, ZERO stiff pogo-pop, workbench props framed throughout!); (3) Nailing every unmistakable eye-gaze beat (Act I longer floating orb + dead-center 0-deg camera barrel stare; Act III brisk entry stride + strong upward-yawed lens-locked cheeky eye-peek at t=12s; Act V in-place angry turn toward red ball keeping scolding beak chatter laser-locked on the ball at t=23s; Act VI higher clean chest-pillar bust crop completely above hip brackets + soft warm curved studio backdrop wall) will pass 9/9 immutable checks and cross >= 8.5/10 (ship_ready=true).",
+      "critic_findings": [
+        "Act II (t=07s-09s): Microduck marched in place (0.059m travel, upright torso, 10.9-deg beak) facing front-left while human sprinted right with forward lean",
+        "Act IV (t=14s-16s): Spun straight from rest without visible anticipation crouch/coil, lacked lively bounce/open-beak smile during spin",
+        "Act V (t=18s-22s): Cut began mid-collision without ~0.5s ball approach; feet stayed frozen for 3s without decisive angry stomp; 45-deg rolled head pointed slightly off-axis from foreground ball",
+        "Act VI (t=26s-28s): Bottom portrait border STILL clipped tops of pelvis & black hip brackets; cyan block tangent touched Microduck's neck/jaw; mug, ruler & runway stripes cluttered the portrait backdrop; hard oak-to-gray horizon seam",
+        "Act III (t=11s-12s): Key light blew out pure white on top of white head dome during bow; frosted bottom-left pill lost slight contrast at t=15s"
+      ]
+    },
+    {
+      "round": 11,
+      "status": "shipped",
+      "ship_ready": true,
+      "video": "output/microduck_pixar_feature_showcase_r11_1080p.mp4",
+      "director_score": 8.7,
+      "scores": {
+        "character_appeal_and_acting": 8.6,
+        "motion_amplitude_and_physics": 8.8,
+        "video_to_duck_correspondence": 8.3,
+        "cinematography_and_framing": 8.9,
+        "pacing_editing_and_audio": 8.9,
+        "ui_typography_and_polish": 9.1
+      },
+      "quantitative_gate": "PASS (9/9: mean_foot_lift_ratio=0.782, foot_lift=78.0mm, Act_II_travel=0.791m, sprint=0.881m, zero_falls=True, body_impacts=0, hud=7.96%)",
+      "hypothesis": "Executing both R10 Pixar Director directives in scripts/render_pixar_feature_showcase_1080p.py: (1) Act II right-facing 3/4 tracking alignment matching the LAFAN1 human sprinter with forward torso lean, real forward ground travel (>=0.45m), high foot lift, and active sprint panting + Act IV real 0.40s coiled wind-up anticipation crouch, bouncy dancer spotting & joyful open-beak smile throughout the 360-deg pirouette into a double-bob brass finish; (2) True clean chest-pillar bust close-up in Act VI (lookat_z=0.252m, dist=0.26->0.248m -> bottom edge cleanly above pelvis & black hip brackets!) with ZERO background clutter/tangents (hiding mug, ruler, wood blocks & fading runway stripes for a silky studio portrait), true seamless fog-matched warm-to-slate cyclorama horizon (fogstart=1.15, fogend=2.85), tamed key-light diffuse eliminating white-dome blowout at t=11s-12s, higher-contrast HUD cards, and Act V 0.72s pre-impact ball approach + decisive angry forward stomp & dead-straight ball-locked scold will pass 9/9 immutable checks and cross >= 8.5/10 (ship_ready=true).",
+      "verdict_notes": "Cleared >= 8.5/10 ship bar (8.7/10, ship_ready=true, 9/9 PASS, zero falls, zero body impacts, +5.2 pts monotonic gain from 3.5/10 R0 baseline). All 6 sub-scores >= 8.3 (cinematography 8.9, audio/pacing 8.9, UI/typography 9.1, physics 8.8, acting 8.6, correspondence 8.3)."
+    }
+  ]
+}

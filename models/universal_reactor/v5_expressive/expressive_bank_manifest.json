@@ -1,0 +1,23 @@
+{
+  "elapsed_s": 1543.6,
+  "train": {
+    "npz_path": "/content/expressive_bank_v5/expressive_bank_train.npz",
+    "bytes": 23338230,
+    "num_clips": 427,
+    "total_frames": 159213,
+    "mean_foot_lift_mm": 53.5,
+    "max_foot_lift_mm": 161.4,
+    "mean_travel_m": 0.5,
+    "max_travel_m": 2.53
+  },
+  "held_out": {
+    "npz_path": "/content/expressive_bank_v5/expressive_bank_held_out.npz",
+    "bytes": 1448902,
+    "num_clips": 27,
+    "total_frames": 9893,
+    "mean_foot_lift_mm": 56.6,
+    "max_foot_lift_mm": 141.9,
+    "mean_travel_m": 0.76,
+    "max_travel_m": 2.5
+  }
+}

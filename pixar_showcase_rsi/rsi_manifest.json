@@ -1,0 +1,23 @@
+{
+  "project": "microduck-pixar-feature-showcase-rsi",
+  "immutable": [
+    "pixar_showcase_rsi/immutable_director_gate.py"
+  ],
+  "mutable": [
+    "reactor_factory/video_to_duck.py",
+    "microduck_brain/prompt_to_duck.py",
+    "scripts/render_pixar_feature_showcase_1080p.py"
+  ],
+  "ship_criteria": {
+    "quantitative_gate": "PASS",
+    "director_score_min": 8.5,
+    "zero_falls": true,
+    "zero_text_truncations": true,
+    "max_hud_height_frac": 0.11,
+    "min_mouth_ptp_deg": 18.0,
+    "min_head_ptp_deg": 45.0,
+    "min_foot_lift_mm": 55.0,
+    "min_sprint_travel_m": 0.70
+  },
+  "max_files_per_round": 4
+}

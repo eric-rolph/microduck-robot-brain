@@ -24,6 +24,10 @@ One compact ONNX policy trained across **Bandai-Namco Motion Dataset 1 & 2**, **
 | **`universal_reactor_v3_5k.onnx`** | `5.01 MiB` | `120-D → 14-D` | 14-DOF BAM M6 (`4,859` clips) | `84/85` (`98.8%`, `4.57°`) · `40/40` (`3.96°` v1 bench) | — | — |
 | **`universal_reactor_v4_mouth_v1.onnx`** | `5.03 MiB` | **`124-D → 15-D`** | **Dec 2026 `mouth-v1` + `±1°` backlash + metal-gear + voltage sag + push DR** | **`85/85` (`100.0%`)**, `5.70°` RMSE (`2.82°` beak) | **`84/85` (`98.8%`)**, `5.90°` RMSE | `0.238 ms` (`4,223 Hz`) |
 | **`universal_reactor_v4_pi_fast.onnx`** | **`521 KiB`** | **`124-D → 15-D`** | **Distilled `256→256→128` Pi-Fast Student (10× smaller & faster!)** | **`85/85` (`100.0%`)**, `5.74°` RMSE (`2.84°` beak) | **`85/85` (`100.0%`)**, **`5.87°` RMSE** | **`0.023 ms` (`41,099 Hz`)** |
+| **`universal_reactor_v5_expressive.onnx`** | `5.03 MiB` | **`126-D → 15-D`** | **Anti-Damping Dec 2026 `mouth-v1` + Explicit 2-D Foot-Contact Targets (`95 mm` cap)** | **`27/27` (`100.0%`)** high-energy unseen bank (`3.12°` beak) | **`0.78–0.94×` showcase lift fidelity**, `0.79 m` sprint, **`8.7 / 10`** Pixar RSI | `0.24 ms` (`~4,100 Hz`) |
+
+- **Pixar Feature-Film Character Showcase RSI Loop (`pixar_showcase_rsi/`, `scripts/render_pixar_feature_showcase_1080p.py`):**
+  - 11-round disciplined Recursive Self-Improvement loop with an immutable 9-check quantitative gate (`pixar_showcase_rsi/immutable_director_gate.py`) + native-video Gemini Pro Director Critic climbing monotonically from **`3.5 / 10` (R0) → `8.7 / 10` (R11, `ship_ready: true`, `9 / 9 PASS`, `0` falls, `0` body impacts)** (`UI/Typography 9.1`, `Cinematography 8.9`, `Audio/Pacing 8.9`, `Physics 8.8`, `Acting 8.6`, `Human-to-Duck 8.3`).
 
 - **Per-Dataset Strictly Unseen Zero-Shot (`0%` source-file overlap):**
   - `v4_pi_fast` (`521 KiB`, `±1°` backlash + `0.25 m/s` push): Bandai-Namco **`36/36` (`100%`)** · G1-Moves **`17/17` (`100%`)** · Ubisoft LAFAN1 **`32/32` (`100%`)**!

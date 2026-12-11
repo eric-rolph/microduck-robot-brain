@@ -53,6 +53,8 @@ POSE_MODEL_URL = (
 
 # MediaPipe Pose 33 landmark indices
 NOSE = 0
+L_EYE = 2
+R_EYE = 5
 L_EAR = 7
 R_EAR = 8
 L_SHOULDER = 11
@@ -358,10 +360,10 @@ def extract_video_to_microduck(
     )
     m_per_px = float(np.median(torso_m / np.clip(torso_px, 20.0, None)))
 
-    # Smooth hip 2D motion & convert pixel drift into gentle horizontal Y-motion (clamped to realistic dance bounds)
+    # Smooth hip 2D motion gently (8.5 Hz preserves crisp footwork & lunges!)
     hip_2d_px = hip_2d * np.array([width, height])
-    hip_2d_px = _lowpass(hip_2d_px, src_fps, cutoff_hz=3.5)
-    dy_root = np.clip((hip_2d_px[:, 0] - hip_2d_px[0, 0]) * m_per_px * 0.65, -0.75, 0.75)
+    hip_2d_px = _lowpass(hip_2d_px, src_fps, cutoff_hz=7.5)
+    dy_root = np.clip((hip_2d_px[:, 0] - hip_2d_px[0, 0]) * m_per_px * 0.95, -1.1, 1.1)
 
     # Anchor lowest foot to z=0 per frame so squats/bends/foot-lifts are physically grounded!
     min_foot_z = np.minimum(
@@ -371,8 +373,8 @@ def extract_video_to_microduck(
     pts_zup[:, :, 1] += dy_root[:, None]
     pts_zup[:, :, 2] -= min_foot_z[:, None]
 
-    # Smooth 3D landmarks gently (Butterworth 4.5 Hz removes monocular depth jitter while preserving fast beats!)
-    pts_zup = _lowpass(pts_zup, src_fps, cutoff_hz=4.5)
+    # High-cutoff 9.0 Hz Butterworth preserves explosive beats/kicks while removing raw pixel jitter
+    pts_zup = _lowpass(pts_zup, src_fps, cutoff_hz=9.0)
 
     # Resample 3D landmarks to exact 50 Hz (`CONTROL_DT_S = 0.02s`)
     src_t = np.asarray(timestamps_s, dtype=np.float64)
@@ -397,9 +399,13 @@ def extract_video_to_microduck(
     positions = np.stack([hips, chest, head, ul_l, ul_r, foot_l, foot_r, toes_l, toes_r], axis=1)
 
     # Anatomical 3x3 orientation frames [fwd, left, up]
+    # Use eye_mid blended with nose (eliminates downward nose-tip droop!) + clamp extreme pitch drift
+    eyes = 0.5 * (pts_50[:, L_EYE] + pts_50[:, R_EYE])
+    head_fwd = 0.75 * (eyes - ears) + 0.25 * (pts_50[:, NOSE] - ears)
+    head_fwd[:, 2] += 0.022  # level neutral human gaze to Microduck's horizon
     R_hips = _make_frame_from_up_left(shoulders - hips, pts_50[:, L_HIP] - pts_50[:, R_HIP])
     R_chest = _make_frame_from_up_left(shoulders - hips, pts_50[:, L_SHOULDER] - pts_50[:, R_SHOULDER])
-    R_head = _make_frame_from_fwd_left(pts_50[:, NOSE] - ears, pts_50[:, L_EAR] - pts_50[:, R_EAR])
+    R_head = _make_frame_from_fwd_left(head_fwd, pts_50[:, L_EAR] - pts_50[:, R_EAR])
     R_ul_l = _make_frame_from_up_left(pts_50[:, L_HIP] - pts_50[:, L_KNEE], pts_50[:, L_HIP] - pts_50[:, R_HIP])
     R_ul_r = _make_frame_from_up_left(pts_50[:, R_HIP] - pts_50[:, R_KNEE], pts_50[:, L_HIP] - pts_50[:, R_HIP])
     R_foot_l = _make_frame_from_fwd_left(pts_50[:, L_FOOT_IDX] - pts_50[:, L_HEEL], pts_50[:, L_HIP] - pts_50[:, R_HIP])
@@ -407,7 +413,7 @@ def extract_video_to_microduck(
 
     rotations = np.stack([R_hips, R_chest, R_head, R_ul_l, R_ul_r, R_foot_l, R_foot_r, R_foot_l, R_foot_r], axis=1)
     for j in range(rotations.shape[1]):
-        rotations[:, j] = _orthonormalize_rot(_lowpass(rotations[:, j], 50.0, cutoff_hz=5.0))
+        rotations[:, j] = _orthonormalize_rot(_lowpass(rotations[:, j], 50.0, cutoff_hz=9.0))
 
     # Align frame-0 yaw to +X so Microduck starts cleanly facing forward
     r0_yaw = math.atan2(float(rotations[0, 0, 1, 0]), float(rotations[0, 0, 0, 0]))
@@ -423,14 +429,26 @@ def extract_video_to_microduck(
     bvh_out = out_dir / f"{stem}.bvh"
     _write_simple_bvh(bvh_out, positions, rotations, jnames, CONTROL_DT_S)
 
-    # Retarget onto exact 14-DOF Microduck BAM M6!
+    # Expressive retargeting preset (unlocked foot lift, torso lean, heading turns & 9.5 Hz crisp filter!)
     settings = RetargetSettings(
-        schema="microduck-video2duck-v1",
-        support_shift=0.45,
-        min_swing_clearance_m=0.022,
-        entry_hold_s=0.20,
-        terminal_blend_s=0.20,
-        terminal_hold_s=0.30,
+        schema="microduck-video2duck-v2-expressive",
+        leg_scale=0.155,
+        vertical_scale=0.155,
+        support_shift=0.42,
+        min_swing_clearance_m=0.036,
+        foot_clearance_cap_m=0.095,
+        foot_offset_scale=0.14,
+        tilt_gain=0.95,
+        pitch_limits_rad=(-0.48, 0.68),
+        roll_limit_rad=0.35,
+        head_gain=1.25,
+        head_limit_rad=1.15,
+        max_heading_rate_rad_s=3.8,
+        max_heading_accent_rad=2.6,
+        target_cutoff_hz=9.5,
+        entry_hold_s=0.16,
+        terminal_blend_s=0.18,
+        terminal_hold_s=0.22,
         ik_iterations=28,
     )
     res = retarget_dance(positions, rotations, jnames, out_t, xml_path, settings=settings)

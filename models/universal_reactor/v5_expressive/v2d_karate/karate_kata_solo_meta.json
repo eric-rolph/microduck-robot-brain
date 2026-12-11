@@ -1,0 +1,13 @@
+{
+  "video": "karate_kata_solo.mp4",
+  "src_fps": 25.0,
+  "src_frames": 212,
+  "pose_detection_rate": 0.9953,
+  "microduck_frames_50hz": 451,
+  "duration_s": 9.02,
+  "head_ptp_deg": 171.6,
+  "leg_ptp_deg": 150.0,
+  "bvh_path": "/content/v2d_karate_out/karate_kata_solo.bvh",
+  "clip_npz": "/content/v2d_karate_out/karate_kata_solo_microduck_clip.npz",
+  "pose2d_npz": "/content/v2d_karate_out/karate_kata_solo_pose2d.npz"
+}

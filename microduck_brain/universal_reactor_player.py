@@ -16,6 +16,7 @@ import onnx
 import onnxruntime as ort
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_UNIVERSAL_V5_ONNX: Path = ROOT / "models" / "universal_reactor" / "v5_expressive" / "universal_reactor_v5_expressive.onnx"
 DEFAULT_UNIVERSAL_V4_ONNX: Path = ROOT / "models" / "universal_reactor" / "v4_mouth_v1" / "universal_reactor_v4_mouth_v1.onnx"
 DEFAULT_UNIVERSAL_V4_PI_ONNX: Path = ROOT / "models" / "universal_reactor" / "v4_mouth_v1" / "universal_reactor_v4_pi_fast.onnx"
 DEFAULT_UNIVERSAL_V3_ONNX: Path = ROOT / "models" / "universal_reactor" / "v3_5k" / "universal_reactor_v3_5k.onnx"
@@ -114,12 +115,14 @@ class UniversalReactorPlayer:
         out_shape = self._sess.get_outputs()[0].shape
         self.obs_dim = int(in_shape[-1]) if in_shape and isinstance(in_shape[-1], int) else int(meta.get("obs_dim", "98"))
         self.action_dim = int(out_shape[-1]) if out_shape and isinstance(out_shape[-1], int) else int(meta.get("action_dim", "14"))
-        self.has_mouth = (self.action_dim == 15) or (self.obs_dim == 124) or ("mouth" in self.schema)
+        self.has_mouth = (self.action_dim == 15) or (self.obs_dim in (124, 126)) or ("mouth" in self.schema) or ("v5" in self.schema)
+        self.has_contact_target = (meta.get("has_contact_target") == "1") or (self.obs_dim == 126) or ("v5" in self.schema)
         self.is_dual_horizon = (
             (self.far_horizon_step is not None)
-            or (self.obs_dim in (120, 124))
+            or (self.obs_dim in (120, 124, 126))
             or ("v3" in self.schema)
             or ("v4" in self.schema)
+            or ("v5" in self.schema)
         )
         if self.is_dual_horizon and self.far_horizon_step is None:
             self.far_horizon_step = 10
@@ -194,6 +197,11 @@ class UniversalReactorPlayer:
                 clip.root_vel_local[idx1],
                 clip.foot_z_ref[idx1],
             ]
+        contact_part = (
+            [(clip.foot_z_ref[idx1] < 0.018).astype(np.float32)]
+            if self.has_contact_target
+            else []
+        )
         return np.concatenate([
             np.asarray(gyro, dtype=np.float32).reshape(3),
             np.asarray(grav, dtype=np.float32).reshape(3),
@@ -203,6 +211,7 @@ class UniversalReactorPlayer:
             *look,
             *mouth_part,
             *ref_tail,
+            *contact_part,
         ]).astype(np.float32)
 
     def step(

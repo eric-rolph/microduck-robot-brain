@@ -28,6 +28,10 @@ def main() -> None:
         (ROOT / "models/universal_reactor/v4_mouth_v1/universal_reactor_v4_mouth_v1.onnx", "v4_mouth_v1/universal_reactor_v4_mouth_v1.onnx"),
         (ROOT / "models/universal_reactor/v4_mouth_v1/universal_reactor_v4_pi_fast.onnx", "v4_mouth_v1/universal_reactor_v4_pi_fast.onnx"),
         (ROOT / "models/universal_reactor/v4_mouth_v1/v4_mouth_v1_summary.json", "v4_mouth_v1/v4_mouth_v1_summary.json"),
+        (ROOT / "models/universal_reactor/v5_expressive/universal_reactor_v5_expressive.onnx", "v5_expressive/universal_reactor_v5_expressive.onnx"),
+        (ROOT / "models/universal_reactor/v5_expressive/v5_expressive_summary.json", "v5_expressive/v5_expressive_summary.json"),
+        (ROOT / "models/universal_reactor/v5_expressive/expressive_bank_manifest.json", "v5_expressive/expressive_bank_manifest.json"),
+        (ROOT / "models/universal_reactor/v5_expressive/expressive_bank_held_out.npz", "v5_expressive/expressive_bank_held_out.npz"),
     ]
     present = [(src, dst) for src, dst in files if src.is_file()]
     print(f"Prepared {len(present)} files for {args.repo_id}:")

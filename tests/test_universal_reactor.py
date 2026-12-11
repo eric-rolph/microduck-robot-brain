@@ -37,13 +37,14 @@ def test_universal_mocap_banks_are_large_and_strictly_disjoint():
 
 
 def test_universal_reactor_player_obs_shape_and_step():
-    # Test every trained Universal ReActor ONNX present (v1 98-D, r2 98-D, v3 120-D, v4 mouth-v1 124-D)
+    # Test every trained Universal ReActor ONNX present (v1 98-D, r2 98-D, v3 120-D, v4 124-D, v5_expressive 126-D)
     candidates = [
         (ROOT / "models" / "universal_reactor" / "v1" / "universal_reactor_v1.onnx", 98, 14),
         (ROOT / "models" / "universal_reactor" / "r2_polish" / "universal_reactor_r2_polish.onnx", 98, 14),
         (ROOT / "models" / "universal_reactor" / "v3_5k" / "universal_reactor_v3_5k.onnx", 120, 14),
         (ROOT / "models" / "universal_reactor" / "v4_mouth_v1" / "universal_reactor_v4_mouth_v1.onnx", 124, 15),
         (ROOT / "models" / "universal_reactor" / "v4_mouth_v1" / "universal_reactor_v4_pi_fast.onnx", 124, 15),
+        (ROOT / "models" / "universal_reactor" / "v5_expressive" / "universal_reactor_v5_expressive.onnx", 126, 15),
     ]
     present = [(p, odim, adim) for p, odim, adim in candidates if p.is_file()]
     assert present, "No Universal ReActor ONNX found"
@@ -52,13 +53,18 @@ def test_universal_reactor_player_obs_shape_and_step():
     clip = ho_bank.get_clip(0)
     for onnx_path, expected_obs, expected_act in present:
         player = UniversalReactorPlayer(onnx_path)
+        assert player.obs_dim == expected_obs
+        assert player.action_dim == expected_act
         player.start(clip)
+
+        q0 = np.insert(clip.qpos[0, 7:21], 9, 0.0) if expected_act == 15 else clip.qpos[0, 7:21]
+        v0 = np.zeros(expected_act, dtype=np.float32)
 
         obs = player.build_obs(
             gyro=np.zeros(3, dtype=np.float32),
             grav=np.array([0.0, 0.0, -1.0], dtype=np.float32),
-            qpos=clip.qpos[0, 7:21],
-            prev_qvel=np.zeros(14, dtype=np.float32),
+            qpos=q0,
+            prev_qvel=v0,
         )
         assert obs.shape == (expected_obs,)
         assert np.all(np.isfinite(obs))
@@ -66,13 +72,38 @@ def test_universal_reactor_player_obs_shape_and_step():
         done, tgt, act = player.step(
             gyro=np.zeros(3, dtype=np.float32),
             grav=np.array([0.0, 0.0, -1.0], dtype=np.float32),
-            qpos=clip.qpos[0, 7:21],
-            prev_qvel=np.zeros(14, dtype=np.float32),
+            qpos=q0,
+            prev_qvel=v0,
         )
         assert isinstance(done, bool)
         assert tgt.shape == (expected_act,)
         assert act.shape == (expected_act,)
         assert np.all(np.isfinite(tgt)) and np.all(np.isfinite(act))
+
+
+def test_v5_expressive_held_out_bank_and_contact_targets():
+    v5_onnx = ROOT / "models" / "universal_reactor" / "v5_expressive" / "universal_reactor_v5_expressive.onnx"
+    v5_bank_path = ROOT / "models" / "universal_reactor" / "v5_expressive" / "expressive_bank_held_out.npz"
+    if not (v5_onnx.is_file() and v5_bank_path.is_file()):
+        return
+    bank = MotionBankIndex(v5_bank_path)
+    assert len(bank) >= 25
+    player = UniversalReactorPlayer(v5_onnx)
+    assert player.obs_dim == 126
+    assert player.action_dim == 15
+    assert player.has_contact_target is True
+    clip = bank.get_clip("lafan_obstacles6_subject5_p02")
+    player.start(clip)
+    done, tgt, act = player.step(
+        gyro=np.zeros(3, dtype=np.float32),
+        grav=np.array([0.0, 0.0, -1.0], dtype=np.float32),
+        qpos=np.insert(clip.qpos[0, 7:21], 9, 0.0),
+        prev_qvel=np.zeros(15, dtype=np.float32),
+        mouth_target=0.35,
+    )
+    assert not done
+    assert tgt.shape == (15,) and act.shape == (15,)
+    assert np.all(np.isfinite(tgt)) and np.all(np.isfinite(act))
 
 
 def test_prompt_to_duck_plans_and_stitches_continuously():
