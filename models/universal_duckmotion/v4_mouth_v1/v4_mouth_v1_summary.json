@@ -1,0 +1,163 @@
+{
+  "gpu": "NVIDIA L4",
+  "elapsed_s": 198.0,
+  "trained_iterations": 2400,
+  "num_train_clips": 4859,
+  "hardware_sim_to_real": {
+    "dof": 15,
+    "mouth_joint_idx": 9,
+    "servo_backlash_deg": 1.0,
+    "metal_gears": true,
+    "voltage_sag_v": [
+      6.5,
+      8.2
+    ],
+    "firmware_delay_steps": [
+      3,
+      6
+    ],
+    "imu_delay_steps": [
+      0,
+      2
+    ],
+    "floor_friction_range": [
+      0.45,
+      1.4
+    ],
+    "push_curriculum_mps": [
+      0.05,
+      0.18,
+      0.28
+    ]
+  },
+  "teacher_1024_768_512": {
+    "zero_shot_85_clean_backlash": {
+      "push_mps": 0.0,
+      "evaluated": 85,
+      "completed": 85,
+      "pass_rate": 1.0,
+      "mean_rmse_deg": 5.7,
+      "mean_mouth_err_deg": 2.82,
+      "by_source": {
+        "bandai_namco": {
+          "evaluated": 36,
+          "completed": 36,
+          "pass_rate": 1.0,
+          "mean_rmse_deg": 4.66
+        },
+        "g1_moves": {
+          "evaluated": 17,
+          "completed": 17,
+          "pass_rate": 1.0,
+          "mean_rmse_deg": 5.46
+        },
+        "lafan1": {
+          "evaluated": 32,
+          "completed": 32,
+          "pass_rate": 1.0,
+          "mean_rmse_deg": 6.98
+        }
+      }
+    },
+    "zero_shot_85_push_0p25mps_backlash": {
+      "push_mps": 0.25,
+      "evaluated": 85,
+      "completed": 84,
+      "pass_rate": 0.9882,
+      "mean_rmse_deg": 5.9,
+      "mean_mouth_err_deg": 2.87,
+      "by_source": {
+        "bandai_namco": {
+          "evaluated": 36,
+          "completed": 36,
+          "pass_rate": 1.0,
+          "mean_rmse_deg": 4.85
+        },
+        "g1_moves": {
+          "evaluated": 17,
+          "completed": 17,
+          "pass_rate": 1.0,
+          "mean_rmse_deg": 5.6
+        },
+        "lafan1": {
+          "evaluated": 32,
+          "completed": 31,
+          "pass_rate": 0.9688,
+          "mean_rmse_deg": 7.24
+        }
+      }
+    },
+    "cpu_latency_1thread": {
+      "onnx_bytes": 5269491,
+      "p50_ms": 0.2376,
+      "p95_ms": 0.2614,
+      "p99_ms": 0.2742,
+      "max_hz_single_thread": 4222.6
+    }
+  },
+  "pi_fast_student_256_256_128": {
+    "zero_shot_85_clean_backlash": {
+      "push_mps": 0.0,
+      "evaluated": 85,
+      "completed": 85,
+      "pass_rate": 1.0,
+      "mean_rmse_deg": 5.74,
+      "mean_mouth_err_deg": 2.84,
+      "by_source": {
+        "bandai_namco": {
+          "evaluated": 36,
+          "completed": 36,
+          "pass_rate": 1.0,
+          "mean_rmse_deg": 4.67
+        },
+        "g1_moves": {
+          "evaluated": 17,
+          "completed": 17,
+          "pass_rate": 1.0,
+          "mean_rmse_deg": 5.43
+        },
+        "lafan1": {
+          "evaluated": 32,
+          "completed": 32,
+          "pass_rate": 1.0,
+          "mean_rmse_deg": 7.12
+        }
+      }
+    },
+    "zero_shot_85_push_0p25mps_backlash": {
+      "push_mps": 0.25,
+      "evaluated": 85,
+      "completed": 85,
+      "pass_rate": 1.0,
+      "mean_rmse_deg": 5.87,
+      "mean_mouth_err_deg": 2.87,
+      "by_source": {
+        "bandai_namco": {
+          "evaluated": 36,
+          "completed": 36,
+          "pass_rate": 1.0,
+          "mean_rmse_deg": 4.87
+        },
+        "g1_moves": {
+          "evaluated": 17,
+          "completed": 17,
+          "pass_rate": 1.0,
+          "mean_rmse_deg": 5.57
+        },
+        "lafan1": {
+          "evaluated": 32,
+          "completed": 32,
+          "pass_rate": 1.0,
+          "mean_rmse_deg": 7.16
+        }
+      }
+    },
+    "cpu_latency_1thread": {
+      "onnx_bytes": 533535,
+      "p50_ms": 0.023,
+      "p95_ms": 0.0306,
+      "p99_ms": 0.0396,
+      "max_hz_single_thread": 41099.2
+    }
+  }
+}
