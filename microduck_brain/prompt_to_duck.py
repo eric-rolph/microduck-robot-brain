@@ -89,6 +89,8 @@ def match_clause_to_clip(
     best_cat = bank.categories[0]
     used = used_ids or set()
 
+    # Penalize gloomy/low-energy mood modifiers unless the user explicitly requested them!
+    low_energy_mods = ("tired", "sad", "exhausted", "injured", "depressed", "elderly", "weak")
     for cid, cat in zip(bank.clip_ids, bank.categories):
         hay = _tokenize(f"{cid} {cat}")
         score = 0.0
@@ -99,6 +101,9 @@ def match_clause_to_clip(
                 score += 5.0
         overlap = expanded.intersection(hay)
         score += 2.5 * len(overlap)
+        for mod in low_energy_mods:
+            if mod in cid.lower() and mod not in tokens:
+                score -= 3.5
         # Prefer mid-phrase dynamic clips over _p01 entry clips when available
         if prefer_dynamic_suffix and any(s in cid for s in ("_p2", "_p10", "_p14", "_p19", "_p28", "_p05")):
             score += 0.35
@@ -173,11 +178,24 @@ def stitch_clips_smoothly(
     cur_yaw = 0.0
 
     for idx, clip in enumerate(clips):
-        T = min(clip.num_frames, max_frames_per_clip)
-        qp = clip.qpos[:T].copy().astype(np.float64)
-        gr = clip.grav_ref[:T].copy().astype(np.float32)
-        fz = clip.foot_z_ref[:T].copy().astype(np.float32)
-        rv = clip.root_vel_local[:T].copy().astype(np.float32)
+        # Slice around peak motion energy (foot lift + yaw rate + joint speed) rather than always [0:T]!
+        if clip.num_frames > max_frames_per_clip:
+            foot_e = np.max(clip.foot_z_ref, axis=-1) * 18.0
+            yaw_e = np.abs(clip.root_vel_local[:, 2]) * 0.6
+            vel_e = np.linalg.norm(clip.qvel_j, axis=-1) * 0.15
+            energy = foot_e + yaw_e + vel_e
+            win = max_frames_per_clip
+            csum = np.cumsum(np.insert(energy, 0, 0.0))
+            win_scores = csum[win:] - csum[:-win]
+            best_s = int(np.argmax(win_scores))
+            sl = slice(best_s, best_s + win)
+        else:
+            sl = slice(0, clip.num_frames)
+        qp = clip.qpos[sl].copy().astype(np.float64)
+        gr = clip.grav_ref[sl].copy().astype(np.float32)
+        fz = clip.foot_z_ref[sl].copy().astype(np.float32)
+        rv = clip.root_vel_local[sl].copy().astype(np.float32)
+        T = len(qp)
 
         # Align segment start XY & yaw seamlessly to previous segment's end pose
         y0 = _quat_yaw(qp[0, 3:7])
