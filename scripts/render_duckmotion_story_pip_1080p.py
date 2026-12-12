@@ -264,6 +264,9 @@ def _build_warm_pip_human_model(
 def simulate_duckmotion_story() -> dict[str, Any]:
     """Run full 50 Hz pure-physics Option B story with fluid cosine cross-fade transitions."""
     spec = _build_sunlit_craftsman_studio_spec()
+    for g in spec.geoms:
+        if g.name and g.name.startswith("blk_"):
+            g.solref = [0.008, 0.22]
     model = spec.compile()
     data = mujoco.MjData(model)
 

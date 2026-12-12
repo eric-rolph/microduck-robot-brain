@@ -15,8 +15,9 @@
 </p>
 
 <p align="center">
-  <a href="https://huggingface.co/spaces/SilentMrE/microduck-universal-duckmotion-showcase"><strong>Explore the Interactive Showcase Website</strong></a> &middot;
-  <a href="https://huggingface.co/SilentMrE/microduck-universal-duckmotion"><strong>Download ONNX Weights on Hugging Face</strong></a> &middot;
+  <a href="https://huggingface.co/spaces/SilentMrE/microduck-universal-duckmotion-showcase"><strong>Interactive Showcase Website</strong></a> &middot;
+  <a href="https://huggingface.co/spaces/SilentMrE/microduck-duckmotion-live"><strong>Try Live Prompt-to-Duck Generator</strong></a> &middot;
+  <a href="https://huggingface.co/SilentMrE/microduck-universal-duckmotion"><strong>Download ONNX Weights</strong></a> &middot;
   <a href="#quick-start"><strong>Quick Start</strong></a>
 </p>
 
@@ -145,16 +146,16 @@ microduck-run --interactive --dashboard
 microduck-video2duck --preset dance --output-dir runs/dance_report
 ```
 
-### 3. Live Web Telemetry & Command Cockpit
+### 3. Live Interactive Microduck Sandbox & Web Cockpit
 
-Launch the zero-dependency HTTP + Server-Sent Events cockpit (`microduck_brain/dashboard.py`, stdlib-only for Raspberry Pi CM4):
+Launch the playable real-time 50 Hz MuJoCo sandbox wiring `head_camera_detector_sim2real_s.onnx`, `microduck_executive_v3_q4_k_m.gguf`, and Duck Brain v2 into a dual-camera web cockpit (Arena Cam + Eye Cam, 8×8 ToF heatmap, Active Policy HUD, voice/text missions, click-to-relocate red ball, and push-disturbance button):
 
 ```bash
-# Physical robot (or --dry-run offline test) with live cockpit at http://127.0.0.1:8765
-microduck-run --dry-run --interactive --dashboard
+# Live Interactive 50 Hz MuJoCo Sandbox at http://127.0.0.1:8767
+python scripts/run_live_sandbox.py --port 8767
 
-# Headless MuJoCo simulation with live cockpit
-microduck-sim --steps 500 --onnx models/microduck_walk.onnx --dashboard
+# Physical robot (or --dry-run offline test) with stdlib cockpit at http://127.0.0.1:8765
+microduck-run --dry-run --interactive --dashboard
 ```
 
 <p align="center">
@@ -289,20 +290,22 @@ Run the multi-tier DuckBrain evaluation suite:
 python scripts/run_brain_eval_suite.py
 ```
 
-### Physical Microduck Deployment
+### Physical Microduck Deployment (One-Command Raspberry Pi CM4 Bundle)
 
-DuckBrain connects to Pollen Robotics' physical Microduck over Unix domain sockets (`/run/robotd.sock`, `/run/tofd/tof.sock`) or an SSH tunnel:
+Package and deploy `v4_pi_fast` (`521 KiB`), the Dec 2026 `mouth-v1` ONNX suite, `head_camera_detector_sim2real_s.onnx`, and Core 3 real-time systemd units to a physical Microduck CM4 in one command:
 
 ```bash
+# Build & verify SHA256-manifested CM4 bundle locally
+python scripts/build_cm4_bundle.py --dry-run
+
+# One-command SSH deploy + Core 3 RT install + pre-flight hardware check
+./scripts/deploy_to_cm4.sh duck@microduck.local
+
 # Pre-flight hardware verification (or --dry-run offline)
 python scripts/check_physical_duck.py
 
 # Launch interactive 20 Hz executive brain on CM4
 python scripts/run_physical_microduck.py --interactive
-
-# Remote workstation over Wi-Fi (SSH forwarded sockets)
-ssh -N -L 8088:/run/robotd.sock -L 8089:/run/tofd/tof.sock duck@microduck.local &
-python scripts/run_physical_microduck.py --endpoint localhost:8088 --tof-endpoint localhost:8089 --interactive
 ```
 
 See [docs/physical_robot_setup.md](docs/physical_robot_setup.md) for full systemd setup, brownout thresholds, and hardware notes.

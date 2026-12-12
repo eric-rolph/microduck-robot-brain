@@ -2,6 +2,7 @@
 
 Supports `v4_pi_fast` (521 KiB, 15-DOF mouth-v1, 41 kHz), `v5_expressive` (15-DOF, contact-aware),
 `v4_mouth_v1` (15-DOF), and `v3_5k` (14-DOF) on real 50 Hz BAM M6 MuJoCo physics.
+Automatically downloads weights from `SilentMrE/microduck-universal-duckmotion` if not present locally.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from microduck_brain.universal_duckmotion_player import (
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent if (HERE.parent / "microduck_brain").is_dir() else HERE
+HF_MODEL_REPO = "SilentMrE/microduck-universal-duckmotion"
 MJCF_14_XML = ROOT / "microduck_brain" / "sim" / "mjcf" / "microduck_walk.xml"
 MJCF_15_XML = ROOT / "microduck_brain" / "sim" / "mjcf" / "v2026_12" / "scene_walk.xml"
 
@@ -50,22 +52,38 @@ JOINT_NAMES_15 = (
 WORLD_DOWN = np.array([0.0, 0.0, -1.0], dtype=np.float64)
 
 
-def _resolve_asset(local_name: str, fallback: Path) -> Path:
-    local = HERE / local_name
-    return local if local.is_file() else fallback
+def _resolve_asset(local_name: str, fallback: Path, hf_rel: str) -> Path:
+    for cand in (HERE / local_name, fallback):
+        if cand.is_file():
+            return cand
+    from huggingface_hub import hf_hub_download
+
+    return Path(hf_hub_download(HF_MODEL_REPO, hf_rel))
 
 
-MODEL_CANDIDATES: dict[str, Path] = {
-    "v4_pi_fast (521 KiB · 15-DOF · 41 kHz)": _resolve_asset("universal_duckmotion_v4_pi_fast.onnx", DEFAULT_UNIVERSAL_V4_PI_ONNX),
-    "v5_expressive (5.03 MiB · 15-DOF · Contact-Aware)": _resolve_asset("universal_duckmotion_v5_expressive.onnx", DEFAULT_UNIVERSAL_V5_ONNX),
-    "v4_mouth_v1 (5.03 MiB · 15-DOF · Backlash+Push DR)": _resolve_asset("universal_duckmotion_v4_mouth_v1.onnx", DEFAULT_UNIVERSAL_V4_ONNX),
-    "v3_5k (5.01 MiB · 14-DOF · 4.57 deg RMSE)": _resolve_asset("universal_duckmotion_v3_5k.onnx", DEFAULT_UNIVERSAL_V3_ONNX),
+MODEL_SPECS: dict[str, tuple[str, Path, str]] = {
+    "v4_pi_fast (521 KiB · 15-DOF · 41 kHz)": (
+        "universal_duckmotion_v4_pi_fast.onnx",
+        DEFAULT_UNIVERSAL_V4_PI_ONNX,
+        "v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx",
+    ),
+    "v5_expressive (5.03 MiB · 15-DOF · Contact-Aware)": (
+        "universal_duckmotion_v5_expressive.onnx",
+        DEFAULT_UNIVERSAL_V5_ONNX,
+        "v5_expressive/universal_duckmotion_v5_expressive.onnx",
+    ),
+    "v4_mouth_v1 (5.03 MiB · 15-DOF · Backlash+Push DR)": (
+        "universal_duckmotion_v4_mouth_v1.onnx",
+        DEFAULT_UNIVERSAL_V4_ONNX,
+        "v4_mouth_v1/universal_duckmotion_v4_mouth_v1.onnx",
+    ),
+    "v3_5k (5.01 MiB · 14-DOF · 4.57 deg RMSE)": (
+        "universal_duckmotion_v3_5k.onnx",
+        DEFAULT_UNIVERSAL_V3_ONNX,
+        "v3_5k/universal_duckmotion_v3_5k.onnx",
+    ),
 }
-AVAILABLE_MODELS: dict[str, Path] = {k: v for k, v in MODEL_CANDIDATES.items() if v.is_file()}
-if not AVAILABLE_MODELS:
-    AVAILABLE_MODELS["v3_5k (5.01 MiB · 14-DOF)"] = _resolve_asset("universal_duckmotion_v3_5k.onnx", DEFAULT_UNIVERSAL_V3_ONNX)
 
-_BANK_PATH = _resolve_asset("universal_mocap_5k_held_out.npz", DEFAULT_HELD_OUT_5K_BANK)
 _PLAYERS: dict[str, UniversalDuckMotionPlayer] = {}
 _BANK: MotionBankIndex | None = None
 _PLAYER_LOCK = threading.Lock()
@@ -73,14 +91,20 @@ _PLAYER_LOCK = threading.Lock()
 
 def _get_player(model_label: str) -> UniversalDuckMotionPlayer:
     if model_label not in _PLAYERS:
-        _PLAYERS[model_label] = UniversalDuckMotionPlayer(AVAILABLE_MODELS[model_label])
+        local_name, fallback, hf_rel = MODEL_SPECS[model_label]
+        _PLAYERS[model_label] = UniversalDuckMotionPlayer(_resolve_asset(local_name, fallback, hf_rel))
     return _PLAYERS[model_label]
 
 
 def _get_bank() -> MotionBankIndex:
     global _BANK
     if _BANK is None:
-        _BANK = MotionBankIndex(_BANK_PATH)
+        bank_path = _resolve_asset(
+            "universal_mocap_5k_held_out.npz",
+            DEFAULT_HELD_OUT_5K_BANK,
+            "v3_5k/universal_mocap_5k_held_out.npz",
+        )
+        _BANK = MotionBankIndex(bank_path)
     return _BANK
 
 
@@ -172,15 +196,20 @@ demo = gr.Interface(
             label="Natural-Language Choreography Prompt",
         ),
         gr.Dropdown(
-            choices=list(AVAILABLE_MODELS.keys()),
-            value=next(iter(AVAILABLE_MODELS.keys())),
+            choices=list(MODEL_SPECS.keys()),
+            value=next(iter(MODEL_SPECS.keys())),
             label="Universal DuckMotion Policy",
         ),
         gr.Slider(1.5, 4.0, value=2.5, step=0.5, label="Seconds per Move"),
     ],
-    outputs=[gr.Video(label="Microduck Real MuJoCo Rollout"), gr.Markdown(label="Telemetry")],
-    title="Microduck Universal DuckMotion (5,102 Clips -> 1 ONNX)",
-    description="Type any choreography prompt and watch Microduck chain strictly unseen human mocap clips continuously on real 50 Hz BAM M6 physics.",
+    outputs=[gr.Video(label="Microduck Real 50 Hz MuJoCo Rollout"), gr.Markdown(label="Telemetry")],
+    examples=[
+        ["bow politely, dance salsa, perform spin karate, then sprint forward", "v4_pi_fast (521 KiB · 15-DOF · 41 kHz)", 2.5],
+        ["wave hello, walk forward, celebrate with disco dance, then bow", "v5_expressive (5.03 MiB · 15-DOF · Contact-Aware)", 2.0],
+        ["perform spin karate, recover balance, then bow politely", "v3_5k (5.01 MiB · 14-DOF · 4.57 deg RMSE)", 2.5],
+    ],
+    title="Microduck Universal DuckMotion Live (5,102 Clips -> 1 ONNX)",
+    description="Type any choreography prompt and watch Microduck chain strictly unseen human mocap clips continuously on real 50 Hz BAM M6 MuJoCo physics.",
 )
 
 if __name__ == "__main__":
