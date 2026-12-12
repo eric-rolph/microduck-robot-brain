@@ -1,0 +1,825 @@
+"""Autonomous Cognitive Reasoning Engine for Microduck (`AutonomousDuckMind`).
+
+Gives Microduck an open-ended, self-preserving autonomous life loop capable of:
+  1. Intrinsic drives & mood dynamics (curiosity, playfulness, social_affection, fatigue, caution).
+  2. Unified priority weighing across:
+       - Tier 0: Non-negotiable survival reflexes (E-STOP, fall recovery, cliff/obstacle, thermal/battery safe-sleep)
+       - Tier 1: Urgent & normal on-the-fly verbal missions injected via live audio
+       - Tier 2: Salient perceptual events (red ball entering FOV, waving human, sudden sound, novel object)
+       - Tier 3: Intrinsic autonomous behaviors (explore/patrol, play, expressive DuckMotion mood, rest/cool down)
+  3. Reactive mind-changing with hysteresis & safe skill latching (prevents jitter, resumes interrupted missions,
+     and allows verbal cancellation / replanning mid-flight).
+  4. Meta-cognitive self-awareness (`describe_mental_state()`, `answer_status_query()`): can articulate what it is
+     currently doing, why it chose it over competing candidates, and what it plans/wants to do next.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Literal, Optional
+import uuid
+
+from .world_state import WorldState
+
+ObjectiveSource = Literal["SAFETY", "VERBAL_COMMAND", "PERCEPTION_EVENT", "INTRINSIC_DRIVE"]
+MoodName = Literal[
+    "CURIOUS",
+    "PLAYFUL",
+    "SHY",
+    "EXCITED",
+    "PROUD",
+    "DISAPPOINTED",
+    "TIRED",
+    "CAUTIOUS",
+    "ATTENTIVE",
+]
+
+# High-torque acrobatic steps that must be throttled when servos are warm or battery is low
+HIGH_TORQUE_STEPS: set[str] = {"SOMERSAULT", "KICK_BALL", "SPIN"}
+# Physically non-interruptible steps (wait for upright landing unless E-STOP/FALL fires)
+LATCHED_STEPS: set[str] = {"SOMERSAULT", "KICK_BALL", "BEAK_BOOP", "FALL_RECOVER"}
+
+
+@dataclass
+class BehaviorStep:
+    """Single executable motor or expressive step inside an Objective."""
+
+    kind: str  # e.g. SCAN_ROOM, PATROL, APPROACH_BALL, BEAK_BOOP, KICK_BALL, SOMERSAULT, DUCKMOTION_MOOD, ...
+    target: Optional[str] = None
+    duration_s: float = 2.5
+    voice_cue: Optional[str] = None
+    params: dict[str, Any] = field(default_factory=dict)
+
+    def describe(self) -> str:
+        if self.target:
+            return f"{self.kind.lower().replace('_', ' ')} ({self.target})"
+        return self.kind.lower().replace("_", " ")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "target": self.target,
+            "duration_s": self.duration_s,
+            "voice_cue": self.voice_cue,
+            "params": dict(self.params),
+        }
+
+
+@dataclass
+class Objective:
+    """A structured autonomous or verbally-injected mission with multi-step plan and priority metadata."""
+
+    title: str
+    source: ObjectiveSource
+    steps: list[BehaviorStep]
+    base_priority: float
+    reason: str = ""
+    objective_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    created_ts: float = 0.0
+    step_index: int = 0
+    step_started_ts: float = 0.0
+    resumable: bool = True
+    urgent: bool = False
+    completed: bool = False
+    cancelled: bool = False
+    expires_at_ts: Optional[float] = None
+    dedup_key: Optional[str] = None
+
+    @property
+    def current_step(self) -> Optional[BehaviorStep]:
+        if 0 <= self.step_index < len(self.steps):
+            return self.steps[self.step_index]
+        return None
+
+    @property
+    def remaining_steps(self) -> list[BehaviorStep]:
+        return self.steps[self.step_index + 1 :] if self.step_index + 1 < len(self.steps) else []
+
+    def is_latched_step(self) -> bool:
+        st = self.current_step
+        return st is not None and st.kind in LATCHED_STEPS
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.objective_id,
+            "title": self.title,
+            "source": self.source,
+            "base_priority": round(self.base_priority, 1),
+            "reason": self.reason,
+            "step_index": self.step_index,
+            "total_steps": len(self.steps),
+            "current_step": self.current_step.to_dict() if self.current_step else None,
+            "remaining_steps": [s.describe() for s in self.remaining_steps],
+            "urgent": self.urgent,
+        }
+
+
+@dataclass
+class DriveState:
+    """Continuous internal motivations (0.0 to 1.0) governing autonomous personality & endurance."""
+
+    curiosity: float = 0.55
+    playfulness: float = 0.50
+    social_affection: float = 0.45
+    fatigue: float = 0.10
+    caution: float = 0.15
+    satisfaction: float = 0.50
+
+    def clamp(self) -> None:
+        self.curiosity = max(0.0, min(1.0, self.curiosity))
+        self.playfulness = max(0.0, min(1.0, self.playfulness))
+        self.social_affection = max(0.0, min(1.0, self.social_affection))
+        self.fatigue = max(0.0, min(1.0, self.fatigue))
+        self.caution = max(0.0, min(1.0, self.caution))
+        self.satisfaction = max(0.0, min(1.0, self.satisfaction))
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "curiosity": round(self.curiosity, 3),
+            "playfulness": round(self.playfulness, 3),
+            "social_affection": round(self.social_affection, 3),
+            "fatigue": round(self.fatigue, 3),
+            "caution": round(self.caution, 3),
+            "satisfaction": round(self.satisfaction, 3),
+        }
+
+
+@dataclass
+class MindDecision:
+    """Output of one cognitive reasoning tick."""
+
+    active_objective: Objective
+    active_step: BehaviorStep
+    switched_mind: bool
+    switch_reason: Optional[str]
+    mood: MoodName
+    voice_cue: Optional[str]
+    thermal_adapted: bool
+    priority_board: list[dict[str, Any]]
+
+
+class AutonomousDuckMind:
+    """Self-aware, priority-weighing autonomous brain for full-battery Microduck life loops."""
+
+    COMMITMENT_HYSTERESIS = 8.0
+    LATCH_BONUS = 14.0
+
+    def __init__(self, *, now_s: float = 0.0) -> None:
+        self.now_s: float = float(now_s)
+        self.drives = DriveState()
+        self.mood: MoodName = "CURIOUS"
+
+        self.active_objective: Optional[Objective] = None
+        self.mission_queue: list[Objective] = []  # Verbal + paused resumable missions
+        self.estop_active: bool = False
+        self.last_priority_board: list[dict[str, Any]] = []
+
+        self.mind_change_log: deque[dict[str, Any]] = deque(maxlen=40)
+        self.completed_log: deque[dict[str, Any]] = deque(maxlen=30)
+
+        # Cooldowns so Microduck doesn't spam the exact same perceptual trigger endlessly
+        self._last_ball_play_ts: float = -999.0
+        self._last_human_greet_ts: float = -999.0
+        self._last_sound_turn_ts: float = -999.0
+        self._last_novel_ts: float = -999.0
+        self._last_mood_express_ts: float = -999.0
+
+    # ------------------------------------------------------------------
+    # External Mission Injection, Cancellation, & Emergency Control
+    # ------------------------------------------------------------------
+
+    def inject_objective(
+        self,
+        objective: Objective,
+        *,
+        cancel_existing_verbal: bool = False,
+        now_s: Optional[float] = None,
+    ) -> None:
+        """Inject a new objective on the fly (from verbal audio, dashboard, or planner)."""
+        t = self.now_s if now_s is None else float(now_s)
+        objective.created_ts = t
+        if objective.source == "VERBAL_COMMAND":
+            # Clear E-STOP if user explicitly gives a new non-stop command
+            if objective.steps and objective.steps[0].kind != "STOP":
+                self.estop_active = False
+
+        if cancel_existing_verbal:
+            self.cancel_verbal_missions(reason=f"Replaced by new verbal mission '{objective.title}'", now_s=t)
+
+        # Deduplicate perceptual/safety objectives with identical dedup_key
+        if objective.dedup_key:
+            self.mission_queue = [o for o in self.mission_queue if o.dedup_key != objective.dedup_key]
+
+        self.mission_queue.append(objective)
+        self.drives.social_affection = min(1.0, self.drives.social_affection + 0.12)
+        self.drives.curiosity = min(1.0, self.drives.curiosity + 0.08)
+
+    def cancel_verbal_missions(self, reason: str = "Cancelled by user", *, now_s: Optional[float] = None) -> int:
+        """Cancel active and queued verbal missions ("never mind / cancel that")."""
+        t = self.now_s if now_s is None else float(now_s)
+        removed = 0
+        kept: list[Objective] = []
+        for obj in self.mission_queue:
+            if obj.source == "VERBAL_COMMAND":
+                obj.cancelled = True
+                removed += 1
+            else:
+                kept.append(obj)
+        self.mission_queue = kept
+
+        if self.active_objective is not None and self.active_objective.source == "VERBAL_COMMAND":
+            old_title = self.active_objective.title
+            self.active_objective.cancelled = True
+            self.active_objective = None
+            removed += 1
+            self._log_mind_change(t, old_title, "RE-EVALUATE", f"Cancelled: {reason}")
+        return removed
+
+    def trigger_estop(self, reason: str = "Verbal or operator emergency stop", *, now_s: Optional[float] = None) -> None:
+        t = self.now_s if now_s is None else float(now_s)
+        self.estop_active = True
+        self.cancel_verbal_missions(reason=reason, now_s=t)
+        self.active_objective = Objective(
+            title="Emergency Stop",
+            source="SAFETY",
+            steps=[BehaviorStep(kind="STOP", duration_s=9999.0, voice_cue="alert")],
+            base_priority=100.0,
+            reason=reason,
+            created_ts=t,
+            step_started_ts=t,
+            resumable=False,
+            urgent=True,
+            dedup_key="safety_estop",
+        )
+        self._log_mind_change(t, "ANY", "Emergency Stop", reason)
+
+    def clear_estop(self, *, now_s: Optional[float] = None) -> None:
+        t = self.now_s if now_s is None else float(now_s)
+        if self.estop_active:
+            self.estop_active = False
+            if self.active_objective and self.active_objective.dedup_key == "safety_estop":
+                self.active_objective = None
+            self._log_mind_change(t, "Emergency Stop", "AUTONOMOUS_RESUME", "E-STOP cleared")
+
+    # ------------------------------------------------------------------
+    # Step Completion & Failure Reporting from Motor Executor
+    # ------------------------------------------------------------------
+
+    def report_step_outcome(
+        self,
+        outcome: Literal["SUCCESS", "FAILURE"],
+        *,
+        detail: str = "",
+        now_s: Optional[float] = None,
+    ) -> None:
+        """Inform the cognitive mind that the active motor step finished or failed."""
+        t = self.now_s if now_s is None else float(now_s)
+        obj = self.active_objective
+        if obj is None:
+            return
+        step = obj.current_step
+        if outcome == "SUCCESS":
+            self.drives.satisfaction = min(1.0, self.drives.satisfaction + 0.14)
+            if step and step.kind in ("BEAK_BOOP", "KICK_BALL"):
+                self._last_ball_play_ts = t
+                self.drives.playfulness = max(0.15, self.drives.playfulness - 0.18)
+            elif step and step.kind == "GREET_HUMAN":
+                self._last_human_greet_ts = t
+            elif step and step.kind == "REST_CROUCH":
+                self.drives.fatigue = max(0.05, self.drives.fatigue - 0.35)
+            elif step and step.kind == "DUCKMOTION_MOOD":
+                self._last_mood_express_ts = t
+
+            obj.step_index += 1
+            obj.step_started_ts = t
+            if obj.step_index >= len(obj.steps):
+                obj.completed = True
+                self.completed_log.append({
+                    "t_s": round(t, 2),
+                    "title": obj.title,
+                    "source": obj.source,
+                    "detail": detail or "completed",
+                })
+                self.active_objective = None
+        else:
+            # Failure triggers disappointed reaction / caution bump and moves on cleanly
+            self.drives.satisfaction = max(0.0, self.drives.satisfaction - 0.18)
+            self.drives.caution = min(1.0, self.drives.caution + 0.15)
+            self._log_mind_change(
+                t,
+                obj.title,
+                "REPLAN_AFTER_FAILURE",
+                f"Step {step.kind if step else '?'} failed ({detail or 'aborted'})",
+            )
+            obj.cancelled = True
+            self.active_objective = None
+
+    # ------------------------------------------------------------------
+    # Internal Drives & Mood Update
+    # ------------------------------------------------------------------
+
+    def _update_drives_and_mood(self, world: WorldState, dt_s: float) -> None:
+        dt = max(0.0, min(2.0, dt_s))
+        active_kind = self.active_objective.current_step.kind if (self.active_objective and self.active_objective.current_step) else "IDLE"
+
+        # Fatigue dynamics: high-torque skills & warm servos drain energy; rest restores it
+        if active_kind in HIGH_TORQUE_STEPS:
+            self.drives.fatigue += 0.045 * dt
+        elif active_kind in ("PATROL", "APPROACH_BALL", "SCAN_ROOM", "DUCKMOTION_MOOD"):
+            self.drives.fatigue += 0.012 * dt
+        elif active_kind in ("REST_CROUCH", "SAFE_SLEEP", "STOP"):
+            self.drives.fatigue -= 0.060 * dt
+        else:
+            self.drives.fatigue += 0.004 * dt
+
+        if world.is_thermal_warn:
+            self.drives.fatigue += 0.04 * dt
+        if world.battery_percent < 30.0:
+            self.drives.fatigue += 0.03 * dt
+
+        # Curiosity grows gently when idle/patrolling, rises on novel sights or sounds
+        if active_kind in ("PATROL", "SCAN_ROOM", "IDLE"):
+            self.drives.curiosity += 0.018 * dt
+        if world.ball_visible or world.novel_object_label:
+            self.drives.curiosity += 0.04 * dt
+            self.drives.playfulness += 0.035 * dt
+        else:
+            self.drives.playfulness += 0.008 * dt
+
+        if world.person_visible:
+            self.drives.social_affection += (0.06 if world.person_waving else 0.025) * dt
+        else:
+            self.drives.social_affection -= 0.005 * dt
+
+        # Caution spikes on near-fall, cliff, obstacle, or rough terrain, relaxes when safe
+        if world.is_fallen or world.is_near_fall or world.cliff_detected or world.obstacle_close:
+            self.drives.caution += 0.20 * dt
+        else:
+            self.drives.caution -= 0.04 * dt
+
+        self.drives.clamp()
+
+        # Derive coherent expressive mood from drives & world state
+        if world.is_brownout_risk or world.is_thermal_critical or self.drives.fatigue >= 0.72:
+            self.mood = "TIRED"
+        elif world.is_near_fall or world.cliff_detected or self.drives.caution >= 0.65:
+            self.mood = "CAUTIOUS"
+        elif self.active_objective and self.active_objective.source == "VERBAL_COMMAND":
+            self.mood = "ATTENTIVE"
+        elif self.drives.satisfaction >= 0.78 and self.completed_log:
+            self.mood = "PROUD"
+        elif world.ball_visible and self.drives.playfulness >= 0.55:
+            self.mood = "EXCITED"
+        elif world.person_visible and self.drives.social_affection >= 0.55:
+            self.mood = "PLAYFUL"
+        elif self.drives.satisfaction <= 0.30:
+            self.mood = "DISAPPOINTED"
+        elif self.drives.caution >= 0.42:
+            self.mood = "SHY"
+        else:
+            self.mood = "CURIOUS"
+
+    # ------------------------------------------------------------------
+    # Candidate Generation & Dynamic Priority Scoring
+    # ------------------------------------------------------------------
+
+    def _generate_reflex_candidates(self, world: WorldState, now_s: float) -> list[Objective]:
+        cands: list[Objective] = []
+        if self.estop_active:
+            cands.append(Objective(
+                title="Emergency Stop",
+                source="SAFETY",
+                steps=[BehaviorStep(kind="STOP", duration_s=9999.0)],
+                base_priority=100.0,
+                reason="Operator E-STOP active",
+                created_ts=now_s,
+                resumable=False,
+                urgent=True,
+                dedup_key="safety_estop",
+            ))
+            return cands
+
+        if world.is_fallen:
+            cands.append(Objective(
+                title="Recover From Fall",
+                source="SAFETY",
+                steps=[BehaviorStep(kind="FALL_RECOVER", duration_s=3.0, voice_cue="alert")],
+                base_priority=98.0,
+                reason=f"Fall detected (tilt={world.tilt_deg:.1f} deg)",
+                created_ts=now_s,
+                resumable=False,
+                urgent=True,
+                dedup_key="safety_fall",
+            ))
+
+        if world.cliff_detected or (world.obstacle_close and world.forward_clearance_m < 0.25):
+            why = "Table edge/cliff detected by ToF" if world.cliff_detected else f"Obstacle {world.forward_clearance_m:.2f}m ahead"
+            cands.append(Objective(
+                title="Avoid Hazard",
+                source="SAFETY",
+                steps=[BehaviorStep(kind="AVOID_OBSTACLE", duration_s=1.4, voice_cue="inquire")],
+                base_priority=96.0,
+                reason=why,
+                created_ts=now_s,
+                resumable=False,
+                urgent=True,
+                dedup_key="safety_hazard",
+            ))
+
+        if world.is_brownout_risk or world.is_thermal_critical:
+            why = (
+                f"Critical battery ({world.battery_volts:.2f}V / {world.battery_percent:.0f}%)"
+                if world.is_brownout_risk
+                else f"Critical servo temperature ({world.servo_max_temp_c:.1f}C)"
+            )
+            cands.append(Objective(
+                title="Safe Power-Down Crouch",
+                source="SAFETY",
+                steps=[
+                    BehaviorStep(kind="DUCKMOTION_MOOD", target="tired", duration_s=2.4, voice_cue="sigh"),
+                    BehaviorStep(kind="SAFE_SLEEP", duration_s=9999.0, voice_cue="coo"),
+                ],
+                base_priority=95.0,
+                reason=why,
+                created_ts=now_s,
+                resumable=False,
+                urgent=True,
+                dedup_key="safety_sleep",
+            ))
+        return cands
+
+    def _generate_perceptual_candidates(self, world: WorldState, now_s: float) -> list[Objective]:
+        cands: list[Objective] = []
+
+        # 1. Human waving or approaching nearby
+        if world.person_visible and (now_s - self._last_human_greet_ts > 12.0):
+            base = 72.0 if world.person_waving else 58.0
+            cands.append(Objective(
+                title="Greet Human",
+                source="PERCEPTION_EVENT",
+                steps=[
+                    BehaviorStep(kind="GREET_HUMAN", target="person", duration_s=1.8, voice_cue="greet"),
+                    BehaviorStep(kind="DUCKMOTION_MOOD", target="proud_bow", duration_s=2.4, voice_cue="coo"),
+                ],
+                base_priority=base,
+                reason="Human waving nearby" if world.person_waving else f"Human spotted at {world.person_range_m:.1f}m",
+                created_ts=now_s,
+                resumable=False,
+                dedup_key="percept_human",
+            ))
+
+        # 2. Ball spotted in camera FOV -> reactive curiosity/play!
+        if world.ball_visible and (now_s - self._last_ball_play_ts > 10.0):
+            play_steps = [
+                BehaviorStep(kind="APPROACH_BALL", target="red_ball", duration_s=3.5, voice_cue="chirp"),
+                BehaviorStep(kind="BEAK_BOOP", target="red_ball", duration_s=1.8, voice_cue="wheee"),
+            ]
+            # Add triumphant bow if feeling playful & cool
+            if not world.is_thermal_warn and world.battery_percent > 25.0:
+                play_steps.append(BehaviorStep(kind="DUCKMOTION_MOOD", target="excited", duration_s=2.2))
+            cands.append(Objective(
+                title="Investigate & Play With Red Ball",
+                source="PERCEPTION_EVENT",
+                steps=play_steps,
+                base_priority=64.0,
+                reason=f"Red ball entered vision at {world.visual_range_m:.2f}m",
+                created_ts=now_s,
+                resumable=False,
+                dedup_key="percept_ball",
+            ))
+
+        # 3. Novel object spotted
+        if world.novel_object_label and (now_s - self._last_novel_ts > 14.0):
+            cands.append(Objective(
+                title=f"Inspect {world.novel_object_label}",
+                source="PERCEPTION_EVENT",
+                steps=[
+                    BehaviorStep(kind="DUCKMOTION_MOOD", target="shy", duration_s=2.2, voice_cue="inquire"),
+                    BehaviorStep(kind="SCAN_ROOM", target=world.novel_object_label, duration_s=2.0),
+                ],
+                base_priority=60.0,
+                reason=f"Novel object '{world.novel_object_label}' spotted at {world.novel_object_range_m:.1f}m",
+                created_ts=now_s,
+                resumable=False,
+                dedup_key=f"percept_novel_{world.novel_object_label}",
+            ))
+
+        # 4. Sudden localized sound
+        if world.heard_sound_bearing_rad is not None and (now_s - self._last_sound_turn_ts > 8.0):
+            cands.append(Objective(
+                title="Turn Toward Sound",
+                source="PERCEPTION_EVENT",
+                steps=[
+                    BehaviorStep(
+                        kind="TURN_TO_SOUND",
+                        duration_s=1.4,
+                        voice_cue="inquire",
+                        params={"bearing_rad": world.heard_sound_bearing_rad},
+                    )
+                ],
+                base_priority=62.0,
+                reason=f"Localized sound at {world.heard_sound_bearing_rad:+.2f} rad",
+                created_ts=now_s,
+                resumable=False,
+                dedup_key="percept_sound",
+            ))
+        return cands
+
+    def _generate_intrinsic_candidates(self, world: WorldState, now_s: float) -> list[Objective]:
+        cands: list[Objective] = []
+
+        # 1. Rest & cool down (scales dynamically with fatigue, servo heat, and low battery!)
+        rest_prio = 18.0 + 48.0 * self.drives.fatigue
+        if world.is_thermal_warn:
+            rest_prio += 24.0
+        if world.battery_percent < 25.0:
+            rest_prio += 22.0
+        cands.append(Objective(
+            title="Rest & Cool Servos",
+            source="INTRINSIC_DRIVE",
+            steps=[
+                BehaviorStep(kind="DUCKMOTION_MOOD", target="tired", duration_s=2.4, voice_cue="sigh"),
+                BehaviorStep(kind="REST_CROUCH", duration_s=4.0, voice_cue="coo"),
+            ],
+            base_priority=min(88.0, rest_prio),
+            reason=f"Fatigue={self.drives.fatigue:.2f}, temp={world.servo_max_temp_c:.1f}C, batt={world.battery_percent:.0f}%",
+            created_ts=now_s,
+            resumable=False,
+            dedup_key="drive_rest",
+        ))
+
+        # 2. Curious exploration & patrol
+        explore_prio = 26.0 + 26.0 * self.drives.curiosity - 16.0 * self.drives.fatigue
+        cands.append(Objective(
+            title="Explore & Scan Environment",
+            source="INTRINSIC_DRIVE",
+            steps=[
+                BehaviorStep(kind="SCAN_ROOM", duration_s=2.2, voice_cue="inquire"),
+                BehaviorStep(kind="PATROL", duration_s=4.0),
+            ],
+            base_priority=max(10.0, explore_prio),
+            reason=f"Intrinsic curiosity ({self.drives.curiosity:.2f})",
+            created_ts=now_s,
+            resumable=False,
+            dedup_key="drive_explore",
+        ))
+
+        # 3. Expressive DuckMotion mood flourish when well-rested
+        if (now_s - self._last_mood_express_ts > 16.0) and self.drives.fatigue < 0.60:
+            dm_mood = "proud_strut" if self.mood == "PROUD" else ("shy" if self.mood == "SHY" else "excited")
+            cands.append(Objective(
+                title=f"Express {self.mood.title()} Mood",
+                source="INTRINSIC_DRIVE",
+                steps=[BehaviorStep(kind="DUCKMOTION_MOOD", target=dm_mood, duration_s=2.5, voice_cue="chirp")],
+                base_priority=24.0 + 22.0 * self.drives.playfulness,
+                reason=f"Feeling {self.mood.lower()} (playfulness={self.drives.playfulness:.2f})",
+                created_ts=now_s,
+                resumable=False,
+                dedup_key="drive_mood",
+            ))
+        return cands
+
+    def score_objective(self, obj: Objective, world: WorldState, *, is_active: bool = False) -> float:
+        """Compute live dynamic priority score for an objective given drives, health, and commitment."""
+        score = float(obj.base_priority)
+
+        if obj.source == "PERCEPTION_EVENT":
+            if obj.dedup_key == "percept_ball":
+                score += 12.0 * self.drives.playfulness + 8.0 * self.drives.curiosity - 18.0 * self.drives.fatigue
+            elif obj.dedup_key == "percept_human":
+                score += 14.0 * self.drives.social_affection
+            elif obj.dedup_key == "percept_sound":
+                score += 8.0 * self.drives.curiosity + 6.0 * self.drives.caution
+        elif obj.source == "VERBAL_COMMAND":
+            # Verbal missions outrank idle drives & normal curiosity, with urgent boost
+            if obj.urgent:
+                score = max(score, 90.0)
+
+        # Penalize high-torque objectives if servos are warm or battery is low
+        st = obj.current_step
+        if st and st.kind in HIGH_TORQUE_STEPS and (world.is_thermal_warn or world.battery_percent < 20.0):
+            if obj.source != "SAFETY":
+                score -= 22.0
+
+        if is_active:
+            score += self.COMMITMENT_HYSTERESIS
+            if obj.is_latched_step():
+                score += self.LATCH_BONUS
+
+        return round(score, 2)
+
+    # ------------------------------------------------------------------
+    # Main Cognitive Tick
+    # ------------------------------------------------------------------
+
+    def think(self, world: WorldState, *, now_s: float) -> MindDecision:
+        """Run one cognitive cycle: update drives, weigh all candidates, decide or switch mind."""
+        dt_s = max(0.0, float(now_s) - self.now_s)
+        self.now_s = float(now_s)
+        self._update_drives_and_mood(world, dt_s)
+
+        # Prune expired/completed/cancelled queued objectives
+        self.mission_queue = [
+            o
+            for o in self.mission_queue
+            if (not o.completed)
+            and (not o.cancelled)
+            and (o.current_step is not None)
+            and (o.expires_at_ts is None or now_s < o.expires_at_ts)
+        ]
+
+        # Build complete candidate pool (Safety + Queued Missions + Perceptual Events + Intrinsic Drives)
+        pool: list[Objective] = []
+        seen_keys: set[str] = set()
+
+        def _add(o: Objective) -> None:
+            if o.dedup_key:
+                if o.dedup_key in seen_keys:
+                    return
+                seen_keys.add(o.dedup_key)
+            pool.append(o)
+
+        if self.active_objective is not None and not self.active_objective.completed and not self.active_objective.cancelled:
+            _add(self.active_objective)
+
+        for o in self._generate_reflex_candidates(world, now_s):
+            _add(o)
+        for o in self.mission_queue:
+            _add(o)
+        for o in self._generate_perceptual_candidates(world, now_s):
+            _add(o)
+        for o in self._generate_intrinsic_candidates(world, now_s):
+            _add(o)
+
+        # Score every candidate transparently
+        scored: list[tuple[float, Objective]] = [
+            (self.score_objective(o, world, is_active=(o is self.active_objective)), o)
+            for o in pool
+        ]
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+
+        self.last_priority_board = [
+            {
+                "title": o.title,
+                "source": o.source,
+                "score": sc,
+                "active": o is self.active_objective,
+                "reason": o.reason,
+            }
+            for sc, o in scored[:6]
+        ]
+
+        best_score, best_obj = scored[0]
+        switched = False
+        switch_reason: Optional[str] = None
+        voice_cue: Optional[str] = None
+
+        if best_obj is not self.active_objective:
+            prev = self.active_objective
+            prev_title = prev.title if prev is not None else "IDLE"
+            prev_score = self.score_objective(prev, world, is_active=True) if prev is not None else 0.0
+
+            # If preempting a resumable verbal mission (e.g., for obstacle avoidance), keep it queued to resume!
+            if prev is not None and prev.resumable and prev.source == "VERBAL_COMMAND" and not prev.completed and not prev.cancelled:
+                if prev not in self.mission_queue:
+                    self.mission_queue.insert(0, prev)
+
+            # Remove chosen objective from mission_queue if it came from there
+            if best_obj in self.mission_queue:
+                self.mission_queue.remove(best_obj)
+
+            self.active_objective = best_obj
+            best_obj.step_started_ts = now_s
+            switched = True
+            switch_reason = (
+                f"Switched '{prev_title}' ({prev_score:.1f}) -> '{best_obj.title}' ({best_score:.1f}): {best_obj.reason}"
+            )
+            self._log_mind_change(now_s, prev_title, best_obj.title, switch_reason)
+            if best_obj.dedup_key == "percept_sound":
+                self._last_sound_turn_ts = now_s
+                world.heard_sound_bearing_rad = None
+            elif best_obj.dedup_key and best_obj.dedup_key.startswith("percept_novel_"):
+                self._last_novel_ts = now_s
+
+        assert self.active_objective is not None
+        step = self.active_objective.current_step
+        assert step is not None
+
+        # Thermal / low-battery safe adaptation of high-torque steps
+        thermal_adapted = False
+        exec_step = step
+        if step.kind in HIGH_TORQUE_STEPS and (world.is_thermal_warn or world.battery_percent < 20.0):
+            thermal_adapted = True
+            exec_step = BehaviorStep(
+                kind="DEEP_BOW" if step.kind != "KICK_BALL" else "BEAK_BOOP",
+                target=step.target,
+                duration_s=2.0,
+                voice_cue="chirp",
+                params={"adapted_from": step.kind, "reason": "thermal_or_battery_guard"},
+            )
+
+        if switched and exec_step.voice_cue:
+            voice_cue = exec_step.voice_cue
+
+        return MindDecision(
+            active_objective=self.active_objective,
+            active_step=exec_step,
+            switched_mind=switched,
+            switch_reason=switch_reason,
+            mood=self.mood,
+            voice_cue=voice_cue,
+            thermal_adapted=thermal_adapted,
+            priority_board=list(self.last_priority_board),
+        )
+
+    # ------------------------------------------------------------------
+    # Meta-Cognitive Self-Awareness & Introspection
+    # ------------------------------------------------------------------
+
+    def describe_mental_state(self, world: Optional[WorldState] = None) -> dict[str, Any]:
+        """Return a structured introspective snapshot: what I'm doing now, why, and what I want next."""
+        obj = self.active_objective
+        current_desc = (
+            f"{obj.title} — {obj.current_step.describe()}"
+            if (obj is not None and obj.current_step is not None)
+            else "Idle / ready"
+        )
+        next_steps = [s.describe() for s in obj.remaining_steps] if obj is not None else []
+        upcoming_objs = [
+            {"title": o["title"], "source": o["source"], "score": o["score"], "reason": o["reason"]}
+            for o in self.last_priority_board
+            if not o["active"]
+        ][:3]
+        queued_verbal = [o.title for o in self.mission_queue if o.source == "VERBAL_COMMAND"]
+
+        snap: dict[str, Any] = {
+            "timestamp_s": round(self.now_s, 2),
+            "mood": self.mood,
+            "estop_active": self.estop_active,
+            "current_activity": current_desc,
+            "current_objective": obj.to_dict() if obj is not None else None,
+            "reason_for_current": obj.reason if obj is not None else "No active objective",
+            "remaining_steps_in_current": next_steps,
+            "queued_verbal_missions": queued_verbal,
+            "planned_next_candidates": upcoming_objs,
+            "drives": self.drives.to_dict(),
+            "recent_mind_changes": list(self.mind_change_log)[-5:],
+            "recent_completions": list(self.completed_log)[-5:],
+        }
+        if world is not None:
+            snap["survival"] = {
+                "battery_volts": round(world.battery_volts, 2),
+                "battery_percent": round(world.battery_percent, 1),
+                "servo_max_temp_c": round(world.servo_max_temp_c, 1),
+                "is_thermal_warn": world.is_thermal_warn,
+                "is_brownout_risk": world.is_brownout_risk,
+                "stability": world.stability,
+                "forward_clearance_m": round(world.forward_clearance_m, 2),
+            }
+        return snap
+
+    def answer_status_query(self, query_text: str, world: Optional[WorldState] = None) -> str:
+        """Generate a concise natural-language introspective reply about current & upcoming intent."""
+        snap = self.describe_mental_state(world)
+        low = query_text.lower()
+
+        parts: list[str] = []
+        # Always clear on what it's currently doing
+        if snap["current_objective"] is not None:
+            parts.append(
+                f"Right now I am doing {snap['current_activity']} because {snap['reason_for_current'].lower()}."
+            )
+        else:
+            parts.append("Right now I am standing ready and observing my surroundings.")
+
+        # What it will do or wants to do next
+        if snap["remaining_steps_in_current"]:
+            parts.append(f"Next in this plan I will {', then '.join(snap['remaining_steps_in_current'])}.")
+        elif snap["queued_verbal_missions"]:
+            parts.append(f"After this, I have your queued mission: {snap['queued_verbal_missions'][0]}.")
+        elif snap["planned_next_candidates"]:
+            top_next = snap["planned_next_candidates"][0]
+            parts.append(f"Next, I want to {top_next['title'].lower()} ({top_next['reason'].lower()}).")
+
+        # Health / feeling details if asked or noteworthy
+        if any(w in low for w in ("feel", "mood", "battery", "health", "temp", "tired", "status", "how are")):
+            mood_s = f"I'm feeling {snap['mood'].lower()}"
+            if "survival" in snap:
+                sv = snap["survival"]
+                mood_s += f", battery is at {sv['battery_percent']:.0f}% ({sv['battery_volts']:.2f}V), and peak servo temp is {sv['servo_max_temp_c']:.0f}C"
+            parts.append(mood_s + ".")
+
+        if any(w in low for w in ("why", "change", "mind")) and snap["recent_mind_changes"]:
+            last_ch = snap["recent_mind_changes"][-1]
+            parts.append(f"My latest decision was: {last_ch['reason']}.")
+
+        return " ".join(parts)
+
+    def _log_mind_change(self, t_s: float, from_title: str, to_title: str, reason: str) -> None:
+        self.mind_change_log.append({
+            "t_s": round(t_s, 2),
+            "from": from_title,
+            "to": to_title,
+            "reason": reason,
+        })

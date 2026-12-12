@@ -117,27 +117,47 @@ class WorldState:
             low_to_med=0.35, med_to_low=0.25, med_to_high=0.65, high_to_med=0.50, initial_state="LOW"
         )
         self.battery_trigger = SchmittTrigger(low_threshold=6.5, high_threshold=6.8, initial_state="HIGH")
+        self.thermal_warn_trigger = SchmittTrigger(low_threshold=54.0, high_threshold=58.0, initial_state="LOW")
+        self.thermal_crit_trigger = SchmittTrigger(low_threshold=64.0, high_threshold=68.0, initial_state="LOW")
         self.ball_debouncer = TemporalDebouncer(window_size=5, required_ratio=0.8)
         self.obstacle_debouncer = TemporalDebouncer(window_size=5, required_ratio=0.8)
+        self.person_debouncer = TemporalDebouncer(window_size=4, required_ratio=0.75)
+        self.cliff_debouncer = TemporalDebouncer(window_size=3, required_ratio=0.66)
 
         self.stability: StateLevel = "HIGH"
         self.roughness: StateLevel = "LOW"
         self.ball_visible: bool = False
         self.obstacle_close: bool = False
+        self.cliff_detected: bool = False
         self.battery_volts: float = 7.4
         self.battery_percent: float = 100.0
         self.is_brownout_risk: bool = False
+        self.servo_max_temp_c: float = 34.0
+        self.is_thermal_warn: bool = False
+        self.is_thermal_critical: bool = False
         self.is_fallen: bool = False
         self.is_limp: bool = False
         self.forward_clearance_m: float = 2.0
         self.tilt_deg: float = 0.0
         self.is_near_fall: bool = False
 
-        # Visual tracking state (Roboflow SORTTracker / BIoU)
+        # Visual tracking & rich scene perception state
         self.target_locked: bool = False
         self.visual_bearing_rad: float = 0.0
         self.visual_range_m: float = 1.0
         self.visual_track_id: int | None = None
+        self.person_visible: bool = False
+        self.person_bearing_rad: float = 0.0
+        self.person_range_m: float = 2.5
+        self.person_waving: bool = False
+        self.novel_object_label: Optional[str] = None
+        self.novel_object_bearing_rad: float = 0.0
+        self.novel_object_range_m: float = 2.0
+
+        # Audio perception cues
+        self.heard_sound_bearing_rad: Optional[float] = None
+        self.last_heard_utterance: Optional[str] = None
+        self.last_heard_ts: float = 0.0
 
         # Latest 8x8 ToF depth matrix (mm) for live dashboard telemetry
         self.tof_rows: int = 8
@@ -179,6 +199,55 @@ class WorldState:
         self.is_brownout_risk = (state == "LOW")
         return self.is_brownout_risk
 
+    def update_servo_temperature(self, max_temp_c: float) -> tuple[bool, bool]:
+        """Update peak actuator temperature (C) and evaluate thermal throttle / critical flags."""
+        self.servo_max_temp_c = float(max_temp_c)
+        self.is_thermal_warn = self.thermal_warn_trigger.update(self.servo_max_temp_c) == "HIGH"
+        self.is_thermal_critical = self.thermal_crit_trigger.update(self.servo_max_temp_c) == "HIGH"
+        return self.is_thermal_warn, self.is_thermal_critical
+
+    def update_person_sighting(
+        self,
+        raw_detected: bool,
+        bearing_rad: float = 0.0,
+        range_m: float = 2.5,
+        waving: bool = False,
+    ) -> bool:
+        """Update debounced human presence & waving cue."""
+        self.person_visible = self.person_debouncer.update(raw_detected)
+        if raw_detected:
+            self.person_bearing_rad = float(bearing_rad)
+            self.person_range_m = float(range_m)
+            self.person_waving = bool(waving)
+        elif not self.person_visible:
+            self.person_waving = False
+        return self.person_visible
+
+    def update_novel_object(
+        self,
+        label: Optional[str],
+        bearing_rad: float = 0.0,
+        range_m: float = 2.0,
+    ) -> None:
+        """Register or clear a salient novel object spotted by head-camera vision."""
+        self.novel_object_label = label
+        if label is not None:
+            self.novel_object_bearing_rad = float(bearing_rad)
+            self.novel_object_range_m = float(range_m)
+
+    def update_heard_audio(
+        self,
+        utterance: Optional[str] = None,
+        bearing_rad: Optional[float] = None,
+        timestamp_s: float = 0.0,
+    ) -> None:
+        """Record an incoming verbal utterance or localized sound direction."""
+        if utterance is not None:
+            self.last_heard_utterance = utterance
+            self.last_heard_ts = float(timestamp_s)
+        if bearing_rad is not None:
+            self.heard_sound_bearing_rad = float(bearing_rad)
+
     def update_from_robot_state(self, state: dict[str, Any]) -> None:
         """Incorporate telemetry frame from Pollen robotd daemon."""
         safety = state.get("safety", {})
@@ -199,6 +268,12 @@ class WorldState:
             self.update_battery_voltage(battery["volts"], battery.get("percent"))
         elif "battery_volts" in state:
             self.update_battery_voltage(float(state["battery_volts"]))
+
+        temps = state.get("servo_temps_c")
+        if isinstance(temps, (list, tuple)) and temps:
+            self.update_servo_temperature(max(float(t) for t in temps))
+        elif "servo_max_temp_c" in state:
+            self.update_servo_temperature(float(state["servo_max_temp_c"]))
 
     def update_from_tof_frame(self, tof: dict[str, Any]) -> float:
         """Incorporate 8x8 matrix distance frame from Pollen tofd daemon."""
@@ -223,6 +298,15 @@ class WorldState:
                 min_center_dist = min(valid_depths_m)
                 self.forward_clearance_m = min_center_dist
                 self.update_obstacle_close(min_center_dist < 0.30)
+
+                # Bottom-row cliff check: sudden steep drop (> 0.65m looking downward) indicates table edge/stairs
+                bottom_depths_m = [
+                    distance_mm[(rows - 1) * cols + c] / 1000.0
+                    for c in range(cols // 4, (3 * cols) // 4)
+                    if distance_mm[(rows - 1) * cols + c] > 10
+                ]
+                raw_cliff = bool(bottom_depths_m and (sum(bottom_depths_m) / len(bottom_depths_m)) > 0.65 and min_center_dist > 0.45)
+                self.cliff_detected = self.cliff_debouncer.update(raw_cliff)
                 return min_center_dist
 
         return self.forward_clearance_m
@@ -249,9 +333,13 @@ class WorldState:
             "roughness": self.roughness,
             "ball_visible": self.ball_visible,
             "obstacle_close": self.obstacle_close,
+            "cliff_detected": self.cliff_detected,
             "battery_volts": self.battery_volts,
             "battery_percent": self.battery_percent,
             "is_brownout_risk": self.is_brownout_risk,
+            "servo_max_temp_c": self.servo_max_temp_c,
+            "is_thermal_warn": self.is_thermal_warn,
+            "is_thermal_critical": self.is_thermal_critical,
             "is_fallen": self.is_fallen,
             "is_limp": self.is_limp,
             "forward_clearance_m": self.forward_clearance_m,
@@ -261,6 +349,12 @@ class WorldState:
             "visual_bearing_rad": self.visual_bearing_rad,
             "visual_range_m": self.visual_range_m,
             "visual_track_id": self.visual_track_id,
+            "person_visible": self.person_visible,
+            "person_bearing_rad": self.person_bearing_rad,
+            "person_range_m": self.person_range_m,
+            "person_waving": self.person_waving,
+            "novel_object_label": self.novel_object_label,
+            "last_heard_utterance": self.last_heard_utterance,
             "tof_rows": self.tof_rows,
             "tof_cols": self.tof_cols,
             "tof_grid": list(self.tof_grid),

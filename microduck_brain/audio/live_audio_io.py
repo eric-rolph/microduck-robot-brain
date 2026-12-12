@@ -1,0 +1,457 @@
+"""Live Audio Verbal Mission Processor & Interactive Voice Bus for Microduck.
+
+Enables on-the-fly verbal mission injection, mid-flight cancellation/replanning, and
+meta-cognitive spoken Q&A ("What are you doing right now and what will you do next?"):
+  - Real speech-to-text from WAV files or live microphone (`sounddevice` + `faster_whisper`)
+    with graceful fallback when running headless/offline.
+  - Non-blocking thread-safe command queue so audio ASR never stalls the 50 Hz control loop.
+  - Rich natural-language parser mapping multi-step verbal directives into structured
+    `Objective` objects (locomotion, ball play, acrobatics, and DuckMotion emotional moods).
+  - Expressive Microduck procedural chirp + optional spoken TTS reply generation.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+import queue
+import re
+import threading
+import time
+from typing import Any, Callable, Literal, Optional
+
+import numpy as np
+import scipy.io.wavfile as wavfile
+
+from ..autonomous_mind import AutonomousDuckMind, BehaviorStep, Objective
+from ..world_state import WorldState
+from . import microduck_synth as synth
+from . import recipes
+from .personality import Personality
+
+UtteranceKind = Literal["ESTOP", "RESUME", "CANCEL", "STATUS_QUERY", "MISSION", "CHAT_ACK"]
+
+
+@dataclass
+class VerbalParseResult:
+    """Structured interpretation of a spoken or text utterance."""
+
+    raw_text: str
+    kind: UtteranceKind
+    objective: Optional[Objective] = None
+    cancel_existing_verbal: bool = False
+    reply_text: Optional[str] = None
+    duck_voice_cue: str = "chirp"
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+_STOP_RE = re.compile(r"\b(emergency stop|e-?stop|stop|freeze|halt|abort)\b", re.I)
+_RESUME_RE = re.compile(r"\b(resume|carry on|keep going|continue|unfreeze|wake up)\b", re.I)
+_CANCEL_RE = re.compile(
+    r"\b(cancel(?:\s+that)?|never\s*mind|forget\s+(?:it|that)|change\s+of\s+plans?|instead|scratch\s+that)\b",
+    re.I,
+)
+_STATUS_RE = re.compile(
+    r"\b(what\s+are\s+you\s+doing|what'?s\s+next|what\s+(?:will|do)\s+you\s+(?:want\s+to\s+)?do\s+next|"
+    r"status|how\s+are\s+you|how'?s\s+your\s+battery|why\s+did\s+you|what\s+is\s+your\s+plan)\b",
+    re.I,
+)
+_URGENT_RE = re.compile(r"\b(now|immediately|urgent|hurry|quick|right\s+now|asap)\b", re.I)
+
+
+def _clause_to_steps(clause: str) -> list[BehaviorStep]:
+    """Map one natural-language clause into one or more executable BehaviorSteps."""
+    c = clause.strip().lower()
+    if not c:
+        return []
+
+    steps: list[BehaviorStep] = []
+
+    # 1. Explicit DuckMotion emotional moods
+    if re.search(r"\b(shy|timid|hesitant|nervous)\b", c):
+        steps.append(BehaviorStep(kind="DUCKMOTION_MOOD", target="shy", duration_s=2.5, voice_cue="inquire"))
+        return steps
+    if re.search(r"\b(disappointed|sad|dejected)\b", c):
+        steps.append(BehaviorStep(kind="DUCKMOTION_MOOD", target="disappointed", duration_s=2.6, voice_cue="sigh"))
+        return steps
+    if re.search(r"\b(tired|exhausted|sleepy|weary)\b", c) and not re.search(r"\b(rest|sit|sleep)\b", c):
+        steps.append(BehaviorStep(kind="DUCKMOTION_MOOD", target="tired", duration_s=2.6, voice_cue="sigh"))
+        return steps
+    if re.search(r"\b(proud\s+bow|royal\s+bow)\b", c):
+        steps.append(BehaviorStep(kind="DUCKMOTION_MOOD", target="proud_bow", duration_s=2.6, voice_cue="coo"))
+        return steps
+    if re.search(r"\b(proud\s+strut|strut\s+proudly|be\s+proud|act\s+proud|swagger)\b", c):
+        steps.append(BehaviorStep(kind="DUCKMOTION_MOOD", target="proud_strut", duration_s=2.6, voice_cue="chirp"))
+        return steps
+    if re.search(r"\b(excited|youthful|celebrate|happy\s+dance)\b", c):
+        steps.append(BehaviorStep(kind="DUCKMOTION_MOOD", target="excited", duration_s=2.5, voice_cue="wheee"))
+        return steps
+
+    # 2. Acrobatics & Ball Interactions
+    if re.search(r"\b(somersault|roulade|flip|tumble|forward\s+roll)\b", c):
+        steps.append(BehaviorStep(kind="SOMERSAULT", duration_s=2.2, voice_cue="wheee"))
+        return steps
+    if re.search(r"\b(kick\b|shoot|score|smash\s+(?:the\s+)?tower)\b", c):
+        if re.search(r"\b(find|go\s+to|approach|chase|get)\b", c) or "ball" in c:
+            steps.append(BehaviorStep(kind="APPROACH_BALL", target="red_ball", duration_s=3.2, voice_cue="chirp"))
+        steps.append(BehaviorStep(kind="KICK_BALL", target="red_ball", duration_s=1.8, voice_cue="wheee"))
+        return steps
+    if re.search(r"\b(boop|nudge|poke|tap\s+(?:the\s+)?ball|play\s+with\s+(?:the\s+)?ball)\b", c):
+        steps.append(BehaviorStep(kind="APPROACH_BALL", target="red_ball", duration_s=3.2, voice_cue="chirp"))
+        steps.append(BehaviorStep(kind="BEAK_BOOP", target="red_ball", duration_s=1.8, voice_cue="wheee"))
+        return steps
+    if re.search(r"\b(find|chase|approach|fetch|go\s+to)\b.*\b(ball|toy)\b", c):
+        steps.append(BehaviorStep(kind="APPROACH_BALL", target="red_ball", duration_s=3.5, voice_cue="chirp"))
+        return steps
+    if re.search(r"\b(spin|twirl|turn\s+around)\b", c):
+        steps.append(BehaviorStep(kind="SPIN", duration_s=2.0, voice_cue="wheee"))
+        return steps
+    if re.search(r"\b(bow|curtsy|take\s+a\s+bow)\b", c):
+        steps.append(BehaviorStep(kind="DEEP_BOW", duration_s=2.0, voice_cue="coo"))
+        return steps
+
+    # 3. Social, Exploration, & Rest
+    if re.search(r"\b(greet|say\s+hi|say\s+hello|wave|come\s+here)\b", c):
+        steps.append(BehaviorStep(kind="GREET_HUMAN", target="person", duration_s=2.0, voice_cue="greet"))
+        return steps
+    if re.search(r"\b(scan|look\s+around|survey|inspect)\b", c):
+        steps.append(BehaviorStep(kind="SCAN_ROOM", duration_s=2.4, voice_cue="inquire"))
+        return steps
+    if re.search(r"\b(patrol|explore|wander|walk\s+around|roam)\b", c):
+        steps.append(BehaviorStep(kind="PATROL", duration_s=4.0, voice_cue="chirp"))
+        return steps
+    if re.search(r"\b(rest|sit|sleep|nap|cool\s+down|relax)\b", c):
+        steps.append(BehaviorStep(kind="REST_CROUCH", duration_s=4.5, voice_cue="coo"))
+        return steps
+
+    return steps
+
+
+class VerbalMissionProcessor:
+    """Processes live audio or text into missions, replans, and spoken cognitive replies."""
+
+    def __init__(
+        self,
+        *,
+        asr_model_size: str = "tiny.en",
+        enable_asr: bool = False,
+        duck_seed: int = 42,
+    ) -> None:
+        self.asr_model_size = asr_model_size
+        self._asr_model: Any = None
+        self._asr_backend: str = "none"
+        self.personality = Personality.from_seed(duck_seed)
+        if enable_asr:
+            self._init_asr()
+
+    def _init_asr(self) -> None:
+        """Lazily initialize offline faster-whisper (or whisper) ASR model."""
+        if self._asr_model is not None:
+            return
+        try:
+            from faster_whisper import WhisperModel  # type: ignore
+
+            self._asr_model = WhisperModel(self.asr_model_size, device="cpu", compute_type="int8")
+            self._asr_backend = "faster_whisper"
+            return
+        except Exception:
+            pass
+        try:
+            import whisper  # type: ignore
+
+            self._asr_model = whisper.load_model(self.asr_model_size, device="cpu")
+            self._asr_backend = "whisper"
+        except Exception:
+            self._asr_backend = "none"
+
+    @property
+    def asr_backend(self) -> str:
+        return self._asr_backend
+
+    def transcribe_wav(self, wav_path: str | Path) -> str:
+        """Transcribe a mono/stereo WAV file into text using local offline Whisper."""
+        p = Path(wav_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Audio file not found: {p}")
+        self._init_asr()
+        if self._asr_backend == "faster_whisper":
+            segments, _ = self._asr_model.transcribe(str(p), beam_size=1, vad_filter=True)
+            return " ".join(seg.text.strip() for seg in segments).strip()
+        if self._asr_backend == "whisper":
+            res = self._asr_model.transcribe(str(p), fp16=False)
+            return str(res.get("text", "")).strip()
+        raise RuntimeError("No offline ASR backend available (install faster-whisper or openai-whisper).")
+
+    def transcribe_pcm(self, pcm_f32: np.ndarray, sample_rate: int = 16000) -> str:
+        """Transcribe an in-memory float32 mono PCM array (e.g., from live microphone VAD)."""
+        self._init_asr()
+        audio = np.asarray(pcm_f32, dtype=np.float32).reshape(-1)
+        if sample_rate != 16000 and len(audio) > 0:
+            new_len = int(round(len(audio) * 16000 / float(sample_rate)))
+            audio = np.interp(
+                np.linspace(0, len(audio) - 1, new_len),
+                np.arange(len(audio)),
+                audio,
+            ).astype(np.float32)
+        if self._asr_backend == "faster_whisper":
+            segments, _ = self._asr_model.transcribe(audio, beam_size=1, vad_filter=True)
+            return " ".join(seg.text.strip() for seg in segments).strip()
+        if self._asr_backend == "whisper":
+            res = self._asr_model.transcribe(audio, fp16=False)
+            return str(res.get("text", "")).strip()
+        raise RuntimeError("No offline ASR backend available.")
+
+    def parse_utterance(self, text: str) -> VerbalParseResult:
+        """Parse any spoken command, multi-step mission, mind-change, or status question."""
+        raw = text.strip()
+        cleaned = re.sub(r"^(?:hey\s+|ok(?:ay)?\s+|yo\s+)?micro\s*-?\s*duck[,:\s!]*", "", raw, flags=re.I).strip()
+        if not cleaned:
+            return VerbalParseResult(raw_text=raw, kind="CHAT_ACK", reply_text="Quack! I'm listening.", duck_voice_cue="greet")
+
+        # 1. Non-negotiable Emergency Stop
+        if _STOP_RE.search(cleaned):
+            return VerbalParseResult(
+                raw_text=raw,
+                kind="ESTOP",
+                reply_text="Stopping immediately.",
+                duck_voice_cue="alert",
+            )
+
+        # 2. Introspective status / reasoning query ("What are you doing? What's next?")
+        if _STATUS_RE.search(cleaned) and not _CANCEL_RE.search(cleaned):
+            return VerbalParseResult(
+                raw_text=raw,
+                kind="STATUS_QUERY",
+                duck_voice_cue="inquire",
+            )
+
+        # 3. Resume from stop
+        if _RESUME_RE.search(cleaned) and not _clause_to_steps(cleaned):
+            return VerbalParseResult(
+                raw_text=raw,
+                kind="RESUME",
+                reply_text="Resuming autonomous mode.",
+                duck_voice_cue="chirp",
+            )
+
+        # 4. Cancellation / replacement prefix ("Never mind, instead do X then Y")
+        has_cancel = bool(_CANCEL_RE.search(cleaned))
+        mission_body = _CANCEL_RE.sub("", cleaned).strip(" ,.!?")
+
+        # Split compound multi-step utterances into ordered clauses
+        clauses = [
+            seg.strip(" ,.!?")
+            for seg in re.split(r"\b(?:and\s+then|then|after\s+that|followed\s+by)\b|[,;]", mission_body, flags=re.I)
+            if seg.strip(" ,.!?")
+        ]
+        all_steps: list[BehaviorStep] = []
+        for cl in clauses:
+            all_steps.extend(_clause_to_steps(cl))
+
+        if all_steps:
+            urgent = bool(_URGENT_RE.search(cleaned))
+            base_prio = 92.0 if urgent else 84.0
+            step_summary = " -> ".join(s.describe() for s in all_steps)
+            obj = Objective(
+                title=f"Verbal Mission: {mission_body[:52]}",
+                source="VERBAL_COMMAND",
+                steps=all_steps,
+                base_priority=base_prio,
+                reason=f"You asked me to: '{raw}'",
+                resumable=True,
+                urgent=urgent,
+            )
+            return VerbalParseResult(
+                raw_text=raw,
+                kind="MISSION",
+                objective=obj,
+                cancel_existing_verbal=has_cancel,
+                reply_text=f"Got it! Switching to: {step_summary}.",
+                duck_voice_cue=all_steps[0].voice_cue or "chirp",
+                metadata={"step_count": len(all_steps), "urgent": urgent},
+            )
+
+        if has_cancel:
+            return VerbalParseResult(
+                raw_text=raw,
+                kind="CANCEL",
+                cancel_existing_verbal=True,
+                reply_text="Okay, cancelling my verbal mission and returning to autonomous thinking.",
+                duck_voice_cue="coo",
+            )
+
+        return VerbalParseResult(
+            raw_text=raw,
+            kind="CHAT_ACK",
+            reply_text="I heard you! Let me know if you want me to play with the ball, explore, bow, somersault, or tell you what I'm thinking.",
+            duck_voice_cue="inquire",
+        )
+
+    def apply_to_mind(
+        self,
+        text: str,
+        mind: AutonomousDuckMind,
+        world: WorldState,
+        *,
+        now_s: Optional[float] = None,
+    ) -> VerbalParseResult:
+        """Parse an utterance and immediately apply it to `AutonomousDuckMind` + `WorldState`."""
+        t = mind.now_s if now_s is None else float(now_s)
+        world.update_heard_audio(utterance=text, timestamp_s=t)
+        parsed = self.parse_utterance(text)
+
+        if parsed.kind == "ESTOP":
+            mind.trigger_estop(reason=f"Verbal command: '{text}'", now_s=t)
+        elif parsed.kind == "RESUME":
+            mind.clear_estop(now_s=t)
+        elif parsed.kind == "CANCEL":
+            mind.cancel_verbal_missions(reason=f"Verbal cancel: '{text}'", now_s=t)
+        elif parsed.kind == "STATUS_QUERY":
+            parsed.reply_text = mind.answer_status_query(text, world)
+        elif parsed.kind == "MISSION" and parsed.objective is not None:
+            mind.inject_objective(
+                parsed.objective,
+                cancel_existing_verbal=parsed.cancel_existing_verbal,
+                now_s=t,
+            )
+
+        return parsed
+
+    def synthesize_duck_chirp(self, cue_name: str) -> np.ndarray:
+        """Render an authentic procedural Microduck vocalization waveform (48 kHz float32)."""
+        p = self.personality
+        mapping: dict[str, Callable[[], np.ndarray]] = {
+            "greet": lambda: recipes.greet(p),
+            "inquire": lambda: recipes.inquire(p),
+            "chirp": lambda: recipes.chirp(p),
+            "coo": lambda: recipes.coo(p),
+            "wheee": lambda: recipes.wheee(p),
+            "alert": lambda: recipes.alert(p),
+            "sigh": lambda: recipes.coo(p),
+        }
+        fn = mapping.get(cue_name, lambda: recipes.chirp(p))
+        try:
+            return np.asarray(fn(), dtype=np.float32)
+        except Exception:
+            # Safe fallback sine chirp if recipe signature differs
+            t = np.linspace(0.0, 0.16, int(synth.SR * 0.16), dtype=np.float32)
+            return (0.25 * np.sin(2.0 * np.pi * (620.0 + 380.0 * t / 0.16) * t)).astype(np.float32)
+
+
+class LiveAudioInteractionBus:
+    """Thread-safe non-blocking audio command bus for live microphone or programmatic injection."""
+
+    def __init__(
+        self,
+        processor: VerbalMissionProcessor,
+        *,
+        sample_rate: int = 16000,
+        vad_rms_threshold: float = 0.018,
+        silence_hang_s: float = 0.75,
+        max_utterance_s: float = 6.5,
+    ) -> None:
+        self.processor = processor
+        self.sample_rate = sample_rate
+        self.vad_rms_threshold = vad_rms_threshold
+        self.silence_hang_s = silence_hang_s
+        self.max_utterance_s = max_utterance_s
+        self._incoming: queue.Queue[str] = queue.Queue()
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+
+    def push_text(self, text: str) -> None:
+        """Inject a verbal utterance directly into the non-blocking queue."""
+        if text.strip():
+            self._incoming.put(text.strip())
+
+    def push_wav(self, wav_path: str | Path) -> str:
+        """Transcribe a WAV file and push the resulting command into the live queue."""
+        transcript = self.processor.transcribe_wav(wav_path)
+        if transcript:
+            self._incoming.put(transcript)
+        return transcript
+
+    def poll_utterances(self) -> list[str]:
+        """Drain all queued utterances without blocking the 50 Hz motor control loop."""
+        items: list[str] = []
+        while True:
+            try:
+                items.append(self._incoming.get_nowait())
+            except queue.Empty:
+                break
+        return items
+
+    def start_microphone_listener(self) -> bool:
+        """Start background sounddevice VAD microphone listener thread."""
+        if self._running:
+            return True
+        try:
+            import sounddevice as sd  # noqa: F401
+        except ImportError:
+            return False
+
+        self._running = True
+        self._thread = threading.Thread(target=self._mic_loop, daemon=True)
+        self._thread.start()
+        return True
+
+    def stop_microphone_listener(self) -> None:
+        self._running = False
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self._thread = None
+
+    def _mic_loop(self) -> None:
+        import sounddevice as sd
+
+        block_s = 0.10
+        block_n = int(round(self.sample_rate * block_s))
+        speech_buf: list[np.ndarray] = []
+        in_speech = False
+        silence_s = 0.0
+        speech_s = 0.0
+
+        def _cb(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
+            nonlocal in_speech, silence_s, speech_s, speech_buf
+            mono = indata[:, 0].copy().astype(np.float32)
+            rms = float(np.sqrt(np.mean(mono * mono)))
+            if rms >= self.vad_rms_threshold:
+                in_speech = True
+                silence_s = 0.0
+                speech_buf.append(mono)
+                speech_s += frames / float(self.sample_rate)
+            elif in_speech:
+                speech_buf.append(mono)
+                silence_s += frames / float(self.sample_rate)
+                speech_s += frames / float(self.sample_rate)
+
+            if in_speech and (silence_s >= self.silence_hang_s or speech_s >= self.max_utterance_s):
+                clip = np.concatenate(speech_buf)
+                speech_buf = []
+                in_speech = False
+                silence_s = 0.0
+                speech_s = 0.0
+                try:
+                    txt = self.processor.transcribe_pcm(clip, sample_rate=self.sample_rate)
+                    if txt:
+                        self._incoming.put(txt)
+                except Exception:
+                    pass
+
+        with sd.InputStream(samplerate=self.sample_rate, channels=1, blocksize=block_n, dtype="float32", callback=_cb):
+            while self._running:
+                time.sleep(0.05)
+
+    def play_duck_chirp_async(self, cue_name: str) -> None:
+        """Play a procedural duck vocalization over the speaker without blocking the control loop."""
+        pcm = self.processor.synthesize_duck_chirp(cue_name)
+
+        def _play() -> None:
+            try:
+                import sounddevice as sd
+
+                sd.play(pcm, samplerate=synth.SR, blocking=True)
+            except Exception:
+                pass
+
+        threading.Thread(target=_play, daemon=True).start()
