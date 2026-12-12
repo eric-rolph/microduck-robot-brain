@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Microduck: Duck Brain v2 &amp; Universal DuckMotion</title>
+  <meta name="description" content="Autonomous four-tier cognitive robotics brain and 5,102-clip Universal DuckMotion ONNX foundation for the Pollen Robotics Microduck biped." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+
+  <header class="site-header" id="top">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="Microduck Home">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">Microduck</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#theater">Showcase</a>
+        <a href="#brain">Duck Brain v2</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#quickstart">Quick Start</a>
+        <a href="https://github.com/eric-rolph/microduck-robot-brain" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="nav-cta" href="https://huggingface.co/SilentMrE/microduck-universal-duckmotion" target="_blank" rel="noopener noreferrer">Download ONNX</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="hero" id="theater">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <h1>Autonomous mind. Universal motion.</h1>
+          <p class="lead">
+            <strong>Duck Brain v2</strong> and <strong>Universal DuckMotion</strong> pair a closed-loop four-tier cognitive architecture with a single <code>521 KiB</code> ONNX motor foundation for the Pollen Robotics Microduck biped. Real 50 Hz BAM M6 physics, zero per-clip RL retraining, and 100% zero-shot completion under backlash and push disturbances.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="https://huggingface.co/SilentMrE/microduck-universal-duckmotion" target="_blank" rel="noopener noreferrer">Get ONNX Weights</a>
+            <a class="btn btn-secondary" href="#benchmarks">Inspect Benchmarks</a>
+          </div>
+          <dl class="hero-facts">
+            <div>
+              <dt>Pi-Fast Policy</dt>
+              <dd>521 KiB / 41,099 Hz</dd>
+            </div>
+            <div>
+              <dt>Unseen Zero-Shot</dt>
+              <dd>85 / 85 (100% under push)</dd>
+            </div>
+            <div>
+              <dt>Living Brain Gate</dt>
+              <dd>10 / 10 Pass (8.8 / 10 Critic)</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="stage-column">
+          <div class="stage-frame">
+            <video
+              id="theater-video"
+              controls
+              playsinline
+              preload="metadata"
+              poster="media/poster_living_cognitive.png"
+            >
+              <source id="theater-source" src="media/microduck_living_cognitive_web.mp4" type="video/mp4" />
+              Your browser does not support HTML5 video playback.
+            </video>
+            <div class="stage-caption">
+              <div class="stage-caption-head">
+                <h2 id="theater-title">Living Cognitive Microduck (Duck Brain v2)</h2>
+                <span class="stage-score" id="theater-metric">8.8 / 10 Critic &middot; 10 / 10 Gate</span>
+              </div>
+              <p id="theater-desc">
+                Closed-loop eye-cam tracking, 3-sector 8x8 ToF spatial clearance check, male Kokoro-82M voice, autonomous post-somersault bow, physics-verified ball kick retry, and live Active Policy HUD.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="container">
+        <div class="film-selector" role="tablist" aria-label="Showcase Reels">
+          <button
+            class="film-tab is-active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            data-film="living"
+          >
+            <img src="media/poster_living_cognitive.png" alt="Living Cognitive Microduck thumbnail" loading="eager" />
+            <span class="film-tab-body">
+              <span class="film-tab-title">01. Living Cognitive Brain v2</span>
+              <span class="film-tab-sub">Voice, memory, autonomous bow, live Policy HUD</span>
+            </span>
+          </button>
+
+          <button
+            class="film-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-film="story_pip"
+          >
+            <img src="media/poster_duckmotion_pip.png" alt="Story-Driven DuckMotion PiP thumbnail" loading="lazy" />
+            <span class="film-tab-body">
+              <span class="film-tab-title">02. Story-Driven DuckMotion PiP</span>
+              <span class="film-tab-sub">Human mocap PiP synced to 50 Hz duck physics</span>
+            </span>
+          </button>
+
+          <button
+            class="film-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-film="pixar_v5"
+          >
+            <img src="media/poster_pixar_v5.png" alt="Pixar Expressive v5 RSI thumbnail" loading="lazy" />
+            <span class="film-tab-body">
+              <span class="film-tab-title">03. Pixar Expressive v5 RSI</span>
+              <span class="film-tab-sub">11-round critic loop (3.5 to 8.7 / 10, 0 falls)</span>
+            </span>
+          </button>
+
+          <button
+            class="film-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-film="arena"
+          >
+            <img src="media/poster_arena_grand_slam.png" alt="Pollen Arena 5/5 Grand Slam thumbnail" loading="lazy" />
+            <span class="film-tab-body">
+              <span class="film-tab-title">04. Pollen Arena 5/5 Grand Slam</span>
+              <span class="film-tab-sub">Tug-of-war, sock heist, hill climb, sprints</span>
+            </span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-tinted" id="brain">
+      <div class="container">
+        <div class="section-head">
+          <h2>Duck Brain v2 Architecture</h2>
+          <p class="section-lead">
+            Small autoregressive language models fail inside 50 Hz bipedal control loops due to open-loop token drift, IMU-induced attention resets, and precondition hallucinations. Duck Brain v2 separates stateless language boundaries from deterministic spatial memory, reactive mission arbitration, and real-time motor safety.
+          </p>
+        </div>
+
+        <div class="tiers-grid">
+          <article class="tier-card">
+            <div class="tier-num">Tier 1</div>
+            <h3>Async Echo-Free Speech I/O</h3>
+            <p>
+              Faster-Whisper runs off the PortAudio callback in a background worker thread with a speaker echo-suppression mute gate during Kokoro-82M voice synthesis. Natural-language parsing normalizes Whisper homophones (such as "summer salt" to somersault and "bough" to bow) with zero ongoing KV cache.
+            </p>
+          </article>
+
+          <article class="tier-card">
+            <div class="tier-num">Tier 2</div>
+            <h3>SpatialObjectMemory &amp; 3-Sector ToF</h3>
+            <p>
+              Converts noisy IMU, camera, and 8x8 matrix Time-of-Flight readings into grounded world facts. Schmitt trigger stability hysteresis, 7/10-frame visual debouncing, persistent object coordinates across occlusions, and left/center/right obstacle clearance cones feed Tier 3 cleanly.
+            </p>
+          </article>
+
+          <article class="tier-card">
+            <div class="tier-num">Tier 3</div>
+            <h3>Autonomous Mind &amp; Policy Arbiter</h3>
+            <p>
+              Weighs spoken missions against environmental events. Enforces a spatial precondition guard (repositioning to open space when clearance drops below 1.15 m before acrobatics), triggers a brain-autonomous bow after completing a somersault, verifies kick outcomes with bounded retries, and emits live active policy telemetry.
+            </p>
+          </article>
+
+          <article class="tier-card">
+            <div class="tier-num">Tier 4</div>
+            <h3>50 Hz robotd &amp; Hardware Safety</h3>
+            <p>
+              Core 3 isolated SCHED_FIFO daemon on Raspberry Pi CM4 linked via lock-free POSIX SeqLock. Enforces a 50 Hz near-fall balance arrest above 25 deg tilt, XL330 thermal servo slew clamping, hardware-safe upright boop interaction, and unified 14-DOF and 15-DOF mouth-v1 ONNX execution.
+            </p>
+          </article>
+        </div>
+
+        <div class="visual-pair">
+          <figure class="visual-card">
+            <img src="media/pixar_showcase_split.png" alt="Split-screen showing human reference motion on left and 50 Hz Microduck execution on right" loading="lazy" />
+            <figcaption>
+              <strong>Human Motion, Duck Physics:</strong> Universal DuckMotion v5 adds explicit 2-D foot-contact targets to unlock 76 to 118 mm dynamic lifts on unseen sequences without falling.
+            </figcaption>
+          </figure>
+          <figure class="visual-card">
+            <img src="media/poster_living_cognitive.png" alt="Living Cognitive Microduck showing Eye Cam and Active Policy HUD" loading="lazy" />
+            <figcaption>
+              <strong>Closed-Loop Autonomy:</strong> Live Eye Cam perception, internal thought stream, and Active Policy switcher running in real time over 50 Hz BAM M6 actuator physics.
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <h2>Verified Zero-Shot Benchmarks</h2>
+          <p class="section-lead">
+            Every metric below is loaded directly from our verified 50 Hz BAM M6 evaluation JSON outputs across Bandai-Namco Motion Dataset 1 &amp; 2, Ubisoft LAFAN1, and exptech/g1-moves with 0% source-file overlap.
+          </p>
+        </div>
+
+        <div class="model-strip" id="model-comparison" aria-label="Model comparison summary"></div>
+
+        <div class="explorer-panel">
+          <div class="explorer-toolbar">
+            <div class="toolbar-group">
+              <label for="dataset-mode">Evaluation Bank</label>
+              <select id="dataset-mode">
+                <option value="v3_85">85-Clip Zero-Shot (v3_5k)</option>
+                <option value="v5_top10">Top 10 Lift Audit (v5_expressive)</option>
+              </select>
+            </div>
+            <div class="toolbar-group">
+              <label for="source-filter">Dataset Source</label>
+              <select id="source-filter">
+                <option value="all">All Sources</option>
+                <option value="bandai_namco">Bandai-Namco</option>
+                <option value="g1_moves">G1-Moves</option>
+                <option value="lafan1">Ubisoft LAFAN1</option>
+              </select>
+            </div>
+            <div class="toolbar-group">
+              <label for="sort-select">Sort By</label>
+              <select id="sort-select">
+                <option value="rmse_asc">Lowest RMSE</option>
+                <option value="rmse_desc">Highest RMSE</option>
+                <option value="name_asc">Clip Name (A-Z)</option>
+              </select>
+            </div>
+            <div class="toolbar-group toolbar-search">
+              <label for="search-input">Filter Clips</label>
+              <input id="search-input" type="search" placeholder="Search bow, karate, dance, run..." autocomplete="off" />
+            </div>
+          </div>
+
+          <div class="explorer-summary" id="explorer-summary" aria-live="polite">
+            Loading verified benchmark rows...
+          </div>
+
+          <div class="chart-wrap">
+            <div class="chart-header">
+              <h3 id="chart-title">Per-Clip Tracking RMSE (degrees)</h3>
+              <span class="chart-hint">Hover or tap any bar for clip telemetry</span>
+            </div>
+            <div class="chart-stage" id="rmse-chart-stage">
+              <svg id="rmse-chart" role="img" aria-label="Per-clip RMSE distribution chart"></svg>
+              <div class="chart-tooltip" id="chart-tooltip" hidden></div>
+            </div>
+            <div class="chart-legend" aria-label="Chart source legend">
+              <span><i class="swatch" style="background:#1C7C54"></i>Bandai-Namco</span>
+              <span><i class="swatch" style="background:#2563EB"></i>G1-Moves</span>
+              <span><i class="swatch" style="background:#E89B22"></i>Ubisoft LAFAN1</span>
+              <span><i class="swatch" style="background:#C9382C"></i>Partial / Fall</span>
+            </div>
+          </div>
+
+          <p class="table-scroll-hint">Swipe horizontally to inspect source, completion, and RMSE columns.</p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr id="table-head-row">
+                  <th>Clip ID</th>
+                  <th>Source</th>
+                  <th>Category</th>
+                  <th>Status</th>
+                  <th class="num">Completion</th>
+                  <th class="num">Mean RMSE</th>
+                </tr>
+              </thead>
+              <tbody id="benchmark-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-tinted" id="quickstart">
+      <div class="container">
+        <div class="section-head">
+          <h2>Quick Start</h2>
+          <p class="section-lead">
+            Download the 521 KiB Raspberry Pi CM4 policy directly from Hugging Face or run the full local simulation and Video-to-Duck CLI.
+          </p>
+        </div>
+
+        <div class="code-card">
+          <div class="code-bar">
+            <div class="code-tabs" role="tablist" aria-label="Quick Start Examples">
+              <button class="code-tab is-active" type="button" role="tab" aria-selected="true" data-code="python">Python (Hugging Face)</button>
+              <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="cli">Video-to-Duck CLI</button>
+              <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="brain">Duck Brain v2</button>
+            </div>
+            <button class="copy-btn" type="button" id="copy-code-btn">Copy snippet</button>
+          </div>
+          <pre class="code-pre"><code id="code-block"></code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-meta">
+        <strong>Microduck Robot Brain &amp; Universal DuckMotion</strong>
+        <span>Built by Eric Rolph for the Pollen Robotics Microduck biped. Apache-2.0 License.</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://huggingface.co/SilentMrE/microduck-universal-duckmotion" target="_blank" rel="noopener noreferrer">HF Models</a>
+        <a href="https://github.com/eric-rolph/microduck-robot-brain" target="_blank" rel="noopener noreferrer">GitHub Repo</a>
+        <a href="https://github.com/pollen-robotics/microduck-arena" target="_blank" rel="noopener noreferrer">Pollen Arena</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

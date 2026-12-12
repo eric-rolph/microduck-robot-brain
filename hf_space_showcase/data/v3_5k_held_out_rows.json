@@ -1,0 +1,767 @@
+[
+  {
+    "clip_id": "bn_dataset-1_bow_tired_001",
+    "category": "bn_bow",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 2.54
+  },
+  {
+    "clip_id": "bn_dataset-1_bye_tired_001",
+    "category": "bn_bye",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.22
+  },
+  {
+    "clip_id": "bn_dataset-1_guide_tired_001",
+    "category": "bn_guide",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.79
+  },
+  {
+    "clip_id": "bn_dataset-1_walk-back_tired_001",
+    "category": "bn_walk-back",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.4
+  },
+  {
+    "clip_id": "bn_dataset-1_walk-left_tired_001",
+    "category": "bn_walk-left",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.64
+  },
+  {
+    "clip_id": "bn_dataset-1_walk-right_tired_001",
+    "category": "bn_walk-right",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.59
+  },
+  {
+    "clip_id": "bn_dataset-2_raise-up-both-hands_elderly_035",
+    "category": "bn_raise-up-both-hands",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 0.78
+  },
+  {
+    "clip_id": "bn_dataset-2_raise-up-both-hands_masculine_031",
+    "category": "bn_raise-up-both-hands",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 0.94
+  },
+  {
+    "clip_id": "bn_dataset-2_raise-up-both-hands_youthful_061",
+    "category": "bn_raise-up-both-hands",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.44
+  },
+  {
+    "clip_id": "bn_dataset-2_raise-up-left-hand_elderly_038",
+    "category": "bn_raise-up-left-hand",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 0.76
+  },
+  {
+    "clip_id": "bn_dataset-2_raise-up-left-hand_masculine_027",
+    "category": "bn_raise-up-left-hand",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 0.97
+  },
+  {
+    "clip_id": "bn_dataset-2_raise-up-left-hand_youthful_062",
+    "category": "bn_raise-up-left-hand",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.33
+  },
+  {
+    "clip_id": "bn_dataset-2_raise-up-right-hand_elderly_040",
+    "category": "bn_raise-up-right-hand",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 0.82
+  },
+  {
+    "clip_id": "bn_dataset-2_raise-up-right-hand_masculine_034",
+    "category": "bn_raise-up-right-hand",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 0.94
+  },
+  {
+    "clip_id": "bn_dataset-2_raise-up-right-hand_youthful_058",
+    "category": "bn_raise-up-right-hand",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.17
+  },
+  {
+    "clip_id": "bn_dataset-2_run_exhausted_009",
+    "category": "bn_run",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 11.34
+  },
+  {
+    "clip_id": "bn_dataset-2_run_masculine_033",
+    "category": "bn_run",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 11.04
+  },
+  {
+    "clip_id": "bn_dataset-2_run_youthful_044",
+    "category": "bn_run",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 8.92
+  },
+  {
+    "clip_id": "bn_dataset-2_walk-turn-left_exhausted_006",
+    "category": "bn_walk-turn-left",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.52
+  },
+  {
+    "clip_id": "bn_dataset-2_walk-turn-left_masculine_014",
+    "category": "bn_walk-turn-left",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.77
+  },
+  {
+    "clip_id": "bn_dataset-2_walk-turn-left_youthful_028",
+    "category": "bn_walk-turn-left",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.99
+  },
+  {
+    "clip_id": "bn_dataset-2_walk-turn-right_exhausted_007",
+    "category": "bn_walk-turn-right",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.53
+  },
+  {
+    "clip_id": "bn_dataset-2_walk-turn-right_masculine_017",
+    "category": "bn_walk-turn-right",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.99
+  },
+  {
+    "clip_id": "bn_dataset-2_walk-turn-right_youthful_030",
+    "category": "bn_walk-turn-right",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 6.57
+  },
+  {
+    "clip_id": "bn_dataset-2_walk_elderly_006",
+    "category": "bn_walk",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.99
+  },
+  {
+    "clip_id": "bn_dataset-2_walk_masculine_007",
+    "category": "bn_walk",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 6.63
+  },
+  {
+    "clip_id": "bn_dataset-2_walk_youthful_026",
+    "category": "bn_walk",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.66
+  },
+  {
+    "clip_id": "bn_dataset-2_wave-both-hands_exhausted_010",
+    "category": "bn_wave-both-hands",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.0
+  },
+  {
+    "clip_id": "bn_dataset-2_wave-both-hands_masculine_016",
+    "category": "bn_wave-both-hands",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.4
+  },
+  {
+    "clip_id": "bn_dataset-2_wave-both-hands_youthful_026",
+    "category": "bn_wave-both-hands",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 0.99
+  },
+  {
+    "clip_id": "bn_dataset-2_wave-left-hand_exhausted_006",
+    "category": "bn_wave-left-hand",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 0.86
+  },
+  {
+    "clip_id": "bn_dataset-2_wave-left-hand_masculine_018",
+    "category": "bn_wave-left-hand",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.21
+  },
+  {
+    "clip_id": "bn_dataset-2_wave-left-hand_youthful_029",
+    "category": "bn_wave-left-hand",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.31
+  },
+  {
+    "clip_id": "bn_dataset-2_wave-right-hand_exhausted_008",
+    "category": "bn_wave-right-hand",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.13
+  },
+  {
+    "clip_id": "bn_dataset-2_wave-right-hand_masculine_018",
+    "category": "bn_wave-right-hand",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.07
+  },
+  {
+    "clip_id": "bn_dataset-2_wave-right-hand_youthful_029",
+    "category": "bn_wave-right-hand",
+    "source_set": "bandai_namco",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.31
+  },
+  {
+    "clip_id": "g1_B_SpinKarate_p1",
+    "category": "g1_karate",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 3.75
+  },
+  {
+    "clip_id": "g1_B_SpinKarate_p2",
+    "category": "g1_karate",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 7.59
+  },
+  {
+    "clip_id": "g1_B_SpinKarate_p3",
+    "category": "g1_karate",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 8.68
+  },
+  {
+    "clip_id": "g1_J_Dance12_LushLife_p1",
+    "category": "g1_dance",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 2.62
+  },
+  {
+    "clip_id": "g1_J_Dance12_LushLife_p2",
+    "category": "g1_dance",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.87
+  },
+  {
+    "clip_id": "g1_J_Dance12_LushLife_p3",
+    "category": "g1_dance",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 2.29
+  },
+  {
+    "clip_id": "g1_J_Dance12_LushLife_p4",
+    "category": "g1_dance",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.55
+  },
+  {
+    "clip_id": "g1_J_Dance2_Salsa_p1",
+    "category": "g1_dance",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 3.08
+  },
+  {
+    "clip_id": "g1_J_Dance2_Salsa_p2",
+    "category": "g1_dance",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 3.62
+  },
+  {
+    "clip_id": "g1_J_Dance2_Salsa_p3",
+    "category": "g1_dance",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 3.29
+  },
+  {
+    "clip_id": "g1_J_Dance2_Salsa_p4",
+    "category": "g1_dance",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.89
+  },
+  {
+    "clip_id": "g1_J_ShortDance14_Disco_p1",
+    "category": "g1_dance",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 3.05
+  },
+  {
+    "clip_id": "g1_J_ShortDance14_Disco_p2",
+    "category": "g1_dance",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.08
+  },
+  {
+    "clip_id": "g1_M_Move4_p1",
+    "category": "g1_karate",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.35
+  },
+  {
+    "clip_id": "g1_M_Move4_p2",
+    "category": "g1_karate",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 3.73
+  },
+  {
+    "clip_id": "g1_M_Move4_p3",
+    "category": "g1_karate",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.61
+  },
+  {
+    "clip_id": "g1_M_ShortMove16",
+    "category": "g1_karate",
+    "source_set": "g1_moves",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.66
+  },
+  {
+    "clip_id": "lafan_aiming2_subject5_p01",
+    "category": "lafan_aiming",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.77
+  },
+  {
+    "clip_id": "lafan_aiming2_subject5_p10",
+    "category": "lafan_aiming",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 8.0
+  },
+  {
+    "clip_id": "lafan_aiming2_subject5_p19",
+    "category": "lafan_aiming",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 6.61
+  },
+  {
+    "clip_id": "lafan_aiming2_subject5_p28",
+    "category": "lafan_aiming",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.72
+  },
+  {
+    "clip_id": "lafan_dance2_subject5_p01",
+    "category": "lafan_dance",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.37
+  },
+  {
+    "clip_id": "lafan_dance2_subject5_p10",
+    "category": "lafan_dance",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.95
+  },
+  {
+    "clip_id": "lafan_dance2_subject5_p19",
+    "category": "lafan_dance",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 8.06
+  },
+  {
+    "clip_id": "lafan_dance2_subject5_p28",
+    "category": "lafan_dance",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.55
+  },
+  {
+    "clip_id": "lafan_fallAndGetUp3_subject1_p01",
+    "category": "lafan_fallandgetup",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 3.51
+  },
+  {
+    "clip_id": "lafan_fallAndGetUp3_subject1_p05",
+    "category": "lafan_fallandgetup",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.04
+  },
+  {
+    "clip_id": "lafan_fallAndGetUp3_subject1_p09",
+    "category": "lafan_fallandgetup",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 10.13
+  },
+  {
+    "clip_id": "lafan_fallAndGetUp3_subject1_p13",
+    "category": "lafan_fallandgetup",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.55
+  },
+  {
+    "clip_id": "lafan_ground2_subject3_p01",
+    "category": "lafan_ground",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 3.32
+  },
+  {
+    "clip_id": "lafan_ground2_subject3_p08",
+    "category": "lafan_ground",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 7.56
+  },
+  {
+    "clip_id": "lafan_ground2_subject3_p16",
+    "category": "lafan_ground",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 6.94
+  },
+  {
+    "clip_id": "lafan_ground2_subject3_p24",
+    "category": "lafan_ground",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 6.94
+  },
+  {
+    "clip_id": "lafan_multipleActions1_subject4_p01",
+    "category": "lafan_multipleactions",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 2.66
+  },
+  {
+    "clip_id": "lafan_multipleActions1_subject4_p07",
+    "category": "lafan_multipleactions",
+    "source_set": "lafan1",
+    "completed": false,
+    "fell": true,
+    "completion": 0.9481,
+    "rmse_deg": 8.63
+  },
+  {
+    "clip_id": "lafan_multipleActions1_subject4_p13",
+    "category": "lafan_multipleactions",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 6.85
+  },
+  {
+    "clip_id": "lafan_multipleActions1_subject4_p20",
+    "category": "lafan_multipleactions",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.68
+  },
+  {
+    "clip_id": "lafan_obstacles6_subject5_p01",
+    "category": "lafan_obstacles",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 3.98
+  },
+  {
+    "clip_id": "lafan_obstacles6_subject5_p10",
+    "category": "lafan_obstacles",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 8.67
+  },
+  {
+    "clip_id": "lafan_obstacles6_subject5_p19",
+    "category": "lafan_obstacles",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 5.95
+  },
+  {
+    "clip_id": "lafan_obstacles6_subject5_p28",
+    "category": "lafan_obstacles",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 7.15
+  },
+  {
+    "clip_id": "lafan_run2_subject4_p01",
+    "category": "lafan_run",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.83
+  },
+  {
+    "clip_id": "lafan_run2_subject4_p10",
+    "category": "lafan_run",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 8.44
+  },
+  {
+    "clip_id": "lafan_run2_subject4_p19",
+    "category": "lafan_run",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 7.4
+  },
+  {
+    "clip_id": "lafan_run2_subject4_p28",
+    "category": "lafan_run",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 9.19
+  },
+  {
+    "clip_id": "lafan_walk4_subject1_p01",
+    "category": "lafan_walk",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 1.48
+  },
+  {
+    "clip_id": "lafan_walk4_subject1_p07",
+    "category": "lafan_walk",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.02
+  },
+  {
+    "clip_id": "lafan_walk4_subject1_p14",
+    "category": "lafan_walk",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.09
+  },
+  {
+    "clip_id": "lafan_walk4_subject1_p21",
+    "category": "lafan_walk",
+    "source_set": "lafan1",
+    "completed": true,
+    "fell": false,
+    "completion": 1.0,
+    "rmse_deg": 4.81
+  }
+]

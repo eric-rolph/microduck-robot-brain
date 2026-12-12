@@ -1,8 +1,7 @@
-"""One-command HuggingFace Hub publisher for Microduck Universal DuckMotion models & benchmark bank.
+"""One-command HuggingFace Hub publisher for Microduck Universal DuckMotion models, benchmarks & showcase media.
 
 Usage:
-    export HF_TOKEN=hf_...
-    python hf_release/publish_to_hf.py --repo-id eric-rolph/microduck-universal-duckmotion
+    python hf_release/publish_to_hf.py --repo-id SilentMrE/microduck-universal-duckmotion
 """
 
 from __future__ import annotations
@@ -21,6 +20,10 @@ def main() -> None:
 
     files = [
         (ROOT / "hf_release/README.md", "README.md"),
+        (ROOT / "docs/assets/microduck_hero.gif", "media/microduck_hero.gif"),
+        (ROOT / "docs/assets/living_cognitive_strip.png", "media/living_cognitive_strip.png"),
+        (ROOT / "docs/assets/duckmotion_story_pip_strip.png", "media/duckmotion_story_pip_strip.png"),
+        (ROOT / "docs/assets/pixar_showcase_split.png", "media/pixar_showcase_split.png"),
         (ROOT / "models/universal_duckmotion/v3_5k/universal_duckmotion_v3_5k.onnx", "v3_5k/universal_duckmotion_v3_5k.onnx"),
         (ROOT / "models/universal_duckmotion/v3_5k/v3_5k_summary.json", "v3_5k/v3_5k_summary.json"),
         (ROOT / "models/universal_duckmotion/v3_5k/bank_5k_manifest.json", "v3_5k/bank_5k_manifest.json"),
