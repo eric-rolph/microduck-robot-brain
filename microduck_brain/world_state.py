@@ -5,11 +5,81 @@ to eliminate sensor noise and token flickering.
 """
 
 from __future__ import annotations
+from dataclasses import dataclass
 from collections import deque
 import math
 from typing import Any, Literal, Optional
 
 StateLevel = Literal["LOW", "MEDIUM", "HIGH"]
+
+
+@dataclass
+class RememberedObject:
+    """Short-term egocentric spatial memory entry for an object that left camera FOV."""
+
+    label: str
+    bearing_rad: float
+    range_m: float
+    last_seen_ts: float
+    confidence: float = 1.0
+
+
+class SpatialObjectMemory:
+    """Egocentric short-term spatial memory with yaw integration and exponential confidence decay.
+
+    Prevents instant camera-FOV amnesia: when Microduck turns away from the red ball or a person,
+    it still remembers where they were (updated via IMU gyro yaw integration) until confidence decays.
+    """
+
+    def __init__(self, *, half_life_s: float = 20.0, min_confidence: float = 0.12) -> None:
+        self.half_life_s = max(1.0, float(half_life_s))
+        self.min_confidence = float(min_confidence)
+        self._entries: dict[str, RememberedObject] = {}
+
+    @staticmethod
+    def _wrap(angle: float) -> float:
+        return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+    def observe(self, label: str, bearing_rad: float, range_m: float, now_s: float) -> None:
+        self._entries[label] = RememberedObject(
+            label=label,
+            bearing_rad=self._wrap(float(bearing_rad)),
+            range_m=max(0.05, float(range_m)),
+            last_seen_ts=float(now_s),
+            confidence=1.0,
+        )
+
+    def integrate_yaw_delta(self, dyaw_rad: float) -> None:
+        """Rotate remembered egocentric bearings opposite to Microduck's body yaw rotation."""
+        if abs(dyaw_rad) < 1e-6:
+            return
+        for entry in self._entries.values():
+            entry.bearing_rad = self._wrap(entry.bearing_rad - float(dyaw_rad))
+
+    def get(self, label: str, now_s: float) -> Optional[RememberedObject]:
+        entry = self._entries.get(label)
+        if entry is None:
+            return None
+        age = max(0.0, float(now_s) - entry.last_seen_ts)
+        conf = 0.5 ** (age / self.half_life_s)
+        if conf < self.min_confidence:
+            self._entries.pop(label, None)
+            return None
+        entry.confidence = conf
+        return entry
+
+    def snapshot(self, now_s: float) -> dict[str, dict[str, float]]:
+        out: dict[str, dict[str, float]] = {}
+        for lbl in list(self._entries.keys()):
+            e = self.get(lbl, now_s)
+            if e is not None:
+                out[lbl] = {
+                    "bearing_rad": round(e.bearing_rad, 3),
+                    "range_m": round(e.range_m, 3),
+                    "confidence": round(e.confidence, 3),
+                    "age_s": round(max(0.0, float(now_s) - e.last_seen_ts), 2),
+                }
+        return out
 
 
 class SchmittTrigger:
@@ -159,10 +229,17 @@ class WorldState:
         self.last_heard_utterance: Optional[str] = None
         self.last_heard_ts: float = 0.0
 
-        # Latest 8x8 ToF depth matrix (mm) for live dashboard telemetry
+        # Latest 8x8 ToF depth matrix (mm) + 3-sector clearance for open-space turning & dashboard telemetry
         self.tof_rows: int = 8
         self.tof_cols: int = 8
         self.tof_grid: list[int] = [2000] * 64
+        self.tof_left_clearance_m: float = 2.0
+        self.tof_center_clearance_m: float = 2.0
+        self.tof_right_clearance_m: float = 2.0
+
+        # Egocentric short-term spatial memory (persists ball/person/object bearings across head/body turns!)
+        self.spatial_memory = SpatialObjectMemory(half_life_s=20.0)
+        self._last_world_ts: float = 0.0
 
     def update_orientation(self, roll: float, pitch: float) -> StateLevel:
         """Update stability from roll/pitch deviation."""
@@ -212,13 +289,17 @@ class WorldState:
         bearing_rad: float = 0.0,
         range_m: float = 2.5,
         waving: bool = False,
+        now_s: Optional[float] = None,
     ) -> bool:
-        """Update debounced human presence & waving cue."""
+        """Update debounced human presence & waving cue (and persist in spatial memory)."""
         self.person_visible = self.person_debouncer.update(raw_detected)
+        if now_s is not None:
+            self._last_world_ts = float(now_s)
         if raw_detected:
             self.person_bearing_rad = float(bearing_rad)
             self.person_range_m = float(range_m)
             self.person_waving = bool(waving)
+            self.spatial_memory.observe("person", bearing_rad, range_m, self._last_world_ts)
         elif not self.person_visible:
             self.person_waving = False
         return self.person_visible
@@ -228,12 +309,26 @@ class WorldState:
         label: Optional[str],
         bearing_rad: float = 0.0,
         range_m: float = 2.0,
+        now_s: Optional[float] = None,
     ) -> None:
         """Register or clear a salient novel object spotted by head-camera vision."""
+        if now_s is not None:
+            self._last_world_ts = float(now_s)
         self.novel_object_label = label
         if label is not None:
             self.novel_object_bearing_rad = float(bearing_rad)
             self.novel_object_range_m = float(range_m)
+            self.spatial_memory.observe(label, bearing_rad, range_m, self._last_world_ts)
+
+    def integrate_yaw_delta(self, dyaw_rad: float, now_s: Optional[float] = None) -> None:
+        """Update egocentric spatial object memory as Microduck rotates."""
+        if now_s is not None:
+            self._last_world_ts = float(now_s)
+        self.spatial_memory.integrate_yaw_delta(dyaw_rad)
+
+    def best_open_turn_direction(self) -> float:
+        """Return +1.0 (turn left) or -1.0 (turn right) toward whichever ToF sector has more open room."""
+        return 1.0 if self.tof_left_clearance_m >= self.tof_right_clearance_m else -1.0
 
     def update_heard_audio(
         self,
@@ -297,7 +392,26 @@ class WorldState:
             if valid_depths_m:
                 min_center_dist = min(valid_depths_m)
                 self.forward_clearance_m = min_center_dist
+                self.tof_center_clearance_m = min_center_dist
                 self.update_obstacle_close(min_center_dist < 0.30)
+
+                # Compute left & right ToF sector clearances (middle rows) for intelligent open-space turning!
+                left_m: list[float] = []
+                right_m: list[float] = []
+                mid_r0, mid_r1 = rows // 4, (3 * rows) // 4
+                for r in range(mid_r0, mid_r1):
+                    for c in range(0, cols // 2):
+                        d = distance_mm[r * cols + c]
+                        if d > 10:
+                            left_m.append(d / 1000.0)
+                    for c in range(cols // 2, cols):
+                        d = distance_mm[r * cols + c]
+                        if d > 10:
+                            right_m.append(d / 1000.0)
+                if left_m:
+                    self.tof_left_clearance_m = min(left_m)
+                if right_m:
+                    self.tof_right_clearance_m = min(right_m)
 
                 # Bottom-row cliff check: sudden steep drop (> 0.65m looking downward) indicates table edge/stairs
                 bottom_depths_m = [
@@ -317,13 +431,18 @@ class WorldState:
         bearing_rad: float,
         range_m: float,
         track_id: Optional[int] = None,
+        now_s: Optional[float] = None,
     ) -> None:
-        """Update visual tracking state from vision tracker."""
+        """Update visual tracking state from vision tracker (and update short-term spatial memory)."""
+        if now_s is not None:
+            self._last_world_ts = float(now_s)
         locked = bool(target_locked)
         self.target_locked = locked
         self.visual_bearing_rad = float(bearing_rad)
         self.visual_range_m = float(range_m)
         self.visual_track_id = track_id
+        if locked:
+            self.spatial_memory.observe("red_ball", bearing_rad, range_m, self._last_world_ts)
         self.update_ball_visible(locked)
 
     def to_dict(self) -> dict[str, Any]:
@@ -343,6 +462,10 @@ class WorldState:
             "is_fallen": self.is_fallen,
             "is_limp": self.is_limp,
             "forward_clearance_m": self.forward_clearance_m,
+            "tof_left_clearance_m": round(self.tof_left_clearance_m, 3),
+            "tof_center_clearance_m": round(self.tof_center_clearance_m, 3),
+            "tof_right_clearance_m": round(self.tof_right_clearance_m, 3),
+            "spatial_memory": self.spatial_memory.snapshot(self._last_world_ts),
             "tilt_deg": self.tilt_deg,
             "is_near_fall": self.is_near_fall,
             "target_locked": self.target_locked,

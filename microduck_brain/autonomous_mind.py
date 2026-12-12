@@ -39,23 +39,46 @@ MoodName = Literal[
 HIGH_TORQUE_STEPS: set[str] = {"SOMERSAULT", "KICK_BALL", "SPIN"}
 # Physically non-interruptible steps (wait for upright landing unless E-STOP/FALL fires)
 LATCHED_STEPS: set[str] = {"SOMERSAULT", "KICK_BALL", "BEAK_BOOP", "FALL_RECOVER"}
+# Closed-loop retryable motor steps (re-attempt on verified miss before abandoning)
+RETRYABLE_STEPS: set[str] = {"APPROACH_BALL", "KICK_BALL", "BEAK_BOOP", "FALL_RECOVER"}
+SOMERSAULT_MIN_CLEARANCE_M: float = 1.15
+
+
+def active_policy_for_step(step: "BehaviorStep") -> tuple[str, str]:
+    """Return human-readable `(policy_name, model_subtitle)` for the active 50 Hz ONNX policy."""
+    if step.kind == "SOMERSAULT" or step.kind == "FALL_RECOVER":
+        return ("Somersault RL", "roulade_mouth_v1 · 50 Hz")
+    if step.kind == "KICK_BALL":
+        return ("Ball Kick RL", "ball_kick_left · 50 Hz")
+    if step.kind == "DEEP_BOW":
+        return ("Deep Bow RL", "deep_bow_v2 · 50 Hz")
+    if step.kind == "SPIN":
+        return ("Spin RL", "spin_mouth_v1 · 50 Hz")
+    if step.kind == "DUCKMOTION_MOOD":
+        mood_label = (step.target or "bow").replace("proud_bow", "bow").replace("_", " ").title()
+        return (f"DuckMotion {mood_label}", "universal_v4 · 50 Hz")
+    return ("Locomotion RL", "velocity_mouth_v1 · 50 Hz")
 
 
 @dataclass
 class BehaviorStep:
     """Single executable motor or expressive step inside an Objective."""
 
-    kind: str  # e.g. SCAN_ROOM, PATROL, APPROACH_BALL, BEAK_BOOP, KICK_BALL, SOMERSAULT, DUCKMOTION_MOOD, ...
+    kind: str  # e.g. SCAN_ROOM, PATROL, APPROACH_BALL, BEAK_BOOP, KICK_BALL, REPOSITION_OPEN_SPACE, SOMERSAULT, DUCKMOTION_MOOD
     target: Optional[str] = None
     duration_s: float = 2.5
     voice_cue: Optional[str] = None
     params: dict[str, Any] = field(default_factory=dict)
+    retries: int = 0
+    max_retries: int = 2
 
     def describe(self) -> str:
-        nice_kind = self.kind.lower().replace("_", " ")
+        if self.kind == "REPOSITION_OPEN_SPACE":
+            return "line up on the open floor"
         if self.kind == "DUCKMOTION_MOOD" and self.target:
-            mood_nice = self.target.replace("_", " ")
-            return f"{mood_nice} expression"
+            mood_nice = self.target.replace("proud_bow", "bow").replace("_", " ")
+            return "take a bow" if mood_nice == "bow" else f"{mood_nice} expression"
+        nice_kind = self.kind.lower().replace("_", " ")
         if self.target:
             tgt_nice = self.target.replace("_", " ")
             return f"{nice_kind} with the {tgt_nice}"
@@ -162,6 +185,9 @@ class MindDecision:
     voice_cue: Optional[str]
     thermal_adapted: bool
     priority_board: list[dict[str, Any]]
+    spatial_repositioned: bool = False
+    active_policy_name: str = "Locomotion RL"
+    active_policy_model: str = "velocity_mouth_v1 · 50 Hz"
 
 
 class AutonomousDuckMind:
@@ -295,6 +321,22 @@ class AutonomousDuckMind:
                 self.drives.fatigue = max(0.05, self.drives.fatigue - 0.35)
             elif step and step.kind == "DUCKMOTION_MOOD":
                 self._last_mood_express_ts = t
+            elif step and step.kind == "SOMERSAULT":
+                # Autonomous showmanship: after sticking a somersault (when not already followed by a bow/mood
+                # and when not thermally throttled), Microduck decides on its own to take a bow!
+                has_upcoming_mood = any(s.kind in ("DUCKMOTION_MOOD", "DEEP_BOW") for s in obj.remaining_steps)
+                if (not has_upcoming_mood) and self.drives.fatigue < 0.70:
+                    obj.steps.insert(
+                        obj.step_index + 1,
+                        BehaviorStep(
+                            kind="DUCKMOTION_MOOD",
+                            target="bow",
+                            duration_s=2.4,
+                            voice_cue="coo",
+                            params={"autonomous_showmanship": True, "thought": "Nailed it — time to take a bow!"},
+                        ),
+                    )
+                    self._log_mind_change(t, obj.title, obj.title, "Autonomous showmanship: decided to take a bow after somersault")
 
             obj.step_index += 1
             obj.step_started_ts = t
@@ -308,7 +350,30 @@ class AutonomousDuckMind:
                 })
                 self.active_objective = None
         else:
-            # Failure triggers disappointed reaction / caution bump and moves on cleanly
+            # Closed-loop retry for recoverable motor misses BEFORE abandoning the objective!
+            if step is not None and step.kind in RETRYABLE_STEPS and step.retries < step.max_retries:
+                step.retries += 1
+                self.drives.caution = min(1.0, self.drives.caution + 0.06)
+                if step.kind in ("KICK_BALL", "BEAK_BOOP"):
+                    # Re-approach the ball cleanly at its new physics position before retrying!
+                    if obj.step_index > 0 and obj.steps[obj.step_index - 1].kind == "APPROACH_BALL":
+                        obj.step_index -= 1
+                        obj.steps[obj.step_index].retries = 0
+                    else:
+                        obj.steps.insert(
+                            obj.step_index,
+                            BehaviorStep(kind="APPROACH_BALL", target=step.target or "red_ball", duration_s=3.2, voice_cue="inquire"),
+                        )
+                obj.step_started_ts = t
+                self._log_mind_change(
+                    t,
+                    obj.title,
+                    obj.title,
+                    f"Closed-loop retry {step.retries}/{step.max_retries} after {step.kind} miss ({detail or 'unverified'})",
+                )
+                return
+
+            # Exhausted retries or non-retryable failure -> record disappointment and move on cleanly
             self.drives.satisfaction = max(0.0, self.drives.satisfaction - 0.18)
             self.drives.caution = min(1.0, self.drives.caution + 0.15)
             self._log_mind_change(
@@ -490,7 +555,8 @@ class AutonomousDuckMind:
                 base_priority=64.0,
                 reason=f"Red ball entered vision at {world.visual_range_m:.2f}m",
                 created_ts=now_s,
-                resumable=False,
+                resumable=True,
+                expires_at_ts=now_s + 45.0,
                 dedup_key="percept_ball",
             ))
 
@@ -685,8 +751,14 @@ class AutonomousDuckMind:
             prev_title = prev.title if prev is not None else "IDLE"
             prev_score = self.score_objective(prev, world, is_active=True) if prev is not None else 0.0
 
-            # If preempting a resumable verbal mission (e.g., for obstacle avoidance), keep it queued to resume!
-            if prev is not None and prev.resumable and prev.source == "VERBAL_COMMAND" and not prev.completed and not prev.cancelled:
+            # Preserve interrupted resumable verbal OR salient perceptual missions in working memory!
+            if (
+                prev is not None
+                and prev.resumable
+                and prev.source in ("VERBAL_COMMAND", "PERCEPTION_EVENT")
+                and not prev.completed
+                and not prev.cancelled
+            ):
                 if prev not in self.mission_queue:
                     self.mission_queue.insert(0, prev)
 
@@ -713,6 +785,7 @@ class AutonomousDuckMind:
 
         # Thermal / low-battery safe adaptation of high-torque steps
         thermal_adapted = False
+        spatial_repositioned = False
         exec_step = step
         if step.kind in HIGH_TORQUE_STEPS and (world.is_thermal_warn or world.battery_percent < 20.0):
             thermal_adapted = True
@@ -723,10 +796,38 @@ class AutonomousDuckMind:
                 voice_cue="chirp",
                 params={"adapted_from": step.kind, "reason": "thermal_or_battery_guard"},
             )
+        elif (
+            step.kind == "SOMERSAULT"
+            and world.forward_clearance_m < SOMERSAULT_MIN_CLEARANCE_M
+            and not step.params.get("spatial_checked", False)
+        ):
+            # REAL SPATIAL PRECONDITION GUARD: never somersault into a wall, obstacle, or tight ledge!
+            turn_dir = world.best_open_turn_direction()
+            step.params["spatial_checked"] = True
+            reposition_step = BehaviorStep(
+                kind="REPOSITION_OPEN_SPACE",
+                duration_s=2.0,
+                voice_cue="inquire",
+                params={
+                    "turn_dir": turn_dir,
+                    "clearance_before_m": round(world.forward_clearance_m, 2),
+                    "min_clearance_m": SOMERSAULT_MIN_CLEARANCE_M,
+                },
+            )
+            self.active_objective.steps.insert(self.active_objective.step_index, reposition_step)
+            exec_step = reposition_step
+            spatial_repositioned = True
+            self._log_mind_change(
+                now_s,
+                self.active_objective.title,
+                self.active_objective.title,
+                f"Spatial guard: clearance {world.forward_clearance_m:.2f}m < {SOMERSAULT_MIN_CLEARANCE_M:.2f}m -> repositioning to open floor first",
+            )
 
-        if switched and exec_step.voice_cue:
+        if (switched or spatial_repositioned) and exec_step.voice_cue:
             voice_cue = exec_step.voice_cue
 
+        pol_name, pol_model = active_policy_for_step(exec_step)
         return MindDecision(
             active_objective=self.active_objective,
             active_step=exec_step,
@@ -736,6 +837,9 @@ class AutonomousDuckMind:
             voice_cue=voice_cue,
             thermal_adapted=thermal_adapted,
             priority_board=list(self.last_priority_board),
+            spatial_repositioned=spatial_repositioned,
+            active_policy_name=pol_name,
+            active_policy_model=pol_model,
         )
 
     # ------------------------------------------------------------------

@@ -48,15 +48,24 @@ class VerbalParseResult:
 _STOP_RE = re.compile(r"\b(emergency stop|e-?stop|stop|freeze|halt|abort)\b", re.I)
 _RESUME_RE = re.compile(r"\b(resume|carry on|keep going|continue|unfreeze|wake up)\b", re.I)
 _CANCEL_RE = re.compile(
-    r"\b(cancel(?:\s+that)?|never\s*mind|forget\s+(?:it|that)|change\s+of\s+plans?|instead|scratch\s+that)\b",
+    r"\b(cancel(?:\s+that)?|never\s*mind|forget\s+(?:it|that|the\s+\w+)|drop\s+(?:it|that|the\s+\w+)|"
+    r"change\s+of\s+plans?|instead|scratch\s+that)\b",
     re.I,
 )
 _STATUS_RE = re.compile(
-    r"\b(what\s+are\s+you\s+doing|what'?s\s+next|what\s+(?:will|do)\s+you\s+(?:want\s+to\s+)?do\s+next|"
-    r"status|how\s+are\s+you|how'?s\s+your\s+battery|why\s+did\s+you|what\s+is\s+your\s+plan)\b",
+    r"\b(what\s+are\s+you\s+(?:doing|up\s+to|thinking)|what'?s\s+next|"
+    r"what\s+(?:will|do)\s+you\s+(?:want\s+to\s+)?do\s+next|"
+    r"status|how\s+are\s+you|how'?s\s+(?:your\s+battery|it\s+going)|why\s+did\s+you|what\s+is\s+your\s+plan)\b",
     re.I,
 )
 _URGENT_RE = re.compile(r"\b(now|immediately|urgent|hurry|quick|right\s+now|asap)\b", re.I)
+
+
+def _normalize_asr_homophones(text: str) -> str:
+    """Fix common offline Whisper homophones (e.g., 'summer salt' -> 'somersault')."""
+    out = re.sub(r"\bsummer\s+salts?\b", "somersault", text, flags=re.I)
+    out = re.sub(r"\bsummersaults?\b", "somersault", out, flags=re.I)
+    return out
 
 
 def _clause_to_steps(clause: str) -> list[BehaviorStep]:
@@ -77,8 +86,8 @@ def _clause_to_steps(clause: str) -> list[BehaviorStep]:
     if re.search(r"\b(tired|exhausted|sleepy|weary)\b", c) and not re.search(r"\b(rest|sit|sleep)\b", c):
         steps.append(BehaviorStep(kind="DUCKMOTION_MOOD", target="tired", duration_s=2.6, voice_cue="sigh"))
         return steps
-    if re.search(r"\b(proud\s+bow|royal\s+bow)\b", c):
-        steps.append(BehaviorStep(kind="DUCKMOTION_MOOD", target="proud_bow", duration_s=2.6, voice_cue="coo"))
+    if re.search(r"\b(proud\s+bow|royal\s+bow|take\s+a\s+bow)\b", c):
+        steps.append(BehaviorStep(kind="DUCKMOTION_MOOD", target="bow", duration_s=2.6, voice_cue="coo"))
         return steps
     if re.search(r"\b(proud\s+strut|strut\s+proudly|be\s+proud|act\s+proud|swagger)\b", c):
         steps.append(BehaviorStep(kind="DUCKMOTION_MOOD", target="proud_strut", duration_s=2.6, voice_cue="chirp"))
@@ -203,8 +212,8 @@ class VerbalMissionProcessor:
 
     def parse_utterance(self, text: str) -> VerbalParseResult:
         """Parse any spoken command, multi-step mission, mind-change, or status question."""
-        raw = text.strip()
-        cleaned = re.sub(r"^(?:hey\s+|ok(?:ay)?\s+|yo\s+)?micro\s*-?\s*duck[,:\s!]*", "", raw, flags=re.I).strip()
+        raw = _normalize_asr_homophones(text.strip())
+        cleaned = re.sub(r"^(?:hey\s+|ok(?:ay)?\s+|yo\s+)?(?:micro\s*-?\s*duck|buddy)[,:\s!]*", "", raw, flags=re.I).strip()
         if not cleaned:
             return VerbalParseResult(raw_text=raw, kind="CHAT_ACK", reply_text="Quack! I'm listening.", duck_voice_cue="greet")
 
@@ -217,8 +226,8 @@ class VerbalMissionProcessor:
                 duck_voice_cue="alert",
             )
 
-        # 2. Introspective status / reasoning query ("What are you doing? What's next?")
-        if _STATUS_RE.search(cleaned) and not _CANCEL_RE.search(cleaned):
+        # 2. Introspective status / reasoning query ("What are you doing / up to? What's next?")
+        if _STATUS_RE.search(cleaned) and not _CANCEL_RE.search(cleaned) and not _clause_to_steps(cleaned):
             return VerbalParseResult(
                 raw_text=raw,
                 kind="STATUS_QUERY",
@@ -234,14 +243,18 @@ class VerbalMissionProcessor:
                 duck_voice_cue="chirp",
             )
 
-        # 4. Cancellation / replacement prefix ("Never mind, instead do X then Y")
+        # 4. Cancellation / replacement prefix ("Never mind, forget the ball, instead do X then Y")
         has_cancel = bool(_CANCEL_RE.search(cleaned))
         mission_body = _CANCEL_RE.sub("", cleaned).strip(" ,.!?")
 
         # Split compound multi-step utterances into ordered clauses
         clauses = [
             seg.strip(" ,.!?")
-            for seg in re.split(r"\b(?:and\s+then|then|after\s+that|followed\s+by)\b|[,;]", mission_body, flags=re.I)
+            for seg in re.split(
+                r"\b(?:and\s+then|then|after\s+that|followed\s+by)\b|[,;!]|\band\b(?=\s+(?:take|do|show|give|bow|kick|spin|rest|patrol|greet|act|strut))",
+                mission_body,
+                flags=re.I,
+            )
             if seg.strip(" ,.!?")
         ]
         all_steps: list[BehaviorStep] = []
@@ -360,8 +373,20 @@ class LiveAudioInteractionBus:
         self.silence_hang_s = silence_hang_s
         self.max_utterance_s = max_utterance_s
         self._incoming: queue.Queue[str] = queue.Queue()
+        # Dedicated async PCM queue so Whisper ASR NEVER blocks PortAudio's real-time callback!
+        self._pcm_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=4)
+        # Echo-suppression mute window so Microduck's own speaker chirps don't trigger VAD!
+        self._mute_until_mono: float = 0.0
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        self._asr_thread: Optional[threading.Thread] = None
+
+    def suppress_mic_for(self, duration_s: float) -> None:
+        """Mute VAD capture during self-vocalization to prevent speaker->mic echo loops."""
+        self._mute_until_mono = max(self._mute_until_mono, time.monotonic() + max(0.0, float(duration_s)))
+
+    def is_mic_suppressed(self) -> bool:
+        return time.monotonic() < self._mute_until_mono
 
     def push_text(self, text: str) -> None:
         """Inject a verbal utterance directly into the non-blocking queue."""
@@ -395,6 +420,8 @@ class LiveAudioInteractionBus:
             return False
 
         self._running = True
+        self._asr_thread = threading.Thread(target=self._asr_worker_loop, daemon=True)
+        self._asr_thread.start()
         self._thread = threading.Thread(target=self._mic_loop, daemon=True)
         self._thread.start()
         return True
@@ -403,7 +430,24 @@ class LiveAudioInteractionBus:
         self._running = False
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.0)
+        if self._asr_thread is not None and self._asr_thread.is_alive():
+            self._asr_thread.join(timeout=1.0)
         self._thread = None
+        self._asr_thread = None
+
+    def _asr_worker_loop(self) -> None:
+        """Background ASR worker decoupled from the real-time PortAudio callback thread."""
+        while self._running:
+            try:
+                clip = self._pcm_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                txt = self.processor.transcribe_pcm(clip, sample_rate=self.sample_rate)
+                if txt:
+                    self._incoming.put(txt)
+            except Exception:
+                pass
 
     def _mic_loop(self) -> None:
         import sounddevice as sd
@@ -417,6 +461,8 @@ class LiveAudioInteractionBus:
 
         def _cb(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
             nonlocal in_speech, silence_s, speech_s, speech_buf
+            if self.is_mic_suppressed():
+                return
             mono = indata[:, 0].copy().astype(np.float32)
             rms = float(np.sqrt(np.mean(mono * mono)))
             if rms >= self.vad_rms_threshold:
@@ -436,10 +482,8 @@ class LiveAudioInteractionBus:
                 silence_s = 0.0
                 speech_s = 0.0
                 try:
-                    txt = self.processor.transcribe_pcm(clip, sample_rate=self.sample_rate)
-                    if txt:
-                        self._incoming.put(txt)
-                except Exception:
+                    self._pcm_queue.put_nowait(clip)
+                except queue.Full:
                     pass
 
         with sd.InputStream(samplerate=self.sample_rate, channels=1, blocksize=block_n, dtype="float32", callback=_cb):
@@ -447,8 +491,10 @@ class LiveAudioInteractionBus:
                 time.sleep(0.05)
 
     def play_duck_chirp_async(self, cue_name: str) -> None:
-        """Play a procedural duck vocalization over the speaker without blocking the control loop."""
+        """Play a procedural duck vocalization over the speaker with mic echo-suppression."""
         pcm = self.processor.synthesize_duck_chirp(cue_name)
+        dur_s = len(pcm) / float(max(1, synth.SR))
+        self.suppress_mic_for(dur_s + 0.18)
 
         def _play() -> None:
             try:
