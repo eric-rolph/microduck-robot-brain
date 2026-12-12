@@ -33,8 +33,9 @@ events.out.tfevents.*
 !models/universal_duckmotion/**/*.onnx
 !microduck_brain/sim/mjcf/assets/**
 
-# Raw third-party mocap downloads & heavy LLM adapter weights
+# Raw third-party mocap downloads, local TTS voice packs & heavy LLM adapter weights
 data/raw_mocap/
+data/tts/
 models/colab_distilled/**/lora_adapter/
 models/colab_distilled/**/adapter/
 models/colab_distilled/robotics_lora/

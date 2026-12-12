@@ -1,0 +1,23 @@
+{
+  "project": "microduck-cognitive-brain-living-showcase-rsi",
+  "immutable": [
+    "autonomous_mind_rsi/immutable_gate.py"
+  ],
+  "mutable": [
+    "microduck_brain/cognitive_brain.py",
+    "scripts/render_living_cognitive_showcase_1080p.py"
+  ],
+  "ship_criteria": {
+    "quantitative_gate": "PASS",
+    "critic_score_min": 8.8,
+    "zero_falls": true,
+    "stayed_on_mat": true,
+    "max_obstacle_stall_s": 2.5,
+    "min_boop_ball_travel_cm": 20.0,
+    "spatial_reposition_before_somersault": true,
+    "min_toppled_blocks": 3,
+    "max_hud_area_frac": 0.12,
+    "used_robot_tts": false
+  },
+  "max_files_per_round": 2
+}
