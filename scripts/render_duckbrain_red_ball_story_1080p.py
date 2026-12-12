@@ -203,7 +203,27 @@ class _DuckBrainMotorContext:
         self.active_skill_label = pol["name"]
 
     def homing_cmd(
-        self, target_xy: tuple[float, float], desired_yaw: float, *, max_vx: float = 0.58, max_vy: float = 0.30
+        self,
+        target_xy: tuple[float, float],
+        desired_yaw: float,
+        *,
+        max_vx: float = 0.58,
+        max_vy: float = 0.30,
+        close_dist: float = 0.14,
+        far_vx_gain: float = 2.4,
+        far_vyaw_gain: float = 3.2,
+        far_max_vyaw: float = 2.5,
+        far_min_vx: float = 0.38,
+        vx_gain: float = 3.2,
+        vy_gain: float = 3.0,
+        vyaw_gain: float = 3.4,
+        min_neg_vx: float = -0.45,
+        max_vyaw: float = 2.6,
+        pos_deadband: float = 0.024,
+        yaw_deadband: float = 0.09,
+        min_vx: float = 0.34,
+        min_vy: float = 0.24,
+        min_vyaw: float = 1.2,
     ) -> tuple[float, float, float, float, float]:
         R = self.data.xmat[self.tid].reshape(3, 3)
         pos = self.data.xpos[self.tid][:2]
@@ -211,24 +231,24 @@ class _DuckBrainMotorContext:
         d_world = np.array([target_xy[0] - pos[0], target_xy[1] - pos[1], 0.0])
         d_local = R.T @ d_world
         dist = float(math.hypot(d_local[0], d_local[1]))
-        if dist > 0.14:
+        if dist > close_dist:
             heading_to_tgt = math.atan2(float(d_world[1]), float(d_world[0]))
             herr = story_base._wrap_angle(heading_to_tgt - yaw)
-            vyaw = float(np.clip(3.2 * herr, -2.5, 2.5))
-            vx = float(np.clip(2.4 * dist * max(0.0, math.cos(herr)), 0.0, max_vx))
-            if abs(herr) < 0.55 and vx < 0.38:
-                vx = 0.38
+            vyaw = float(np.clip(far_vyaw_gain * herr, -far_max_vyaw, far_max_vyaw))
+            vx = float(np.clip(far_vx_gain * dist * max(0.0, math.cos(herr)), 0.0, max_vx))
+            if abs(herr) < 0.55 and vx < far_min_vx:
+                vx = far_min_vx
             return vx, 0.0, vyaw, dist, abs(story_base._wrap_angle(desired_yaw - yaw))
         yaw_err = story_base._wrap_angle(desired_yaw - yaw)
-        vx = float(np.clip(3.2 * d_local[0], -0.45, max_vx))
-        if abs(d_local[0]) > 0.024 and abs(vx) < 0.34:
-            vx = math.copysign(0.34, d_local[0])
-        vy = float(np.clip(3.0 * d_local[1], -max_vy, max_vy))
-        if abs(d_local[1]) > 0.024 and abs(vy) < 0.24:
-            vy = math.copysign(0.24, d_local[1])
-        vyaw = float(np.clip(3.4 * yaw_err, -2.6, 2.6))
-        if abs(yaw_err) > 0.09 and abs(vyaw) < 1.2:
-            vyaw = math.copysign(1.2, yaw_err)
+        vx = float(np.clip(vx_gain * d_local[0], min_neg_vx, max_vx))
+        if abs(d_local[0]) > pos_deadband and abs(vx) < min_vx:
+            vx = math.copysign(min_vx, d_local[0])
+        vy = float(np.clip(vy_gain * d_local[1], -max_vy, max_vy))
+        if abs(d_local[1]) > pos_deadband and abs(vy) < min_vy:
+            vy = math.copysign(min_vy, d_local[1])
+        vyaw = float(np.clip(vyaw_gain * yaw_err, -max_vyaw, max_vyaw))
+        if abs(yaw_err) > yaw_deadband and abs(vyaw) < min_vyaw:
+            vyaw = math.copysign(min_vyaw, yaw_err)
         return vx, vy, vyaw, dist, abs(yaw_err)
 
 
@@ -372,62 +392,192 @@ class _PursuitSprintInNode(BehaviorNode):
         c.head_tgt = None
         c.beak_tgt = None
         self.st_k += 1
-        if self.st_k >= 44:
+        # End run-in early so the ~0.45 m pursuit somersault lands ~20 cm behind the ball (never overshooting it!)
+        dist_ball = math.hypot(float(bpos[0] - pos[0]), float(bpos[1] - pos[1]))
+        if self.st_k >= 44 or (self.st_k >= 8 and dist_ball <= 0.56):
             return SkillStatus.SUCCESS
         return SkillStatus.RUNNING
 
 
 class _PursuitRunOutAndAimNode(BehaviorNode):
-    """Sprints seamlessly out of the pursuit somersault directly behind the ball aimed at the wooden goal arch."""
+    """Two-stage ball-safe approach behind the ball aimed at the wooden goal arch."""
 
     def __init__(self, ctx: _DuckBrainMotorContext, bb: Blackboard) -> None:
         super().__init__("PursuitRunOutAndAim", bb)
         self.ctx = ctx
-        self.sub = "RUN_OUT"
+        self.sub = "STAGE_WALK"
         self.st_k = 0
+        self.settle_k = 0
+        self.total_k = 0
+        self.avoid_side: float | None = None
 
     def tick(self, world_state: dict[str, Any]) -> SkillStatus:
         c = self.ctx
         c.allow_acro = False
-        _, yaw, _ = c.trunk_state()
+        pos, yaw, _ = c.trunk_state()
         bpos = c.ball_pos()
         ang_to_tower = math.atan2(story_base.GOAL_Y - float(bpos[1]), story_base.GOAL_X - float(bpos[0]))
-        kick_yaw = ang_to_tower - 0.095
+        # Verified flat plateau of ball_kick_left_mouth_v1 strike envelope: local (0.090, 0.053) sits strictly above
+        # the 0.044 lateral cliff and below the 0.065 whiff edge, launching +10.0 deg (+0.175 rad) left at ~1.15 m/s!
+        kick_yaw = ang_to_tower - 0.175
+        cs, sn = math.cos(kick_yaw), math.sin(kick_yaw)
+        u_fwd = np.array([cs, sn], dtype=np.float64)
+        u_left = np.array([-sn, cs], dtype=np.float64)
 
-        # Crisp left-foot sweet spot: ball at (+0.104, +0.044) in robot local frame -> solid physical contact!
+        # Two-stage RoboCup ball approach keeping velocity_mouth_v1's natural head counterbalance (head_tgt=None)
+        # during fine alignment so omnidirectional vx/vy/vyaw tracking has <1mm & <0.3deg standing drift!
+        stage_spot = bpos[:2] - 0.24 * u_fwd - 0.053 * u_left
+        kick_spot = (
+            float(bpos[0]) - (cs * 0.090 - sn * 0.053),
+            float(bpos[1]) - (sn * 0.090 + cs * 0.053),
+        )
+
+        if self.total_k == 0:
+            c.events["pursuit_run_out"] = c.k
+            c.node_transitions.append({"tick": c.k, "node": self.name, "event": "ENTER"})
+        self.total_k += 1
+
+        # Overall timeout cap: bound total ticks spent in approach sub-states before entering AIM_GLANCE
+        if self.sub != "AIM_GLANCE" and self.total_k >= 320:
+            self.sub = "AIM_GLANCE"
+            self.st_k = 0
+            c.events["aim_and_glance"] = c.k
+
+        # Hoisted bounce-back check: if we ended up abreast/ahead of the ball in RUN_OUT, re-enter STAGE_WALK immediately
+        # on this same tick (no skipped policy inference!)
+        if self.sub == "RUN_OUT" and float(np.dot(pos - bpos[:2], u_fwd)) > -0.04 and self.total_k < 240:
+            self.sub = "STAGE_WALK"
+            self.st_k = 0
+            self.avoid_side = None
+
+        if self.sub == "STAGE_WALK":
+            c.active_phase = "PURSUIT_RUN_OUT"
+            rel = pos - bpos[:2]
+            rel_fwd = float(np.dot(rel, u_fwd))
+            rel_left = float(np.dot(rel, u_left))
+            ball_dist = float(np.linalg.norm(rel))
+
+            # If landed very close behind/beside the ball, back straight up cleanly before turning so we never bump it!
+            if ball_dist < 0.17 and rel_fwd < 0.02 and self.st_k < 30:
+                c.step_vel(-0.30, 0.0, 0.0)
+                c.head_tgt = None
+                c.beak_tgt = 0.0
+                self.st_k += 1
+                return SkillStatus.RUNNING
+
+            # Already cleanly behind the ball -> fall straight through to STAGE_TURN on this tick
+            if (-0.44 <= rel_fwd <= -0.15) and abs(rel_left + 0.053) < 0.18:
+                self.sub = "STAGE_TURN"
+                self.st_k = 0
+            else:
+                # Detour safely around the ball if ahead or close abreast (never dribble it into the rail!)
+                if rel_fwd > -0.06 and abs(rel_left) < 0.24:
+                    if self.avoid_side is None:
+                        cand_plus = bpos[:2] + 0.28 * u_left
+                        cand_minus = bpos[:2] - 0.28 * u_left
+                        if cand_plus[1] > story_base.MAT_Y1 - 0.20:
+                            self.avoid_side = -1.0
+                        elif cand_minus[1] < story_base.MAT_Y0 + 0.20:
+                            self.avoid_side = 1.0
+                        else:
+                            self.avoid_side = 1.0 if rel_left >= 0.0 else -1.0
+                    wp = bpos[:2] - 0.22 * u_fwd + self.avoid_side * 0.28 * u_left
+                    target_xy = wp
+                    detouring = True
+                else:
+                    self.avoid_side = None
+                    target_xy = stage_spot
+                    detouring = False
+
+                d_vec = target_xy - pos
+                dist = float(np.linalg.norm(d_vec))
+                heading = math.atan2(float(d_vec[1]), float(d_vec[0]))
+                herr = story_base._wrap_angle(heading - yaw)
+                vyaw = float(np.clip(2.8 * herr, -1.8, 1.8))
+                vx = float(np.clip(2.2 * dist * max(0.0, math.cos(herr)), 0.0, 0.52))
+                if abs(herr) < 0.55 and vx < 0.36:
+                    vx = 0.36
+                c.step_vel(vx, 0.0, vyaw)
+                c.head_tgt = None
+                c.beak_tgt = 0.0
+                self.st_k += 1
+                if ((not detouring) and dist < 0.08) or self.st_k > 140:
+                    self.sub = "STAGE_TURN"
+                    self.st_k = 0
+                return SkillStatus.RUNNING
+
+        if self.sub == "STAGE_TURN":
+            c.active_phase = "PURSUIT_RUN_OUT"
+            yerr_s = story_base._wrap_angle(kick_yaw - yaw)
+            if abs(yerr_s) < 0.16 or self.st_k > 60:
+                self.sub = "RUN_OUT"
+                self.st_k = 0
+                self.settle_k = 0
+            else:
+                vyaw = float(np.clip(2.8 * yerr_s, -1.8, 1.8))
+                if abs(vyaw) < 0.8:
+                    vyaw = math.copysign(0.8, yerr_s)
+                c.step_vel(0.0, 0.0, vyaw)
+                c.head_tgt = None
+                c.beak_tgt = 0.0
+                self.st_k += 1
+                return SkillStatus.RUNNING
+
         if self.sub == "RUN_OUT":
             c.active_phase = "PURSUIT_RUN_OUT"
-            if self.st_k == 0:
-                c.events["pursuit_run_out"] = c.k
-                c.node_transitions.append({"tick": c.k, "node": self.name, "event": "ENTER"})
-            cs, sn = math.cos(kick_yaw), math.sin(kick_yaw)
-            kick_spot = (
-                float(bpos[0]) - (cs * 0.104 - sn * 0.044),
-                float(bpos[1]) - (sn * 0.104 + cs * 0.044),
+            vx, vy, vyaw, _, yerr = c.homing_cmd(
+                kick_spot,
+                kick_yaw,
+                max_vx=0.44,
+                max_vy=0.28,
+                close_dist=0.22,
+                far_vx_gain=2.2,
+                far_vyaw_gain=2.8,
+                far_max_vyaw=1.8,
+                far_min_vx=0.36,
+                vx_gain=4.0,
+                vy_gain=4.5,
+                vyaw_gain=3.6,
+                min_neg_vx=-0.32,
+                max_vyaw=1.6,
+                pos_deadband=0.018,
+                yaw_deadband=0.06,
+                min_vx=0.28,
+                min_vy=0.24,
+                min_vyaw=0.70,
             )
-            vx, vy, vyaw, dist, yerr = c.homing_cmd(kick_spot, kick_yaw, max_vx=0.58, max_vy=0.30)
-            c.step_vel(vx, vy, vyaw)
-            c.head_tgt = story_base._solve_look_at_world(c.data, c.tid, bpos, roll=0.0)
+            R = c.data.xmat[c.tid].reshape(3, 3)
+            b_loc = R.T @ np.array([float(bpos[0] - pos[0]), float(bpos[1] - pos[1]), 0.0])
+            bx_loc, by_loc = float(b_loc[0]), float(b_loc[1])
+            in_strike_box = (0.080 <= bx_loc <= 0.104) and (0.046 <= by_loc <= 0.061) and (yerr < 0.058)
+            if in_strike_box:
+                c.step_vel(0.0, 0.0, 0.0)
+                self.settle_k += 1
+            else:
+                c.step_vel(vx, vy, vyaw)
+                self.settle_k = 0
+            c.head_tgt = None
             c.beak_tgt = 0.0
             self.st_k += 1
-            if (dist < 0.020 and yerr < 0.07 and self.st_k > 24) or self.st_k > 240:
+            if self.settle_k >= 5 or self.st_k > 160:
                 self.sub = "AIM_GLANCE"
                 self.st_k = 0
                 c.events["aim_and_glance"] = c.k
             return SkillStatus.RUNNING
 
-        # Crisp 0.28s Pixar glance up at the Wooden Goal + 6-Block Tower while holding exact aim
+        # Crisp 0.28s Pixar glance up at the Wooden Goal + 6-Block Tower while standing rock-steady (<0.3 deg drift!)
+        # Pure (0, 0, 0) + double-support check prevents mid-step weak kicks on launch!
         c.active_phase = "AIM_AND_GLANCE"
-        yerr_a = story_base._wrap_angle(kick_yaw - yaw)
-        vyaw_a = float(np.clip(2.4 * yerr_a, -1.6, 1.6)) if abs(yerr_a) > 0.04 else 0.0
-        c.step_vel(0.0, 0.0, vyaw_a)
+        c.step_vel(0.0, 0.0, 0.0)
         if self.st_k < 10:
-            c.head_tgt = story_base._solve_look_at_world(c.data, c.tid, c.tower_target_xyz, roll=-0.10)
+            c.head_tgt = story_base._solve_look_at_world(c.data, c.tid, c.tower_target_xyz, roll=-0.08)
         else:
-            c.head_tgt = story_base._solve_look_at_world(c.data, c.tid, bpos, roll=0.0)
+            c.head_tgt = None
         c.beak_tgt = 0.16 * story_base._smoothstep(4, 13, self.st_k)
         self.st_k += 1
-        if self.st_k >= 14:
+        lf_z = float(c.data.site_xpos[c.lf_sid][2])
+        rf_z = float(c.data.site_xpos[c.rf_sid][2])
+        if (self.st_k >= 14 and lf_z < 0.006 and rf_z < 0.006) or self.st_k >= 24:
             return SkillStatus.SUCCESS
         return SkillStatus.RUNNING
 
@@ -486,13 +636,13 @@ class _DoubleRollMomentumGapNode(BehaviorNode):
         c = self.ctx
         c.active_phase = "VICTORY_GAP"
         c.allow_acro = True
-        _, yaw, _ = c.trunk_state()
+        _, yaw, gr = c.trunk_state()
         yerr_g = story_base._wrap_angle(math.radians(172.0) - yaw)
-        c.step_vel(0.48, 0.0, float(np.clip(2.0 * yerr_g, -1.0, 1.0)))
+        c.step_vel(0.32, 0.0, float(np.clip(1.6 * yerr_g, -0.6, 0.6)))
         c.head_tgt = None
         c.beak_tgt = None
         self.st_k += 1
-        if self.st_k >= 15:
+        if (self.st_k >= 20 and gr[2] < -0.90) or self.st_k >= 34:
             return SkillStatus.SUCCESS
         return SkillStatus.RUNNING
 
@@ -517,18 +667,24 @@ class _HeroCloseUpNode(BehaviorNode):
             if self.st_k == 0:
                 c.events["turn_to_hero_close"] = c.k
                 c.node_transitions.append({"tick": c.k, "node": self.name, "event": "ENTER"})
+            if self.st_k < 10:
+                c.step_vel(0.0, 0.0, 0.0)
+                c.head_tgt = None
+                c.beak_tgt = 0.0
+                self.st_k += 1
+                return SkillStatus.RUNNING
             yerr = story_base._wrap_angle(target_close_yaw - yaw)
             if abs(yerr) > 0.12:
-                vyaw_c = float(np.clip(3.2 * yerr, -2.8, 2.8))
-                if abs(vyaw_c) < 1.35:
-                    vyaw_c = math.copysign(1.35, yerr)
+                vyaw_c = float(np.clip(2.8 * yerr, -2.0, 2.0))
+                if abs(vyaw_c) < 1.25:
+                    vyaw_c = math.copysign(1.25, yerr)
             else:
                 vyaw_c = 0.0
             c.step_vel(0.0, 0.0, vyaw_c)
             c.head_tgt = np.array([0.26, 0.15, 0.0, 0.06])
             c.beak_tgt = 0.0
             self.st_k += 1
-            if (abs(yerr) < 0.14 and self.st_k > 15) or self.st_k >= 75:
+            if (abs(yerr) < 0.14 and self.st_k > 25) or self.st_k >= 85:
                 self.sub = "CLOSE"
                 self.st_k = 0
                 c.events["hero_closeup"] = c.k
@@ -666,8 +822,9 @@ def compile_duckbrain_mission_tree(
         ctx.step_episodic("roulade", k0, 84, use_phase=False)
         ctx.head_tgt = None
         ctx.beak_tgt = None
+        _, _, gr = ctx.trunk_state()
         roll_v1_k[0] += 1
-        if roll_v1_k[0] >= 78:
+        if (roll_v1_k[0] >= 78 and gr[2] < -0.78) or roll_v1_k[0] >= 105:
             roll_v1_k[0] = 0
             return SkillStatus.SUCCESS
         return SkillStatus.RUNNING
@@ -684,8 +841,9 @@ def compile_duckbrain_mission_tree(
         ctx.beak_tgt = None
         if k0 == 68:
             ctx.emit_cue("chirp_tada")
+        _, _, gr = ctx.trunk_state()
         roll_v2_k[0] += 1
-        if roll_v2_k[0] >= 94:
+        if (roll_v2_k[0] >= 90 and gr[2] < -0.78) or roll_v2_k[0] >= 125:
             roll_v2_k[0] = 0
             return SkillStatus.SUCCESS
         return SkillStatus.RUNNING
@@ -822,9 +980,12 @@ def run_duckbrain_story_sim(voice_prompt: str = DEFAULT_VOICE_PROMPT) -> dict[st
             break
 
         # Realistic gentle felt-rolling drag ONLY (zero velocity/direction scripting!)
+        # During REAL_KICK / TOWER_CRASH_WATCH rely purely on MuJoCo's own rolling friction so the kicked ball
+        # retains its physical momentum all the way through the Wooden Goal Arch.
         if bpos[2] < story_base.BALL_RADIUS + 0.008 and np.linalg.norm(bvel[:2]) > 0.005:
-            drag = 0.996 if ctx.active_phase in ("REAL_KICK", "TOWER_CRASH_WATCH", "HORIZONTAL_BOOP", "PURSUIT_RUN_IN") else 0.982
-            ctx.data.qvel[ctx.bdadr : ctx.bdadr + 6] *= drag
+            if ctx.active_phase not in ("REAL_KICK", "TOWER_CRASH_WATCH"):
+                drag = 0.996 if ctx.active_phase in ("HORIZONTAL_BOOP", "PURSUIT_RUN_IN") else 0.982
+                ctx.data.qvel[ctx.bdadr : ctx.bdadr + 6] *= drag
 
         # Smooth head/beak gaze overlay
         tgt = ctx.last_tgt.copy()

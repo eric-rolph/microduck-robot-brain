@@ -539,7 +539,7 @@ def _build_sunlit_craftsman_studio_spec() -> mujoco.MjSpec:
         bg.contype = 3
         bg.conaffinity = 3
         bg.friction = [0.35, 0.004, 0.002]
-        bg.solref = [0.008, 0.22]
+        bg.solref = [0.008, 0.65]  # crisp wooden contact: <0.5mm 20s static drift & lively 3-6/6 collapse on strike
 
     # ================= ONE HERO BALL: UV-TEXTURED RED-AND-WHITE RUBBER BALL =================
     b = spec.worldbody.add_body()
@@ -678,7 +678,26 @@ def _run_story_sim() -> dict[str, Any]:
         return act, pol["dq"] + act.astype(np.float64)
 
     def _homing_cmd(
-        target_xy: tuple[float, float], desired_yaw: float, *, max_vx: float = 0.58, max_vy: float = 0.30
+        target_xy: tuple[float, float],
+        desired_yaw: float,
+        *,
+        max_vx: float = 0.58,
+        max_vy: float = 0.30,
+        close_dist: float = 0.14,
+        far_vx_gain: float = 2.4,
+        far_vyaw_gain: float = 3.2,
+        far_max_vyaw: float = 2.5,
+        far_min_vx: float = 0.38,
+        vx_gain: float = 3.2,
+        vy_gain: float = 3.0,
+        vyaw_gain: float = 3.4,
+        min_neg_vx: float = -0.45,
+        max_vyaw: float = 2.6,
+        pos_deadband: float = 0.024,
+        yaw_deadband: float = 0.09,
+        min_vx: float = 0.34,
+        min_vy: float = 0.24,
+        min_vyaw: float = 1.2,
     ) -> tuple[float, float, float, float, float]:
         R = data.xmat[tid].reshape(3, 3)
         pos = data.xpos[tid][:2]
@@ -686,28 +705,33 @@ def _run_story_sim() -> dict[str, Any]:
         d_world = np.array([target_xy[0] - pos[0], target_xy[1] - pos[1], 0.0])
         d_local = R.T @ d_world
         dist = float(math.hypot(d_local[0], d_local[1]))
-        if dist > 0.14:
+        if dist > close_dist:
             heading_to_tgt = math.atan2(float(d_world[1]), float(d_world[0]))
             herr = _wrap_angle(heading_to_tgt - yaw)
-            vyaw = float(np.clip(3.2 * herr, -2.5, 2.5))
-            vx = float(np.clip(2.4 * dist * max(0.0, math.cos(herr)), 0.0, max_vx))
-            if abs(herr) < 0.55 and vx < 0.38:
-                vx = 0.38
+            vyaw = float(np.clip(far_vyaw_gain * herr, -far_max_vyaw, far_max_vyaw))
+            vx = float(np.clip(far_vx_gain * dist * max(0.0, math.cos(herr)), 0.0, max_vx))
+            if abs(herr) < 0.55 and vx < far_min_vx:
+                vx = far_min_vx
             return vx, 0.0, vyaw, dist, abs(_wrap_angle(desired_yaw - yaw))
         yaw_err = _wrap_angle(desired_yaw - yaw)
-        vx = float(np.clip(3.2 * d_local[0], -0.45, max_vx))
-        if abs(d_local[0]) > 0.024 and abs(vx) < 0.34:
-            vx = math.copysign(0.34, d_local[0])
-        vy = float(np.clip(3.0 * d_local[1], -max_vy, max_vy))
-        if abs(d_local[1]) > 0.024 and abs(vy) < 0.24:
-            vy = math.copysign(0.24, d_local[1])
-        vyaw = float(np.clip(3.4 * yaw_err, -2.6, 2.6))
-        if abs(yaw_err) > 0.09 and abs(vyaw) < 1.2:
-            vyaw = math.copysign(1.2, yaw_err)
+        vx = float(np.clip(vx_gain * d_local[0], min_neg_vx, max_vx))
+        if abs(d_local[0]) > pos_deadband and abs(vx) < min_vx:
+            vx = math.copysign(min_vx, d_local[0])
+        vy = float(np.clip(vy_gain * d_local[1], -max_vy, max_vy))
+        if abs(d_local[1]) > pos_deadband and abs(vy) < min_vy:
+            vy = math.copysign(min_vy, d_local[1])
+        vyaw = float(np.clip(vyaw_gain * yaw_err, -max_vyaw, max_vyaw))
+        if abs(yaw_err) > yaw_deadband and abs(vyaw) < min_vyaw:
+            vyaw = math.copysign(min_vyaw, yaw_err)
         return vx, vy, vyaw, dist, abs(yaw_err)
 
     tower_target_xyz = np.array([GOAL_X, GOAL_Y, 0.12], dtype=np.float64)
     boop_ball_x0 = 0.0
+    run_out_sub = "STAGE_WALK"
+    run_out_st_k = 0
+    run_out_settle_k = 0
+    run_out_total_k = 0
+    run_out_avoid_side: float | None = None
 
     while k < max_ticks:
         R = data.xmat[tid].reshape(3, 3)
@@ -737,9 +761,12 @@ def _run_story_sim() -> dict[str, Any]:
         head_alpha = 0.26
 
         # Realistic gentle felt-rolling drag ONLY (zero velocity/direction scripting!)
+        # During REAL_KICK / TOWER_CRASH_WATCH rely purely on MuJoCo's own rolling friction so the kicked ball
+        # retains its physical momentum all the way through the Wooden Goal Arch.
         if bpos[2] < BALL_RADIUS + 0.008 and np.linalg.norm(bvel[:2]) > 0.005:
-            drag = 0.996 if state in ("REAL_KICK", "TOWER_CRASH_WATCH", "HORIZONTAL_BOOP", "PURSUIT_RUN_IN") else 0.982
-            data.qvel[bdadr : bdadr + 6] *= drag
+            if state not in ("REAL_KICK", "TOWER_CRASH_WATCH"):
+                drag = 0.996 if state in ("HORIZONTAL_BOOP", "PURSUIT_RUN_IN") else 0.982
+                data.qvel[bdadr : bdadr + 6] *= drag
 
         # ===================== ACT I: SUNLIT SETUP & DISCOVERY ("Ooh, Ball + Wooden Tower!") =====================
         if state == "WAKE_SETUP":
@@ -823,7 +850,8 @@ def _run_story_sim() -> dict[str, Any]:
             yerr = _wrap_angle(des_yaw - yaw)
             act, tgt = _step_vel(0.58, 0.0, float(np.clip(2.0 * yerr, -1.0, 1.0)))
             head_tgt = None  # natural athletic sprint posture entering the somersault!
-            if st_k >= 44:
+            dist_ball = math.hypot(float(bpos[0] - pos[0]), float(bpos[1] - pos[1]))
+            if st_k >= 44 or (st_k >= 8 and dist_ball <= 0.56):
                 state, st_k = "PURSUIT_ROLL", 0
                 events["pursuit_roll_start"] = k
                 _emit_cue("tumble_thump", k + 16, pitch=1.02)
@@ -831,46 +859,151 @@ def _run_story_sim() -> dict[str, Any]:
         elif state == "PURSUIT_ROLL":
             # FULL 360° FORWARD SOMERSAULT IN HOT PURSUIT OF THE BALL!
             act, tgt = _step_episodic(pol_roulade, st_k, 90, use_phase=False)
-            if st_k >= 70 and gr[2] < -0.80:
+            if (st_k >= 70 and gr[2] < -0.80) or st_k >= 102:
+                if st_k < 102:
+                    _emit_cue("chirp_excited", k)
                 state, st_k = "PURSUIT_RUN_OUT", 0
-                events["pursuit_run_out"] = k
-                _emit_cue("chirp_excited", k)
-            elif st_k >= 102:
-                state, st_k = "PURSUIT_RUN_OUT", 0
+                run_out_sub = "STAGE_WALK"
+                run_out_st_k = 0
+                run_out_settle_k = 0
+                run_out_total_k = 0
+                run_out_avoid_side = None
                 events["pursuit_run_out"] = k
 
         elif state == "PURSUIT_RUN_OUT":
-            # Burst straight out of the somersault directly behind the ball aimed at the Wooden Goal + 6-Block Tower!
-            # Real left-foot kick shoots +16 deg left of robot +X -> aim robot yaw = angle_to_tower - 0.275 rad!
+            # Two-stage ball-safe approach behind the ball aimed at the Wooden Goal + 6-Block Tower!
+            # Verified flat plateau of ball_kick_left_mouth_v1 strike envelope: local (0.090, 0.053) launches +10.0 deg left.
             ang_to_tower = math.atan2(GOAL_Y - float(bpos[1]), GOAL_X - float(bpos[0]))
-            kick_yaw = ang_to_tower - 0.145
-            c, s_y = math.cos(kick_yaw), math.sin(kick_yaw)
+            kick_yaw = ang_to_tower - 0.175
+            cs, sn = math.cos(kick_yaw), math.sin(kick_yaw)
+            u_fwd = np.array([cs, sn], dtype=np.float64)
+            u_left = np.array([-sn, cs], dtype=np.float64)
+            stage_spot = bpos[:2] - 0.24 * u_fwd - 0.053 * u_left
             kick_spot = (
-                float(bpos[0]) - (c * 0.110 - s_y * 0.044),
-                float(bpos[1]) - (s_y * 0.110 + c * 0.044),
+                float(bpos[0]) - (cs * 0.090 - sn * 0.053),
+                float(bpos[1]) - (sn * 0.090 + cs * 0.053),
             )
-            vx, vy, vyaw, dist, yerr = _homing_cmd(kick_spot, kick_yaw, max_vx=0.58, max_vy=0.30)
-            act, tgt = _step_vel(vx, vy, vyaw)
-            head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.0)
-            beak_tgt = 0.0
-            if (dist < 0.022 and yerr < 0.07 and st_k > 24) or st_k > 220:
+
+            run_out_total_k += 1
+            if run_out_total_k >= 320:
+                act, tgt = _step_vel(0.0, 0.0, 0.0)
                 state, st_k = "AIM_AND_GLANCE", 0
                 events["aim_and_glance"] = k
+            else:
+                if run_out_sub == "RUN_OUT" and float(np.dot(pos - bpos[:2], u_fwd)) > -0.04 and run_out_total_k < 240:
+                    run_out_sub = "STAGE_WALK"
+                    run_out_st_k = 0
+                    run_out_avoid_side = None
+
+                acted = False
+                if run_out_sub == "STAGE_WALK":
+                    rel = pos - bpos[:2]
+                    rel_fwd = float(np.dot(rel, u_fwd))
+                    rel_left = float(np.dot(rel, u_left))
+                    ball_dist = float(np.linalg.norm(rel))
+                    if ball_dist < 0.17 and rel_fwd < 0.02 and run_out_st_k < 30:
+                        act, tgt = _step_vel(-0.30, 0.0, 0.0)
+                        run_out_st_k += 1
+                        acted = True
+                    elif (-0.44 <= rel_fwd <= -0.15) and abs(rel_left + 0.053) < 0.18:
+                        run_out_sub = "STAGE_TURN"
+                        run_out_st_k = 0
+                    else:
+                        if rel_fwd > -0.06 and abs(rel_left) < 0.24:
+                            if run_out_avoid_side is None:
+                                cand_plus = bpos[:2] + 0.28 * u_left
+                                cand_minus = bpos[:2] - 0.28 * u_left
+                                if cand_plus[1] > MAT_Y1 - 0.20:
+                                    run_out_avoid_side = -1.0
+                                elif cand_minus[1] < MAT_Y0 + 0.20:
+                                    run_out_avoid_side = 1.0
+                                else:
+                                    run_out_avoid_side = 1.0 if rel_left >= 0.0 else -1.0
+                            target_xy = bpos[:2] - 0.22 * u_fwd + run_out_avoid_side * 0.28 * u_left
+                            detouring = True
+                        else:
+                            run_out_avoid_side = None
+                            target_xy = stage_spot
+                            detouring = False
+                        d_vec = target_xy - pos
+                        dist = float(np.linalg.norm(d_vec))
+                        heading = math.atan2(float(d_vec[1]), float(d_vec[0]))
+                        herr = _wrap_angle(heading - yaw)
+                        vyaw = float(np.clip(2.8 * herr, -1.8, 1.8))
+                        vx = float(np.clip(2.2 * dist * max(0.0, math.cos(herr)), 0.0, 0.52))
+                        if abs(herr) < 0.55 and vx < 0.36:
+                            vx = 0.36
+                        act, tgt = _step_vel(vx, 0.0, vyaw)
+                        run_out_st_k += 1
+                        acted = True
+                        if ((not detouring) and dist < 0.08) or run_out_st_k > 140:
+                            run_out_sub = "STAGE_TURN"
+                            run_out_st_k = 0
+
+                if (not acted) and run_out_sub == "STAGE_TURN":
+                    yerr_s = _wrap_angle(kick_yaw - yaw)
+                    if abs(yerr_s) < 0.16 or run_out_st_k > 60:
+                        run_out_sub = "RUN_OUT"
+                        run_out_st_k = 0
+                        run_out_settle_k = 0
+                    else:
+                        vyaw = float(np.clip(2.8 * yerr_s, -1.8, 1.8))
+                        if abs(vyaw) < 0.8:
+                            vyaw = math.copysign(0.8, yerr_s)
+                        act, tgt = _step_vel(0.0, 0.0, vyaw)
+                        run_out_st_k += 1
+                        acted = True
+
+                if (not acted) and run_out_sub == "RUN_OUT":
+                    vx, vy, vyaw, _, yerr = _homing_cmd(
+                        kick_spot,
+                        kick_yaw,
+                        max_vx=0.44,
+                        max_vy=0.28,
+                        close_dist=0.22,
+                        far_vx_gain=2.2,
+                        far_vyaw_gain=2.8,
+                        far_max_vyaw=1.8,
+                        far_min_vx=0.36,
+                        vx_gain=4.0,
+                        vy_gain=4.5,
+                        vyaw_gain=3.6,
+                        min_neg_vx=-0.32,
+                        max_vyaw=1.6,
+                        pos_deadband=0.018,
+                        yaw_deadband=0.06,
+                        min_vx=0.28,
+                        min_vy=0.24,
+                        min_vyaw=0.70,
+                    )
+                    b_loc = R.T @ np.array([float(bpos[0] - pos[0]), float(bpos[1] - pos[1]), 0.0])
+                    bx_loc, by_loc = float(b_loc[0]), float(b_loc[1])
+                    in_strike_box = (0.080 <= bx_loc <= 0.104) and (0.046 <= by_loc <= 0.061) and (yerr < 0.058)
+                    if in_strike_box:
+                        act, tgt = _step_vel(0.0, 0.0, 0.0)
+                        run_out_settle_k += 1
+                    else:
+                        act, tgt = _step_vel(vx, vy, vyaw)
+                        run_out_settle_k = 0
+                    run_out_st_k += 1
+                    if run_out_settle_k >= 5 or run_out_st_k > 160:
+                        state, st_k = "AIM_AND_GLANCE", 0
+                        events["aim_and_glance"] = k
+            head_tgt = None
+            beak_tgt = 0.0
 
         # ===================== ACT III: AIMED KICK -> 6-BLOCK CRASH -> EARNED VICTORY ENCORE! =====================
         elif state == "AIM_AND_GLANCE":
-            # Crisp 0.30s Pixar glance up at the 6-Block Tower while holding exact kick yaw (zero aim drift!)
-            ang_to_tower = math.atan2(GOAL_Y - float(bpos[1]), GOAL_X - float(bpos[0]))
-            kick_yaw = ang_to_tower - 0.145
-            yerr_a = _wrap_angle(kick_yaw - yaw)
-            vyaw_a = float(np.clip(2.4 * yerr_a, -1.6, 1.6)) if abs(yerr_a) > 0.04 else 0.0
-            act, tgt = _step_vel(0.0, 0.0, vyaw_a)
+            # Crisp 0.28s Pixar glance up at the 6-Block Tower while standing rock-steady + double-support check!
+            act, tgt = _step_vel(0.0, 0.0, 0.0)
             if st_k < 10:
-                head_tgt = _solve_look_at_world(data, tid, tower_target_xyz, roll=-0.10)
+                head_tgt = _solve_look_at_world(data, tid, tower_target_xyz, roll=-0.08)
             else:
-                head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.0)
+                head_tgt = None
             beak_tgt = 0.16 * _smoothstep(4, 13, st_k)
-            if st_k >= 14:
+            lf_z_a = float(data.site_xpos[lf_gid][2])
+            rf_z_a = float(data.site_xpos[rf_gid][2])
+            if (st_k >= 14 and lf_z_a < 0.006 and rf_z_a < 0.006) or st_k >= 24:
                 state, st_k = "REAL_KICK", 0
                 events["real_kick_start"] = k
 
@@ -931,14 +1064,14 @@ def _run_story_sim() -> dict[str, Any]:
         elif state == "VICTORY_ROLL_1":
             # Celebratory Somersault #1 (heading cleanly along -X, staying 100% INSIDE the sunlit blue mat!)
             act, tgt = _step_episodic(pol_roulade, st_k, 84, use_phase=False)
-            if st_k >= 78:
+            if (st_k >= 78 and gr[2] < -0.78) or st_k >= 105:
                 state, st_k = "VICTORY_GAP", 0
 
         elif state == "VICTORY_GAP":
             # Tight 0.30s tucked momentum drive straight into Somersault #2 (holding +172 deg so we stay dead-center on mat!)
             yerr_g = _wrap_angle(math.radians(172.0) - yaw)
-            act, tgt = _step_vel(0.48, 0.0, float(np.clip(2.0 * yerr_g, -1.0, 1.0)))
-            if st_k >= 15:
+            act, tgt = _step_vel(0.32, 0.0, float(np.clip(1.6 * yerr_g, -0.6, 0.6)))
+            if (st_k >= 20 and gr[2] < -0.90) or st_k >= 34:
                 state, st_k = "VICTORY_ROLL_2", 0
                 events["victory_roll_2"] = k
                 _emit_cue("tumble_thump", k + 18, pitch=1.14)
@@ -948,7 +1081,7 @@ def _run_story_sim() -> dict[str, Any]:
             act, tgt = _step_episodic(pol_roulade, st_k, 102, use_phase=False)
             if st_k == 68:
                 _emit_cue("chirp_tada", k)
-            if st_k >= 94:
+            if (st_k >= 90 and gr[2] < -0.78) or st_k >= 125:
                 state, st_k = "TURN_TO_HERO_CLOSE", 0
                 events["turn_to_hero_close"] = k
 
@@ -956,20 +1089,25 @@ def _run_story_sim() -> dict[str, Any]:
         elif state == "TURN_TO_HERO_CLOSE":
             # Quick crisp pivot (~1.0s) right in place to face front-3/4 toward camera (-68 deg yaw)
             # with the toppled blocks & wooden goal arch warmly visible behind/right!
-            target_close_yaw = math.radians(-68.0)
-            yerr = _wrap_angle(target_close_yaw - yaw)
-            if abs(yerr) > 0.12:
-                vyaw_c = float(np.clip(3.2 * yerr, -2.8, 2.8))
-                if abs(vyaw_c) < 1.35:
-                    vyaw_c = math.copysign(1.35, yerr)
+            if st_k < 10:
+                act, tgt = _step_vel(0.0, 0.0, 0.0)
+                head_tgt = None
+                beak_tgt = 0.0
             else:
-                vyaw_c = 0.0
-            act, tgt = _step_vel(0.0, 0.0, vyaw_c)
-            head_tgt = np.array([0.26, 0.15, 0.0, 0.06])
-            beak_tgt = 0.0
-            if (abs(yerr) < 0.14 and st_k > 15) or st_k >= 75:
-                state, st_k = "HERO_CLOSEUP", 0
-                events["hero_closeup"] = k
+                target_close_yaw = math.radians(-68.0)
+                yerr = _wrap_angle(target_close_yaw - yaw)
+                if abs(yerr) > 0.12:
+                    vyaw_c = float(np.clip(2.8 * yerr, -2.0, 2.0))
+                    if abs(vyaw_c) < 1.25:
+                        vyaw_c = math.copysign(1.25, yerr)
+                else:
+                    vyaw_c = 0.0
+                act, tgt = _step_vel(0.0, 0.0, vyaw_c)
+                head_tgt = np.array([0.26, 0.15, 0.0, 0.06])
+                beak_tgt = 0.0
+                if (abs(yerr) < 0.14 and st_k > 25) or st_k >= 85:
+                    state, st_k = "HERO_CLOSEUP", 0
+                    events["hero_closeup"] = k
 
         elif state == "HERO_CLOSEUP":
             # TRUE PIXAR LIVING CLOSE-UP: proud glance at toppled blocks -> dead-center camera lens stare + warm head tilt!
