@@ -114,7 +114,7 @@ def test_verbal_processor_introspection_cancellation_and_audio_bus() -> None:
     assert r2.reply_text is not None
     assert "shy" in r2.reply_text.lower()
     assert "somersault" in r2.reply_text.lower()
-    assert "86%" in r2.reply_text
+    assert "86 percent" in r2.reply_text.lower()
 
     # Verbal cancellation & emergency stop / resume
     r3 = proc.apply_to_mind("Never mind, cancel that.", mind, ws, now_s=1.0)
@@ -141,3 +141,15 @@ def test_50hz_mujoco_autonomous_life_demo_e2e() -> None:
     assert len(summary["reply_history"]) == 3
     final_obj = summary["final_mental_state"]["current_objective"]
     assert final_obj is not None and "Safe Power-Down" in final_obj["title"]
+
+
+def test_autonomous_mind_showcase_rollout_physics_and_thermal_guard() -> None:
+    """Verify the 1080p showcase rollout stays on mat, adapts to warm servos, and handles all 4 verbal turns."""
+    from scripts.render_autonomous_mind_showcase_1080p import simulate_autonomous_mind_showcase
+
+    sim = simulate_autonomous_mind_showcase(use_real_asr=False)
+    assert sim["fell"] is False
+    assert sim["stayed_on_mat"] is True
+    assert sim["inversions"] >= 1
+    assert sim["thermal_adapted_seen"] is True
+    assert len(sim["reply_history"]) == 4

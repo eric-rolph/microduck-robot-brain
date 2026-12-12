@@ -88,7 +88,7 @@ def _clause_to_steps(clause: str) -> list[BehaviorStep]:
         return steps
 
     # 2. Acrobatics & Ball Interactions
-    if re.search(r"\b(somersault|roulade|flip|tumble|forward\s+roll)\b", c):
+    if re.search(r"\b(somersault|summersault|summer\s+salt|roulade|flip|tumble|forward\s+roll)\b", c):
         steps.append(BehaviorStep(kind="SOMERSAULT", duration_s=2.2, voice_cue="wheee"))
         return steps
     if re.search(r"\b(kick\b|shoot|score|smash\s+(?:the\s+)?tower)\b", c):
@@ -309,6 +309,10 @@ class VerbalMissionProcessor:
         elif parsed.kind == "STATUS_QUERY":
             parsed.reply_text = mind.answer_status_query(text, world)
         elif parsed.kind == "MISSION" and parsed.objective is not None:
+            if world.is_thermal_warn and any(s.kind in ("SOMERSAULT", "KICK_BALL", "SPIN") for s in parsed.objective.steps):
+                parsed.reply_text = (
+                    f"My servos are warm at {world.servo_max_temp_c:.0f}C, so I'm adapting that to a gentle bow instead of overheating."
+                )
             mind.inject_objective(
                 parsed.objective,
                 cancel_existing_verbal=parsed.cancel_existing_verbal,

@@ -52,9 +52,14 @@ class BehaviorStep:
     params: dict[str, Any] = field(default_factory=dict)
 
     def describe(self) -> str:
+        nice_kind = self.kind.lower().replace("_", " ")
+        if self.kind == "DUCKMOTION_MOOD" and self.target:
+            mood_nice = self.target.replace("_", " ")
+            return f"{mood_nice} expression"
         if self.target:
-            return f"{self.kind.lower().replace('_', ' ')} ({self.target})"
-        return self.kind.lower().replace("_", " ")
+            tgt_nice = self.target.replace("_", " ")
+            return f"{nice_kind} with the {tgt_nice}"
+        return nice_kind
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -787,27 +792,25 @@ class AutonomousDuckMind:
         parts: list[str] = []
         # Always clear on what it's currently doing
         if snap["current_objective"] is not None:
-            parts.append(
-                f"Right now I am doing {snap['current_activity']} because {snap['reason_for_current'].lower()}."
-            )
+            parts.append(f"Right now I'm doing {snap['current_activity']}.")
         else:
-            parts.append("Right now I am standing ready and observing my surroundings.")
+            parts.append("Right now I'm standing ready and watching the room.")
 
         # What it will do or wants to do next
         if snap["remaining_steps_in_current"]:
-            parts.append(f"Next in this plan I will {', then '.join(snap['remaining_steps_in_current'])}.")
+            parts.append(f"Next I will {', then '.join(snap['remaining_steps_in_current'])}.")
         elif snap["queued_verbal_missions"]:
-            parts.append(f"After this, I have your queued mission: {snap['queued_verbal_missions'][0]}.")
+            parts.append(f"After this I'll start {snap['queued_verbal_missions'][0]}.")
         elif snap["planned_next_candidates"]:
             top_next = snap["planned_next_candidates"][0]
-            parts.append(f"Next, I want to {top_next['title'].lower()} ({top_next['reason'].lower()}).")
+            parts.append(f"Next I want to {top_next['title'].lower()}.")
 
         # Health / feeling details if asked or noteworthy
         if any(w in low for w in ("feel", "mood", "battery", "health", "temp", "tired", "status", "how are")):
             mood_s = f"I'm feeling {snap['mood'].lower()}"
             if "survival" in snap:
                 sv = snap["survival"]
-                mood_s += f", battery is at {sv['battery_percent']:.0f}% ({sv['battery_volts']:.2f}V), and peak servo temp is {sv['servo_max_temp_c']:.0f}C"
+                mood_s += f", battery is at {sv['battery_percent']:.0f} percent, and servos are {sv['servo_max_temp_c']:.0f} degrees"
             parts.append(mood_s + ".")
 
         if any(w in low for w in ("why", "change", "mind")) and snap["recent_mind_changes"]:

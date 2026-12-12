@@ -24,6 +24,7 @@ def synthesize_human_command(
     text: str,
     output_path: str | Path,
     voice_name: str = "Microsoft Zira Desktop",
+    rate: int = 0,
 ) -> Path:
     """Synthesize human speech command to a WAV file.
 
@@ -40,7 +41,7 @@ def synthesize_human_command(
             f"Add-Type -AssemblyName System.Speech; "
             f"$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
             f"try {{ $s.SelectVoice('{voice_name}') }} catch {{ }}; "
-            f"$s.Rate = 0; "
+            f"$s.Rate = {int(rate)}; "
             f"$s.SetOutputToWaveFile('{str(out)}'); "
             f"$s.Speak('{escaped_text}'); "
             f"$s.Dispose()"

@@ -299,9 +299,10 @@ class AutonomousMicroduckRuntime:
         if step.kind in ("STOP", "SAFE_SLEEP"):
             act, tgt = self._step_velocity(obs, 0.0, 0.0, 0.0)
             if step.kind == "SAFE_SLEEP":
-                # Gentle low resting posture with relaxed head tuck
-                tgt[5] = 0.20
-                tgt[6] = 0.55
+                # Gentle sleepy head-droop & slow breathing posture (rock-solid upright balance)
+                breath = 0.03 * math.sin(self._step_ticks * 0.06)
+                tgt[5] = 0.14 + breath
+                tgt[6] = 0.72 - breath
         elif step.kind == "REST_CROUCH":
             act, tgt = self._step_velocity(obs, 0.0, 0.0, 0.0)
             tgt[5] = 0.24 + 0.04 * math.sin(self._step_ticks * 0.08)
@@ -335,12 +336,18 @@ class AutonomousMicroduckRuntime:
             step_done = self._step_ticks >= max_step_ticks
         elif step.kind == "APPROACH_BALL":
             if self.world.ball_visible:
-                dist = max(0.0, self.world.visual_range_m - 0.17)
+                dist = max(0.0, self.world.visual_range_m - 0.174)
                 bearing = self.world.visual_bearing_rad
-                vx = float(np.clip(1.6 * dist * max(0.0, math.cos(bearing)), 0.0, 0.48))
-                vyaw = float(np.clip(2.4 * bearing, -2.0, 2.0))
+                vx = float(np.clip(2.0 * dist * max(0.0, math.cos(bearing)), 0.0, 0.50))
+                if dist > 0.035 and abs(bearing) < 0.45 and vx < 0.34:
+                    vx = 0.34
+                vyaw = float(np.clip(2.8 * bearing, -2.2, 2.2))
                 act, tgt = self._step_velocity(obs, vx, 0.0, vyaw)
-                if self.world.visual_range_m <= 0.22 and abs(bearing) < 0.22 and self._step_ticks > 15:
+                # Look eagerly down toward the red ball while approaching
+                tgt[5] = 0.34
+                tgt[6] = 0.62
+                tgt[7] = float(np.clip(0.8 * bearing, -0.45, 0.45))
+                if self.world.visual_range_m <= 0.195 and abs(bearing) < 0.16 and self._step_ticks > 15:
                     step_done = True
             else:
                 act, tgt = self._step_velocity(obs, 0.0, 0.0, 0.9)
