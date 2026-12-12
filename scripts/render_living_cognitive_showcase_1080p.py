@@ -155,11 +155,17 @@ def _synthesize_expressive_human_voice(
     ssml_fallback: str,
     out_wav: Path,
     *,
-    kokoro_voice: str = "af_heart",
-    speed: float = 1.06,
-    sapi_voice: str = "Microsoft Zira Desktop",
+    ipa_phonemes: Optional[str] = None,
+    kokoro_voice: str = "am_liam",
+    speed: float = 1.03,
+    sapi_voice: str = "Microsoft David Desktop",
 ) -> Path:
-    """Synthesize warm, studio-natural human speech via local Kokoro-82M ONNX (graceful SAPI fallback)."""
+    """Synthesize warm, studio-natural male human speech via local Kokoro-82M ONNX (graceful SAPI fallback).
+
+    When `ipa_phonemes` is supplied, passes exact American English IPA (`is_phonemes=True`) so
+    homographs like "bow" (/baʊ/ bend at the waist, not /boʊ/ gift ribbon) and "somersault"
+    (/sˈʌmɚsˌɔːlt/) are pronounced accurately every time.
+    """
     global _KOKORO_INSTANCE
     out = out_wav.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -172,7 +178,12 @@ def _synthesize_expressive_human_voice(
 
             if _KOKORO_INSTANCE is None:
                 _KOKORO_INSTANCE = Kokoro(str(kokoro_onnx_path), str(kokoro_voices_path))
-            samples, sr = _KOKORO_INSTANCE.create(plain_text, voice=kokoro_voice, speed=speed, lang="en-us")
+            if ipa_phonemes:
+                samples, sr = _KOKORO_INSTANCE.create(
+                    ipa_phonemes, voice=kokoro_voice, speed=speed, lang="en-us", is_phonemes=True
+                )
+            else:
+                samples, sr = _KOKORO_INSTANCE.create(plain_text, voice=kokoro_voice, speed=speed, lang="en-us")
             # Trim excess leading/trailing silence for snappy comedic timing
             amp = np.abs(samples)
             nz = np.where(amp > 0.008)[0]
@@ -420,10 +431,17 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
     displayed_texts: list[str] = []
     whisper_parsed_count = 0
 
-    def _speak_human(plain_text: str, ssml_inner: str, tag: str, t_s: float) -> tuple[str, float]:
+    def _speak_human(
+        plain_text: str,
+        ssml_inner: str,
+        tag: str,
+        t_s: float,
+        *,
+        ipa_phonemes: Optional[str] = None,
+    ) -> tuple[str, float]:
         nonlocal whisper_parsed_count
         wp = wav_dir / f"human_{tag}.wav"
-        _synthesize_expressive_human_voice(plain_text, ssml_inner, wp)
+        _synthesize_expressive_human_voice(plain_text, ssml_inner, wp, ipa_phonemes=ipa_phonemes)
         dur = _wav_duration_s(wp)
         heard = verbal.transcribe_wav(wp) if use_real_asr else plain_text
         if heard.strip():
@@ -530,6 +548,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
     trunk_xy_traj: list[np.ndarray] = []
     ball_xy_traj: list[np.ndarray] = []
     phase_log: list[str] = []
+    policy_log: list[tuple[str, str]] = []
     thought_log: list[tuple[str, str]] = []
 
     def _emit_cue(kind: str, tick: int, **extra: Any) -> None:
@@ -585,6 +604,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
     proud_bow_k = 0
     kick_aim_k = 0
     kick_staged = False
+    kick_retries = 0
     human_q1_end_t = 0.0
     human_cmd2_end_t = 0.0
     pending_cmd2_plan = False
@@ -769,11 +789,12 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
                 human_cmd2_spoken = True
                 events["human_cmd2"] = k
                 heard2, dur2 = _speak_human(
-                    "Forget the ball! Show me a somersault, and take a proud bow!",
-                    '<prosody pitch="+5%" rate="+6%">Forget the ball!</prosody><break time="110ms"/>'
-                    '<prosody pitch="+4%" rate="+5%">Show me a somersault, and take a proud bow!</prosody>',
-                    "cmd2_flip_bow",
+                    "Forget the ball! Show me a somersault!",
+                    '<prosody pitch="+2%" rate="+4%">Forget the ball!</prosody><break time="110ms"/>'
+                    '<prosody pitch="+1%" rate="+3%">Show me a somersault!</prosody>',
+                    "cmd2_flip",
                     t_s,
+                    ipa_phonemes="fɚɡˈɛt ðə bˈɔːl! ʃˈoʊ mˌiː ɐ sˈʌmɚsˌɔːlt!",
                 )
                 cmd2_heard_text = heard2
                 human_cmd2_end_t = t_s + dur2
@@ -784,7 +805,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
             # Wait until human FINISHES speaking + 0.22s eager reaction beat (seamless handoff from HUMAN · VOICE -> runway plan!)
             if pending_cmd2_plan and t_s >= human_cmd2_end_t + 0.22:
                 pending_cmd2_plan = False
-                plan2 = brain.react_to_verbal_utterance(cmd2_heard_text or "somersault and proud bow", _snap(t_s, True))
+                plan2 = brain.react_to_verbal_utterance(cmd2_heard_text or "somersault", _snap(t_s, True))
                 spatial_repositioned = bool(plan2.repositioned_for_space)
                 _load_plan(plan2, k, blend_ticks=10, emit_chirp="confirm")
 
@@ -843,7 +864,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
 
         elif act_name == "PROUD_BOW":
             if proud_bow_phase == "TURN":
-                current_thought = "Ta-da!"
+                current_thought = "Nailed it — time to take a bow!"
                 # Theatrical 3/4 profile (-52 deg) so the full graceful spine/neck bow silhouette reads clearly!
                 target_bow_yaw = math.radians(-52.0)
                 yerr = _wrap_angle(target_bow_yaw - yaw)
@@ -892,12 +913,12 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
 
         elif act_name == "LINE_UP_KICK":
             ang_to_tower = math.atan2(GOAL_Y - float(bpos[1]), (GOAL_X + 0.03) - float(bpos[0]))
-            kick_yaw = ang_to_tower
+            kick_yaw = ang_to_tower - 0.020
             c_y, s_y = math.cos(kick_yaw), math.sin(kick_yaw)
-            # Clean 11.4 cm behind ball center (clamped safely on mat) -> ZERO ankle straddling & crisp single-motion strike!
+            # Clean 11.0 cm behind ball center (clamped safely on mat) -> ZERO ankle straddling & crisp single-motion strike!
             kick_spot = (
-                float(bpos[0]) - (c_y * 0.114 - s_y * 0.044),
-                max(MAT_Y0 + 0.12, min(MAT_Y1 - 0.12, float(bpos[1]) - (s_y * 0.114 + c_y * 0.044))),
+                float(bpos[0]) - (c_y * 0.110 - s_y * 0.044),
+                max(MAT_Y0 + 0.12, min(MAT_Y1 - 0.12, float(bpos[1]) - (s_y * 0.110 + c_y * 0.044))),
             )
             stage_spot = (
                 float(bpos[0]) - c_y * 0.28,
@@ -928,6 +949,8 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
                 beak_tgt = 0.0
                 if (dist < 0.032 and yerr < 0.095) or st_k > 320:
                     kick_aim_k = 1
+                    # Pre-cue the strike thought on windup right BEFORE the foot swings!
+                    current_thought = "Here goes nothing — strike!"
 
         elif act_name == "KICK_TOWER":
             kick_dur = 66
@@ -943,15 +966,57 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
             if (not strike_detected) and 10 <= st_k < 30:
                 beak_tgt = 0.30 * math.sin(math.pi * (st_k - 10) / 20.0)
             if st_k >= kick_dur - 1:
-                events["celebrate_start"] = k
-                _advance_step(k, blend_ticks=10)
+                # CLOSED-LOOP VERIFICATION: ONLY celebrate if blocks were actually struck/toppled!
+                # If the kick missed, Microduck genuinely perceives the miss and retries LINE_UP_KICK!
+                toppled_now = sum(
+                    1 for idx in range(len(block_ids))
+                    if float(np.linalg.norm(data.xpos[block_ids[idx]] - block_pos0[idx])) > 0.06
+                )
+                ball_still_heading_to_tower = (
+                    float(bvel[0]) > 0.18 and float(bpos[0]) < GOAL_X + 0.05
+                )
+                if (not strike_detected) and toppled_now < 2 and (not ball_still_heading_to_tower) and kick_retries < 2:
+                    kick_retries += 1
+                    step_idx = max(0, step_idx - 1)  # Loop cleanly back to LINE_UP_KICK!
+                    st_k = 0
+                    kick_staged = False
+                    kick_aim_k = 0
+                    current_thought = "Whoa, missed! Let me line up again!"
+                    displayed_texts.append(current_thought)
+                    _emit_cue("inquire", k)
+                    blend_from_tgt = prev_applied_tgt.copy()
+                    blend_total = 10
+                    blend_rem = 10
+                else:
+                    events["celebrate_start"] = k
+                    _advance_step(k, blend_ticks=10)
+                    if not strike_detected:
+                        current_thought = "Come on, roll into those blocks!"
 
         elif act_name == "CELEBRATE_GLANCE":
-            # IMMEDIATE joyful celebration dance watching the blocks explode for 1.6s, then silky camera arc into Hero Close-Up!
+            # CLOSED-LOOP REACTION: NEVER fake-celebrate a miss! Only show "Yes! Got them!" once impact is verified!
             if strike_detected and celebrate_strike_k is None:
                 celebrate_strike_k = k
+                current_thought = "Yes! Got them!"
+                displayed_texts.append(current_thought)
                 # Delay victory chime +0.55s after impact so wood THUNK + cascading block clatter rings out completely unmasked!
                 _emit_cue("celebrate", events.get("tower_strike", k) + 27)
+            elif (not strike_detected) and k >= events.get("celebrate_start", k) + 32 and kick_retries < 2:
+                # Ball stopped short of the tower -> perceive the miss and autonomously go back for another shot!
+                kick_retries += 1
+                step_idx = max(0, step_idx - 2)  # Back to LINE_UP_KICK!
+                st_k = 0
+                kick_staged = False
+                kick_aim_k = 0
+                current_thought = "Almost! Let me give it another kick!"
+                displayed_texts.append(current_thought)
+                _emit_cue("inquire", k)
+                blend_from_tgt = prev_applied_tgt.copy()
+                blend_total = 10
+                blend_rem = 10
+                continue
+            elif (not strike_detected) and k >= events.get("celebrate_start", k) + 32:
+                current_thought = "Whoa, tough shot — next time!"
             hold_until_k = (celebrate_strike_k + 80) if celebrate_strike_k is not None else (events.get("celebrate_start", k) + 82)
             if k < hold_until_k:
                 # Lively celebratory foot-patter waddle & joyful head-bobs watching the blocks scatter (ZERO frozen legs!)
@@ -1069,6 +1134,15 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
         trunk_xy_traj.append(data.xpos[tid][:2].copy())
         ball_xy_traj.append(data.xpos[bid][:2].copy())
         phase_log.append(act_name)
+        if act_name == "SOMERSAULT" and som_recover_k == 0:
+            pol_info = ("Somersault RL", "roulade_mouth_v1 · 50 Hz")
+        elif act_name == "PROUD_BOW" and proud_bow_phase == "BOW":
+            pol_info = ("DuckMotion Bow", "universal_v4 · 50 Hz")
+        elif act_name == "KICK_TOWER":
+            pol_info = ("Ball Kick RL", "ball_kick_left · 50 Hz")
+        else:
+            pol_info = ("Locomotion RL", "velocity_mouth_v1 · 50 Hz")
+        policy_log.append(pol_info)
         thought_log.append((current_goal, current_thought))
 
         k += 1
@@ -1083,7 +1157,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
         np.all((txy[:, 0] >= MAT_X0 + 0.04) & (txy[:, 0] <= MAT_X1 - 0.04))
         and np.all((txy[:, 1] >= MAT_Y0 + 0.04) & (txy[:, 1] <= MAT_Y1 - 0.04))
     )
-    hud_area_frac = (EYE_CARD_W * EYE_CARD_H + 760 * 66) / float(WIDTH * HEIGHT)
+    hud_area_frac = (EYE_CARD_W * (EYE_CARD_H + 54) + 760 * 66) / float(WIDTH * HEIGHT)
 
     return {
         "model": model,
@@ -1091,6 +1165,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
         "trunk_xy_traj": txy,
         "ball_xy_traj": np.asarray(ball_xy_traj),
         "phase_log": phase_log,
+        "policy_log": policy_log,
         "thought_log": thought_log,
         "events": events,
         "audio_cues": audio_cues,
@@ -1325,6 +1400,8 @@ def _compose_clean_pixar_overlay(
     goal_label: str,
     thought: str,
     human_caption: Optional[str],
+    policy_name: str,
+    policy_sub: str,
     t_s: float,
     story_dur_s: float,
 ) -> np.ndarray:
@@ -1351,8 +1428,8 @@ def _compose_clean_pixar_overlay(
         dr.text((title_x, 32), "MICRODUCK", fill=(32, 22, 16, int(252 * open_a)), font=f_big)
         dr.text((title_x, 98), "A Mind of Its Own  ·  Live Vision, Voice & Spatial Reasoning", fill=(54, 34, 20, int(250 * open_a)), font=f_sub)
 
-    # Sleek tiny forward-facing live Eye Cam PiP (100% crisp from frame 0, fades cleanly before hero close-up end!)
-    pip_a = 1.0 - _smoothstep(story_dur_s - 2.3, story_dur_s - 1.6, t_s)
+    # Sleek tiny forward-facing live Eye Cam PiP + Active Policy Pill (fades cleanly by story_dur_s - 1.65s!)
+    pip_a = 1.0 - _smoothstep(story_dur_s - 2.35, story_dur_s - 1.65, t_s)
     if pip_a > 0.02:
         x0 = WIDTH - EYE_CARD_W - 34
         y0 = 28
@@ -1373,6 +1450,27 @@ def _compose_clean_pixar_overlay(
         sh = sh.filter(ImageFilter.GaussianBlur(radius=7))
         im.alpha_composite(sh, (x0 - pad, y0 - pad))
         im.alpha_composite(card, (x0, y0))
+
+        # Sleek Live Active Policy Pill right beneath Eye Cam (color-coded per real-time 50 Hz ONNX policy!)
+        pol_accents = {
+            "Locomotion RL": (110, 196, 248),
+            "Somersault RL": (248, 174, 84),
+            "DuckMotion Bow": (236, 198, 96),
+            "Ball Kick RL": (244, 114, 96),
+        }
+        p_acc = pol_accents.get(policy_name, (110, 196, 248))
+        py_p = y0 + EYE_CARD_H + 8
+        ph_p = 46
+        dr.rounded_rectangle(
+            [x0, py_p, x0 + EYE_CARD_W, py_p + ph_p],
+            radius=12,
+            fill=(22, 26, 33, int(220 * pip_a)),
+            outline=(*p_acc, int(215 * pip_a)),
+            width=2,
+        )
+        dr.ellipse([x0 + 13, py_p + 11, x0 + 21, py_p + 19], fill=(*p_acc, int(248 * pip_a)))
+        dr.text((x0 + 28, py_p + 7), f"POLICY · {policy_name.upper()}", fill=(*p_acc, int(246 * pip_a)), font=_font(12, bold=True))
+        dr.text((x0 + 14, py_p + 23), policy_sub, fill=(236, 232, 224, int(235 * pip_a)), font=_font(13, bold=False))
 
     # Crisp floating Thought Pill (starts cleanly at 0.60s so frame 0 has ZERO ghost smudge, clears 0.90s BEFORE fade to black!)
     pill_a = _smoothstep(0.60, 0.92, t_s) * (1.0 - _smoothstep(story_dur_s - 1.35, story_dur_s - 0.90, t_s))
@@ -1437,6 +1535,7 @@ def render_living_cognitive_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Pa
     trunk_xy: np.ndarray = sim["trunk_xy_traj"]
     ball_xy: np.ndarray = sim["ball_xy_traj"]
     phase_log: list[str] = sim["phase_log"]
+    policy_log: list[tuple[str, str]] = sim["policy_log"]
     thought_log: list[tuple[str, str]] = sim["thought_log"]
     events: dict[str, int] = sim["events"]
     human_events: list[dict[str, Any]] = sim["human_wav_events"]
@@ -1576,8 +1675,11 @@ def render_living_cognitive_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Pa
             eye_rgb = eye_renderer.render().copy()
 
             goal_lbl, th_txt = thought_log[k]
+            pol_name, pol_sub = policy_log[k]
             h_cap = next((h["text"] for h in reversed(human_events) if h["t0"] <= t_s <= h["t1"]), None)
-            rgb = _compose_clean_pixar_overlay(rgb, eye_rgb, eye_mask, goal_lbl, th_txt, h_cap, t_s, story_dur_s)
+            rgb = _compose_clean_pixar_overlay(
+                rgb, eye_rgb, eye_mask, goal_lbl, th_txt, h_cap, pol_name, pol_sub, t_s, story_dur_s
+            )
             proc.stdin.write(rgb.tobytes())
 
             for kname, ktick in kf_targets.items():

@@ -74,13 +74,13 @@ def test_cognitive_brain_spatial_reposition_and_memory_follow_through() -> None:
     assert "blocks" in p2.thought.lower()
     assert "..." not in p2.thought
 
-    # 4. Somersault requested while facing tight south rail (< 1.15m) -> inserts REPOSITION_OPEN_SPACE!
+    # 4. Somersault requested (WITHOUT mentioning bow!) while facing tight south rail (< 1.15m)
+    # -> inserts REPOSITION_OPEN_SPACE AND autonomously decides to take a bow afterward!
     tight_snap = _make_snap(t_s=13.0, duck_xy=(0.15, -0.10), duck_yaw=math.radians(-70.0))
-    p3 = brain.react_to_verbal_utterance(
-        "Forget the ball, show me a summer salt and take a proud bow.", tight_snap
-    )
+    p3 = brain.react_to_verbal_utterance("Forget the ball, show me a summer salt.", tight_snap)
     assert p3.repositioned_for_space is True
     assert [s.action for s in p3.steps] == ["REPOSITION_OPEN_SPACE", "SOMERSAULT", "PROUD_BOW"]
+    assert "bow" in p3.steps[2].thought.lower()
     assert all("_" not in s.thought and "..." not in s.thought for s in p3.steps)
 
     # 5. Autonomous memory follow-through resumes smashing the wooden tower!
@@ -102,6 +102,8 @@ def test_living_cognitive_showcase_physics_rollout_passes_all_gates() -> None:
     assert sim["toppled_blocks"] >= 3
     assert sim["used_robot_tts"] is False
     assert sim["hud_area_frac"] <= 0.12
+    seen_policies = {name for name, _ in sim["policy_log"]}
+    assert {"Locomotion RL", "Somersault RL", "DuckMotion Bow", "Ball Kick RL"}.issubset(seen_policies)
     for txt in sim["displayed_texts"]:
         low = txt.lower()
         assert "..." not in txt

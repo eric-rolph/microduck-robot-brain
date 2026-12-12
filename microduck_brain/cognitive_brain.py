@@ -371,21 +371,28 @@ class MicroduckCognitiveBrain:
                     )
                 )
 
-            if wants_bow:
+            if wants_bow or wants_flip:
+                # Autonomous showmanship: after executing an impressive somersault, Microduck's brain
+                # decides on its own to take a bow in acknowledgement — even without being asked!
                 spk_yaw = math.atan2(snap.speaker_xy[1] - snap.duck_xy[1], snap.speaker_xy[0] - snap.duck_xy[0])
+                bow_thought = (
+                    "Nailed it — time to take a bow!"
+                    if (wants_flip and not wants_bow)
+                    else "Ta-da! Thank you, thank you!"
+                )
                 steps.append(
                     CognitiveStep(
                         action="PROUD_BOW",
-                        thought="Ta-da! Thank you, thank you!",
+                        thought=bow_thought,
                         chirp_cue="chirp_tada",
                         target_yaw=spk_yaw,
                     )
                 )
 
-            self.current_activity = "performing a somersault and proud bow for my human"
+            self.current_activity = "performing a somersault and taking a bow for my human"
             self._remember(
-                f"Human asked for flip & bow; clearance ahead was {clear_ahead:.2f}m so I "
-                + ("turned to open floor first." if repositioned else "rolled right away.")
+                f"Human asked for a somersault; clearance ahead was {clear_ahead:.2f}m so I "
+                + ("turned to open floor first, then took a bow." if repositioned else "rolled right away, then took a bow.")
             )
             top_thought = steps[0].thought
             plan = CognitivePlan(
