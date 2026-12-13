@@ -23,7 +23,7 @@ def main() -> None:
         (ROOT / "docs/assets/microduck_hero.gif", "media/microduck_hero.gif"),
         (ROOT / "docs/assets/living_cognitive_strip.png", "media/living_cognitive_strip.png"),
         (ROOT / "docs/assets/duckmotion_story_pip_strip.png", "media/duckmotion_story_pip_strip.png"),
-        (ROOT / "docs/assets/pixar_showcase_split.png", "media/pixar_showcase_split.png"),
+        (ROOT / "docs/assets/red_ball_physics_strip.png", "media/red_ball_physics_strip.png"),
         (ROOT / "models/universal_duckmotion/v3_5k/universal_duckmotion_v3_5k.onnx", "v3_5k/universal_duckmotion_v3_5k.onnx"),
         (ROOT / "models/universal_duckmotion/v3_5k/v3_5k_summary.json", "v3_5k/v3_5k_summary.json"),
         (ROOT / "models/universal_duckmotion/v3_5k/bank_5k_manifest.json", "v3_5k/bank_5k_manifest.json"),

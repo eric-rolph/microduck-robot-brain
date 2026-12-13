@@ -2,32 +2,32 @@
 
 const FILMS = {
   living: {
-    title: "Living Cognitive Microduck (Duck Brain v2)",
-    metric: "8.8 / 10 Critic · 10 / 10 Gate",
+    title: "Voice, Memory & Policy Switching",
+    metric: "50 Hz MuJoCo · Eye Cam & Policy HUD",
     src: "media/microduck_living_cognitive_web.mp4",
     poster: "media/poster_living_cognitive.png",
-    desc: "Closed-loop eye-cam tracking, 3-sector 8x8 ToF spatial clearance check, male Kokoro-82M voice, autonomous post-somersault bow, physics-verified ball kick retry, and live Active Policy HUD.",
+    desc: "Spoken mission handling with 3-sector 8x8 ToF clearance checks before acrobatics, an automatic bow after completing a somersault, closed-loop ball-kick retry, and live switching between locomotion, somersault, kick, and DuckMotion policies.",
   },
   story_pip: {
-    title: "Story-Driven DuckMotion PiP",
-    metric: "Zero-Shot · Real Human Reference PiP",
+    title: "Human Mocap to Duck Physics (PiP)",
+    metric: "Zero-Shot · Synchronized Human Reference",
     src: "media/microduck_duckmotion_story_pip_web.mp4",
     poster: "media/poster_duckmotion_pip.png",
-    desc: "Synchronized human motion-capture Picture-in-Picture driving Microduck across expressive moods (Shy Hesitation, Disappointed, Excited Charge) zero-shot on 50 Hz BAM M6 MuJoCo physics.",
+    desc: "Reference human motion-capture footage shown in Picture-in-Picture alongside Microduck tracking expressive gaits and gestures zero-shot on 50 Hz BAM M6 MuJoCo physics without per-clip RL training.",
   },
-  pixar_v5: {
-    title: "Pixar Expressive v5 RSI Showcase",
-    metric: "8.7 / 10 Director Critic · 9 / 9 Gate",
-    src: "media/microduck_pixar_showcase_web.mp4",
-    poster: "media/poster_pixar_v5.png",
-    desc: "11-round Recursive Self-Improvement loop climbing from 3.5 to 8.7 / 10 with 0 falls and 0 body impacts using explicit 2-D foot-contact targets (0.68-0.88x showcase lift fidelity, 76-118 mm unseen lifts).",
+  red_ball: {
+    title: "Continuous Skill Chaining & Ball Physics",
+    metric: "4-Tier Duck Brain · Unscripted Contact",
+    src: "media/microduck_red_ball_physics_web.mp4",
+    poster: "media/poster_red_ball_physics.png",
+    desc: "End-to-end 4-tier Duck Brain rollout in MuJoCo combining approach locomotion, deep bow, forward somersaults back to standing, and an unscripted ball kick through a 6-block wooden tower.",
   },
   arena: {
-    title: "Pollen Robotics Arena 5/5 Grand Slam",
-    metric: "5 / 5 Benchmarks Won · 0 Falls",
+    title: "Pollen Microduck Arena Benchmarks",
+    metric: "5 / 5 Official Events · 0 Falls",
     src: "media/microduck_arena_grand_slam_web.mp4",
     poster: "media/poster_arena_grand_slam.png",
-    desc: "All five official pollen-robotics/microduck-arena events won on real BAM M6 physics: Tug-of-War (+144 cm), Sock Heist (-40.5% time), Hill Climb (-20.1%), Sprint (-14.3%), and Roller Sprint (-3.0%).",
+    desc: "Runs across all five official pollen-robotics/microduck-arena events on BAM M6 physics: tug-of-war (+144.0 cm), sock-heist-6m (10.105 s), hill-climb-1m5 (4.690 s), sprint-2m (4.188 s), and roller-sprint-2m (3.037 s).",
   },
 };
 
@@ -54,24 +54,34 @@ done, target_q15, raw_action = player.step(
     prev_qvel=np.zeros(15, dtype=np.float32),
 )`,
 
-  cli: `# Install package with simulation and test dependencies
+  cli: `# Install package with simulation, vision, and test dependencies
 pip install -e ".[dev]"
 
-# Run out-of-the-box zero-shot Video-to-Duck on bundled human dance clip
+# Run zero-shot Video-to-Duck on the bundled human dance clip
 microduck-video2duck --preset dance --output-dir runs/dance_report
 
-# Validate any custom retargeted .npz, unseen .bvh, or raw human .mp4 video
+# Evaluate any custom retargeted .npz, unseen .bvh, or raw human .mp4 video
 microduck-video2duck path/to/motion.bvh --output-dir runs/bvh_eval
 microduck-video2duck path/to/dance.mp4 --output-dir runs/video_eval`,
 
-  brain: `# Launch Duck Brain v2 with interactive console & live SSE web cockpit
-microduck-run --dry-run --interactive --dashboard
+  sandbox: `# Start the interactive 50 Hz MuJoCo sandbox + dual-camera web cockpit
+# Wires head_camera_detector_sim2real_s.onnx, Duck Brain v2, and 8x8 ToF
+python scripts/run_live_sandbox.py --port 8767
 
-# Run headless MuJoCo physics simulation with 10 Hz cockpit telemetry
-microduck-sim --steps 500 --onnx models/microduck_walk.onnx --dashboard
+# Open http://127.0.0.1:8767 in your browser to send missions,
+# relocate the red ball, run push tests, or inspect Eye Cam detections.
 
-# Verify all 148+ unit and integration tests
-python -m pytest -p no:xonsh tests/ -v`,
+# Run the full local test suite
+python -m pytest -p no:xonsh tests/ -q`,
+
+  cm4: `# Build and verify a SHA256-manifested Raspberry Pi CM4 bundle locally
+python scripts/build_cm4_bundle.py --output output/microduck_cm4_bundle.tar.gz
+
+# Deploy lightweight runtime, 521 KiB ONNX policy, and Core 3 RT systemd units
+./scripts/deploy_to_cm4.sh duck@microduck.local
+
+# Run interactive console + live cockpit on the physical robot
+python scripts/run_physical_microduck.py --interactive --dashboard`,
 };
 
 const state = {
@@ -161,9 +171,9 @@ function renderModelCards() {
 
   const cards = [
     {
-      name: "v4_pi_fast (Flagship)",
+      name: "v4_pi_fast (CM4 Recommended)",
       size: v4Pi ? `${Math.round(v4Pi.cpu_latency_1thread.onnx_bytes / 1024)} KiB` : "521 KiB",
-      desc: "Distilled 256-256-128 student for Raspberry Pi CM4 with 15-DOF mouth-v1, backlash, and push DR.",
+      desc: "Distilled 256-256-128 student for Raspberry Pi CM4 with 15-DOF mouth-v1, +/-1 deg backlash, and push DR.",
       featured: true,
       metrics: [
         ["Zero-Shot + Push", v4Pi ? `${v4Pi.zero_shot_85_push_0p25mps_backlash.completed}/${v4Pi.zero_shot_85_push_0p25mps_backlash.evaluated} (100%)` : "85/85 (100%)"],
@@ -175,7 +185,7 @@ function renderModelCards() {
     {
       name: "v4_mouth_v1 Teacher",
       size: v4T ? `${(v4T.cpu_latency_1thread.onnx_bytes / (1024 * 1024)).toFixed(2)} MiB` : "5.03 MiB",
-      desc: "124-D to 15-D teacher trained on 4,859 clips with +/-1 deg backlash, voltage sag, and push curriculum.",
+      desc: "124-D to 15-D teacher trained on 4,859 clips with +/-1 deg backlash, voltage sag, and push disturbances.",
       featured: false,
       metrics: [
         ["Clean Zero-Shot", v4T ? `${v4T.zero_shot_85_clean_backlash.completed}/${v4T.zero_shot_85_clean_backlash.evaluated} (100%)` : "85/85 (100%)"],
@@ -185,21 +195,21 @@ function renderModelCards() {
       ],
     },
     {
-      name: "v5_expressive",
+      name: "v5_expressive (Contact-Aware)",
       size: state.v5Summary ? `${(state.v5Summary.onnx_bytes / (1024 * 1024)).toFixed(2)} MiB` : "5.03 MiB",
-      desc: "126-D to 15-D contact-aware expressive policy with explicit 2-D foot-contact targets (95 mm cap).",
+      desc: "126-D to 15-D policy adding explicit 2-D foot-contact phase targets for higher swing-foot clearance.",
       featured: false,
       metrics: [
         ["Dynamic Unseen", v5 ? `${v5.completed}/${v5.evaluated} (100%)` : "27/27 (100%)"],
-        ["R11 Lift Fidelity", "0.68 - 0.88x"],
+        ["Beak Error", v5 ? `${v5.mean_mouth_err_deg.toFixed(2)} deg` : "3.12 deg"],
         ["Peak Unseen Lift", "76 - 118 mm"],
-        ["Pixar RSI Score", "8.7 / 10 (9/9 Pass)"],
+        ["Obs -> Act", "126-D -> 15-D"],
       ],
     },
     {
       name: "v3_5k (14-DOF Legacy)",
       size: state.v3Summary ? `${(state.v3Summary.onnx_bytes / (1024 * 1024)).toFixed(2)} MiB` : "5.01 MiB",
-      desc: "120-D to 14-D dual-horizon universal foundation for standard 14-DOF Microduck hardware.",
+      desc: "120-D to 14-D dual-horizon policy for standard 14-DOF Microduck hardware without an actuated beak.",
       featured: false,
       metrics: [
         ["Unseen Zero-Shot", v3 ? `${v3.completed}/${v3.evaluated} (${(v3.pass_rate * 100).toFixed(1)}%)` : "84/85 (98.8%)"],
@@ -322,7 +332,6 @@ function renderChart(rows) {
   const maxVal = Math.max(isV5 ? 120 : 12, ...values) * 1.08;
   const ns = "http://www.w3.org/2000/svg";
 
-  // Horizontal grid lines
   const ticks = 4;
   for (let i = 0; i <= ticks; i++) {
     const val = (maxVal / ticks) * i;
