@@ -35,8 +35,12 @@ def main() -> int:
         enable_gguf=not args.no_gguf,
         enable_mic=args.mic,
     )
-    sandbox.step_once(force_render=True)
+    # Start the physics/render loop first so the MuJoCo OpenGL context is created and used strictly on ONE thread!
     sandbox.start_background_loop()
+    for _ in range(40):
+        if sandbox.get_arena_jpeg() and sandbox.get_eyecam_jpeg():
+            break
+        time.sleep(0.05)
 
     server = LiveSandboxServer(sandbox, host=args.host, port=args.port)
     url = server.start()

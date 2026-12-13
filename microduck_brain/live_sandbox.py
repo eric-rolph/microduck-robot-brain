@@ -370,13 +370,12 @@ class LiveMicroduckSandbox:
         self._arena_size = arena_size
         self._eyecam_size = eyecam_size
         self._ren_arena: Optional[mujoco.Renderer] = None
-        self._ren_eye: Optional[mujoco.Renderer] = None
         self._arena_cam = mujoco.MjvCamera()
         self._arena_cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-        self._arena_cam.distance = 1.45
-        self._arena_cam.elevation = -24.0
-        self._arena_cam.azimuth = 128.0
-        self._arena_cam.lookat[:] = [0.35, 0.0, 0.14]
+        self._arena_cam.distance = 1.28
+        self._arena_cam.elevation = -22.0
+        self._arena_cam.azimuth = 132.0
+        self._arena_cam.lookat[:] = [0.38, 0.0, 0.14]
 
         self._mic_active = False
         self.reset_arena()
@@ -386,13 +385,10 @@ class LiveMicroduckSandbox:
     def _init_renderers_if_needed(self) -> None:
         if not self._enable_render:
             return
+        # Use ONE shared MuJoCo Renderer (avoids Windows multi-GLContext framebuffer corruption!)
         if self._ren_arena is None:
             self._ren_arena = mujoco.Renderer(
                 self.model, height=self._arena_size[1], width=self._arena_size[0]
-            )
-        if self._ren_eye is None:
-            self._ren_eye = mujoco.Renderer(
-                self.model, height=self._eyecam_size[1], width=self._eyecam_size[0]
             )
 
     def reset_arena(self) -> None:
@@ -438,7 +434,7 @@ class LiveMicroduckSandbox:
         geomid = np.zeros(1, dtype=np.int32)
 
         for r in range(8):
-            elev = math.radians(14.0 - r * 3.8)
+            elev = math.radians(10.0 - r * 1.8)
             for c in range(8):
                 az = math.radians(24.0 - c * (48.0 / 7.0))
                 local_dir = np.array([
@@ -469,20 +465,21 @@ class LiveMicroduckSandbox:
 
     def _render_frames_unlocked(self) -> Optional[np.ndarray]:
         self._init_renderers_if_needed()
-        if self._ren_arena is None or self._ren_eye is None:
+        if self._ren_arena is None:
             return None
 
         tx, ty = float(self.data.xpos[self._trunk_bid][0]), float(self.data.xpos[self._trunk_bid][1])
-        self._arena_cam.lookat[:] = [0.55 * tx + 0.25, 0.55 * ty, 0.14]
+        self._arena_cam.lookat[:] = [0.55 * tx + 0.28, 0.55 * ty, 0.13]
         self._ren_arena.update_scene(self.data, camera=self._arena_cam)
-        arena_rgb = self._ren_arena.render()
+        arena_rgb = self._ren_arena.render().copy()
         self._last_arena_jpg = self._encode_jpg(arena_rgb, quality=80)
 
-        self._ren_eye.update_scene(self.data, camera="head_camera")
-        eye_rgb = self._ren_eye.render()
+        self._ren_arena.update_scene(self.data, camera="head_camera")
+        eye_full = self._ren_arena.render().copy()
+        eye_pil = Image.fromarray(eye_full).resize((384, 216), Image.BILINEAR)
+        eye_rgb = np.asarray(eye_pil, dtype=np.uint8)
 
         # Overlay real detections on Eye Cam copy for the live cockpit
-        eye_pil = Image.fromarray(eye_rgb)
         draw = ImageDraw.Draw(eye_pil)
         vis = self._last_vision
         if vis.ball_bbox is not None:
@@ -494,7 +491,7 @@ class LiveMicroduckSandbox:
             draw.rectangle([x1, y1, x2, y2], outline=(52, 211, 153), width=2)
             draw.text((max(4, x1), max(2, y1 - 12)), f"{det['label']} {det['conf']:.2f}", fill=(167, 243, 208))
         buf = io.BytesIO()
-        eye_pil.save(buf, format="JPEG", quality=78)
+        eye_pil.save(buf, format="JPEG", quality=80)
         self._last_eyecam_jpg = buf.getvalue()
         return eye_rgb
 
@@ -677,13 +674,13 @@ class LiveMicroduckSandbox:
 
     def get_arena_jpeg(self) -> bytes:
         with self._lock:
-            if not self._last_arena_jpg and self._enable_render:
+            if not self._last_arena_jpg and self._enable_render and self._thread is None:
                 self._render_frames_unlocked()
             return self._last_arena_jpg
 
     def get_eyecam_jpeg(self) -> bytes:
         with self._lock:
-            if not self._last_eyecam_jpg and self._enable_render:
+            if not self._last_eyecam_jpg and self._enable_render and self._thread is None:
                 self._render_frames_unlocked()
             return self._last_eyecam_jpg
 
@@ -694,16 +691,24 @@ class LiveMicroduckSandbox:
 
         def _loop() -> None:
             t_last = time.perf_counter()
-            while not self._stop_evt.is_set():
-                t0 = time.perf_counter()
-                if not self.paused:
-                    self.step_once()
-                    dt = max(1e-4, time.perf_counter() - t_last)
-                    self.fps = 0.9 * self.fps + 0.1 * (1.0 / dt)
-                    t_last = time.perf_counter()
-                sleep_s = DT_CTRL - (time.perf_counter() - t0)
-                if sleep_s > 0.001:
-                    time.sleep(sleep_s)
+            first = True
+            try:
+                while not self._stop_evt.is_set():
+                    t0 = time.perf_counter()
+                    if not self.paused or first:
+                        self.step_once(force_render=first)
+                        first = False
+                        dt = max(1e-4, time.perf_counter() - t_last)
+                        self.fps = 0.9 * self.fps + 0.1 * (1.0 / dt)
+                        t_last = time.perf_counter()
+                    sleep_s = DT_CTRL - (time.perf_counter() - t0)
+                    if sleep_s > 0.001:
+                        time.sleep(sleep_s)
+            finally:
+                with self._lock:
+                    if self._ren_arena is not None:
+                        self._ren_arena.close()
+                        self._ren_arena = None
 
         self._thread = threading.Thread(target=_loop, daemon=True, name="microduck-live-sandbox")
         self._thread.start()
@@ -718,9 +723,6 @@ class LiveMicroduckSandbox:
             if self._ren_arena is not None:
                 self._ren_arena.close()
                 self._ren_arena = None
-            if self._ren_eye is not None:
-                self._ren_eye.close()
-                self._ren_eye = None
 
 
 SANDBOX_HTML = """<!DOCTYPE html>
@@ -760,11 +762,11 @@ SANDBOX_HTML = """<!DOCTYPE html>
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
   .card h2 { margin: 0 0 10px; font-size: 14px; letter-spacing: -0.01em; display: flex; justify-content: space-between; align-items: center; }
   .sub { font-size: 12px; color: var(--muted); font-weight: 500; }
-  .cams { display: grid; grid-template-columns: 1.55fr 1fr; gap: 12px; }
+  .cams { display: grid; grid-template-columns: 1.45fr 1fr; gap: 12px; align-items: start; }
   @media (max-width: 680px) { .cams { grid-template-columns: 1fr; } }
-  .cam-box { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: #14171D; }
-  .cam-box img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; }
-  .cam-cap { padding: 7px 10px; background: var(--tint); font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
+  .cam-box { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--surface); }
+  .cam-box img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; background: #14171D; }
+  .cam-cap { padding: 7px 10px; background: var(--tint); font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .cmd-form { display: flex; gap: 8px; margin-bottom: 10px; }
   .cmd-form input {
     flex: 1; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px;
@@ -772,9 +774,9 @@ SANDBOX_HTML = """<!DOCTYPE html>
   }
   .quick-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
   .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
-  .stat { background: var(--tint); border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; }
+  .stat { background: var(--tint); border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; min-width: 0; }
   .stat .k { font-size: 11px; color: var(--muted); }
-  .stat .v { font-size: 15px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .stat .v { font-size: 13px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; word-break: break-word; line-height: 1.3; }
   .tof-wrap { display: grid; grid-template-columns: 150px 1fr; gap: 14px; align-items: start; }
   @media (max-width: 560px) { .tof-wrap { grid-template-columns: 1fr; } }
   .tof-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px; aspect-ratio: 1 / 1; }
@@ -939,11 +941,21 @@ es.onmessage = (ev) => {
     .join("");
 };
 
-setInterval(() => {
-  const ts = Date.now();
-  document.getElementById("arena-img").src = `/api/frame/arena.jpg?t=${ts}`;
-  document.getElementById("eye-img").src = `/api/frame/eyecam.jpg?t=${ts}`;
-}, 140);
+function pollCam(imgId, endpoint) {
+  const img = document.getElementById(imgId);
+  const next = () => {
+    const loader = new Image();
+    loader.onload = () => {
+      img.src = loader.src;
+      setTimeout(next, 140);
+    };
+    loader.onerror = () => setTimeout(next, 350);
+    loader.src = `${endpoint}?t=${Date.now()}`;
+  };
+  setTimeout(next, 180);
+}
+pollCam("arena-img", "/api/frame/arena.jpg");
+pollCam("eye-img", "/api/frame/eyecam.jpg");
 </script>
 </body>
 </html>

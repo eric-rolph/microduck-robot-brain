@@ -16,8 +16,8 @@
 
 <p align="center">
   <a href="https://huggingface.co/spaces/SilentMrE/microduck-universal-duckmotion-showcase"><strong>Interactive Showcase Website</strong></a> &middot;
-  <a href="https://huggingface.co/spaces/SilentMrE/microduck-duckmotion-live"><strong>Try Live Prompt-to-Duck Generator</strong></a> &middot;
   <a href="https://huggingface.co/SilentMrE/microduck-universal-duckmotion"><strong>Download ONNX Weights</strong></a> &middot;
+  <a href="https://huggingface.co/spaces/SilentMrE/microduck-duckmotion-live"><strong>Gradio Template (Duplicate to Run)</strong></a> &middot;
   <a href="#quick-start"><strong>Quick Start</strong></a>
 </p>
 
