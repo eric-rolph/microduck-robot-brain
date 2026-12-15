@@ -55,7 +55,8 @@ _CANCEL_RE = re.compile(
 _STATUS_RE = re.compile(
     r"\b(what\s+are\s+you\s+(?:doing|up\s+to|thinking)|what'?s\s+next|"
     r"what\s+(?:will|do)\s+you\s+(?:want\s+to\s+)?do\s+next|"
-    r"status|how\s+are\s+you|how'?s\s+(?:your\s+battery|it\s+going)|why\s+did\s+you|what\s+is\s+your\s+plan)\b",
+    r"status|how\s+are\s+you|how'?s\s+(?:your\s+battery|it\s+going)|why\s+did\s+you|what\s+is\s+your\s+plan|"
+    r"do\s+you\s+remember|where\s+is\s+the\s+(?:ball|tower|human)|what\s+have\s+you\s+mapped|your\s+memory)\b",
     re.I,
 )
 _URGENT_RE = re.compile(r"\b(now|immediately|urgent|hurry|quick|right\s+now|asap)\b", re.I)
@@ -326,13 +327,138 @@ class VerbalMissionProcessor:
                 parsed.reply_text = (
                     f"My servos are warm at {world.servo_max_temp_c:.0f}C, so I'm adapting that to a gentle bow instead of overheating."
                 )
+            else:
+                parsed.reply_text = self._compose_mission_reply(parsed.objective, mind, world, text)
             mind.inject_objective(
                 parsed.objective,
                 cancel_existing_verbal=parsed.cancel_existing_verbal,
                 now_s=t,
             )
 
+        elif parsed.kind == "CHAT_ACK":
+            # Grounded, in-character Microduck reply driven by real mood, spatial map & episodic memory!
+            cov = world.spatial_map.coverage_pct
+            mood = mind.mood.lower()
+            lm_names = list(world.spatial_map.landmarks.keys())
+            low = text.lower()
+            if any(w in low for w in ("funny", "joke", "laugh", "haha", "silly", "drama", "hero", "epic", "bold", "brave", "dare")):
+                if mood in ("PROUD", "EXCITED", "PLAYFUL"):
+                    parsed.reply_text = (
+                        f"*proud chirp* Oh, you think that was something? I'm feeling {mood} and I've already mapped {cov:.0f}% of this arena — watch me!"
+                    )
+                    parsed.duck_voice_cue = "wheee"
+                else:
+                    parsed.reply_text = (
+                        f"*tilts head* Feeling {mood} right now, but I'm ready for whatever plot twist you throw at me!"
+                    )
+                    parsed.duck_voice_cue = "inquire"
+            elif any(w in low for w in ("miss", "trip", "oops", "careful", "fall", "wobble", "sorry")):
+                parsed.reply_text = (
+                    f"*sheepish coo* Hey, bipedal physics is hard! My balance is {world.stability.lower()} and I'll nail it next try."
+                )
+                parsed.duck_voice_cue = "coo"
+            elif any(w in low for w in ("good", "nice", "great", "awesome", "amazing", "bravo", "well done", "proud")):
+                parsed.reply_text = (
+                    f"*happy beak tap* Quack! Thanks — that puts my mood at {mood} ({len(mind.completed_log)} goals logged)!"
+                )
+                parsed.duck_voice_cue = "greet"
+            else:
+                lm_hint = f" I've got {', '.join(lm_names)} pinned on my map." if lm_names else ""
+                parsed.reply_text = (
+                    f"*chirp* Heard you! I'm feeling {mood} with {cov:.0f}% of the room mapped.{lm_hint}"
+                )
+                parsed.duck_voice_cue = "chirp"
+
+        if hasattr(mind, "episodic_memory"):
+            mind.episodic_memory.record_dialogue(t_s=t, speaker="HUMAN", text=text, tone="verbal")
+            if parsed.reply_text:
+                mind.episodic_memory.record_dialogue(
+                    t_s=t,
+                    speaker="MICRODUCK",
+                    text=parsed.reply_text,
+                    tone=mind.mood.lower(),
+                )
+
         return parsed
+
+    def _compose_mission_reply(
+        self,
+        obj: Objective,
+        mind: AutonomousDuckMind,
+        world: WorldState,
+        raw_text: str,
+    ) -> str:
+        """Generate a lively, physics-grounded conversational reply when accepting a mission."""
+        cov = world.spatial_map.coverage_pct
+        clear = world.forward_clearance_m
+        mood = mind.mood.lower()
+        tone = str(getattr(world, "last_partner_tone", "") or "").lower()
+        kinds = [s.kind for s in obj.steps]
+        step_summary = " -> ".join(s.describe() for s in obj.steps)
+
+        if "SOMERSAULT" in kinds:
+            if world.is_fallen or world.tilt_deg > 50.0:
+                return f"*wiggles feet* Okay, okay — tipped to {world.tilt_deg:.0f}°! Firing tucked roll recovery now!"
+            if clear < 1.15:
+                if tone == "comedy":
+                    return f"*checks room* Tight runway ({clear:.2f} m) — turning to open floor first so I don't flip into furniture!"
+                if tone == "drama":
+                    return f"Forward runway is tight ({clear:.2f} m) — pivoting to clear floor before launching the somersault!"
+                return f"Forward clearance is {clear:.2f} m — lining up on open floor first, then sticking the somersault!"
+            if tone == "comedy":
+                return f"*fluffs feathers* Stunt double? Please — clearance is {clear:.2f} m, watch 15 servos stick this somersault!"
+            if tone == "drama":
+                return f"*locks gaze forward* Clear runway ({clear:.2f} m) — launching a fearless somersault now!"
+            if tone == "coach":
+                return f"Copy, Coach — forward clearance reads {clear:.2f} m; committing to a clean somersault."
+            return f"Watch this! {clear:.2f} m of open runway — launching a somersault."
+
+        if "KICK_BALL" in kinds:
+            rng = f"{world.visual_range_m:.2f} m" if world.ball_visible else "my mapped coordinates"
+            if tone == "comedy":
+                return f"*indignant quack* Nobody lets a red ball talk trash! Locking onto {rng} and sending it flying!"
+            if tone == "drama":
+                return f"Target acquired at {rng}! Advancing on the crimson sphere — brace for impact!"
+            if tone == "coach":
+                return f"Locked on at {rng} — lining up my striker approach and kicking the ball."
+            return f"On it! Locking onto the red ball ({rng}) to line up a kick."
+
+        if "BEAK_BOOP" in kinds:
+            if tone in ("comedy", "twist"):
+                return f"*mischievous chirp* One gentle tactical boop coming right up — feeling {mood}!"
+            return f"Heading over to give the red ball a playful boop!"
+
+        if "GREET_HUMAN" in kinds:
+            if tone == "heartfelt":
+                return f"*warm chirp* Coming right over! Mapping {cov:.0f}% of the room is way better with you here."
+            if tone == "drama":
+                return f"*proud beak tap* Reporting in, partner — {cov:.0f}% of this sector is mapped and I'm still standing!"
+            return f"*happy chirp* Turning to greet you — feeling {mood} with {cov:.0f}% of the room mapped!"
+
+        if "PATROL" in kinds or "SCAN_ROOM" in kinds:
+            if tone == "drama":
+                return f"Moving out on recon — {cov:.0f}% mapped so far, pushing toward the unexplored frontier!"
+            if tone == "coach":
+                return f"Starting frontier sweep from {cov:.0f}% coverage — logging new obstacles on my 2D map."
+            return f"Exploring the unexplored frontier! Room map is at {cov:.0f}% so far."
+
+        if "DUCKMOTION_MOOD" in kinds or "DEEP_BOW" in kinds:
+            target = (obj.steps[0].target or "bow").replace("proud_bow", "bow").replace("_", " ")
+            if target == "bow":
+                if tone == "comedy":
+                    return "*theatrical flourish* Thank you, thank you — please, no flash photography while I take a bow!"
+                if tone == "drama":
+                    return "*bows with honor* A true champion salutes the arena!"
+                return "*happy coo* Taking a bow!"
+            if target == "shy":
+                return "*tucks beak bashfully* Oh stop, you're making my servos blush..."
+            if target == "proud strut":
+                return f"*puffs chest* Watch the stride — mood is {mood} and I own this floor!"
+
+        if "SPIN" in kinds:
+            return f"*excited chirp* Spinning it up — feeling {mood}!"
+
+        return f"On it! Switching to: {step_summary}."
 
     def synthesize_duck_chirp(self, cue_name: str) -> np.ndarray:
         """Render an authentic procedural Microduck vocalization waveform (48 kHz float32)."""

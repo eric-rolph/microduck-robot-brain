@@ -181,10 +181,13 @@ class AutonomousMicroduckRuntime:
         # Control loop state
         self._tick: int = 0
         self._step_ticks: int = 0
-        self._active_step_sig: tuple[str, str, int] = ("", "", -1)
+        self._active_step_sig: tuple[str, str, int, int] = ("", "", -1, -1)
         self._last_decision: Optional[MindDecision] = None
         self._last_action = np.zeros(15, dtype=np.float32)
         self._prev_qvel = np.zeros(15, dtype=np.float32)
+        self._last_cmd_vel = (0.0, 0.0)
+        self._step_min_ball_range_m: Optional[float] = None
+        self._approach_grace_ticks: int = 0
 
         # Smooth cosine cross-fade state across every skill / DuckMotion transition
         self._prev_applied_tgt = self.default_q.copy()
@@ -207,6 +210,8 @@ class AutonomousMicroduckRuntime:
     def _begin_step_transition(self, obs: RobotObservation, step: BehaviorStep, *, blend_ticks: int = 10) -> None:
         self._step_ticks = 0
         self._step_start_ball_range_m = float(self.world.visual_range_m) if self.world.ball_visible else None
+        self._step_min_ball_range_m = self._step_start_ball_range_m
+        self._approach_grace_ticks = 0
         self._step_ever_saw_ball = bool(self.world.ball_visible)
         self._blend_from_tgt = self._prev_applied_tgt.copy()
         self._blend_total = max(1, blend_ticks)
@@ -228,6 +233,7 @@ class AutonomousMicroduckRuntime:
         cmd[0] = float(np.clip(vx, -0.45, 0.56))
         cmd[1] = float(np.clip(vy, -0.28, 0.28))
         cmd[2] = float(np.clip(vyaw, -2.5, 2.5))
+        self._last_cmd_vel = (float(cmd[0]), float(cmd[1]))
         return self._skills["velocity"].infer(obs, self._prev_qvel, self._last_action, cmd)
 
     def _step_episodic(
@@ -259,7 +265,13 @@ class AutonomousMicroduckRuntime:
         norm_yz = math.sqrt(gy * gy + gz * gz)
         pitch = math.atan2(-gx, norm_yz) if norm_yz > 1e-4 or abs(gx) > 1e-4 else 0.0
         self.world.update_orientation(roll, pitch)
-        self.world.integrate_yaw_delta(float(obs.gyro_3[2]) * DT_CTRL, now_s=obs.now_s)
+        self.world.integrate_motion(
+            self._last_cmd_vel[0] * 0.72,
+            self._last_cmd_vel[1] * 0.72,
+            float(obs.gyro_3[2]) * DT_CTRL,
+            DT_CTRL,
+            now_s=obs.now_s,
+        )
 
         # 2. Drain any incoming verbal utterances non-blockingly
         #    Run cognitive think BEFORE answering pure STATUS_QUERY so introspection reflects freshest sensors!
@@ -310,7 +322,8 @@ class AutonomousMicroduckRuntime:
             )
 
         step = decision.active_step
-        sig = (decision.active_objective.objective_id, step.kind, decision.active_objective.step_index)
+        # Include `step.retries` so every closed-loop retry cleanly resets `_step_ticks`!
+        sig = (decision.active_objective.objective_id, step.kind, decision.active_objective.step_index, step.retries)
         if sig != self._active_step_sig:
             blend_n = 4 if step.kind in ("KICK_BALL", "SOMERSAULT", "STOP") else 10
             self._begin_step_transition(obs, step, blend_ticks=blend_n)
@@ -352,9 +365,16 @@ class AutonomousMicroduckRuntime:
             tgt[8] = 0.14 * math.sin(self._step_ticks * 0.06)
             step_done = self._step_ticks >= max_step_ticks
         elif step.kind == "PATROL":
-            vyaw = 0.35 * math.sin(self._step_ticks * 0.035)
-            vx = 0.36 if not self.world.obstacle_close else 0.0
-            act, tgt = _safe_vel(vx, 0.0, vyaw)
+            # Frontier-driven spatial exploration: steer toward unvisited map regions instead of blind wandering!
+            if self.world.obstacle_close or self.world.forward_clearance_m < 0.42:
+                turn_dir = self.world.best_open_turn_direction()
+                act, tgt = _safe_vel(0.0, 0.0, 1.30 * turn_dir)
+            else:
+                f_bearing, f_dist, _ = self.world.spatial_map.suggest_frontier_bearing()
+                vyaw = float(np.clip(1.65 * f_bearing, -1.35, 1.35))
+                vx = 0.38 if abs(f_bearing) < 0.65 else 0.16
+                act, tgt = _safe_vel(vx, 0.0, vyaw)
+                tgt[7] = float(np.clip(0.55 * f_bearing, -0.45, 0.45))  # look toward frontier
             step_done = self._step_ticks >= max_step_ticks
         elif step.kind == "AVOID_OBSTACLE":
             # Steer intelligently toward whichever 8x8 ToF sector (left vs right) has greater open room!
@@ -382,8 +402,8 @@ class AutonomousMicroduckRuntime:
             if self.world.person_visible:
                 bearing = self.world.person_bearing_rad
             else:
-                mem_p = self.world.spatial_memory.get("person", obs.now_s)
-                bearing = mem_p.bearing_rad if mem_p is not None else 0.0
+                mem_p = self.world.remembered_bearing("person", obs.now_s)
+                bearing = mem_p[0] if mem_p is not None else 0.0
             vyaw = float(np.clip(1.8 * bearing, -1.6, 1.6)) if abs(bearing) > 0.08 else 0.0
             act, tgt = _safe_vel(0.0, 0.0, vyaw)
             tgt[8] = 0.22 * math.sin(self._step_ticks * 0.16)  # friendly head tilt
@@ -392,7 +412,10 @@ class AutonomousMicroduckRuntime:
         elif step.kind == "APPROACH_BALL":
             if self.world.ball_visible:
                 self._step_ever_saw_ball = True
-                dist = max(0.0, self.world.visual_range_m - 0.174)
+                cur_r = float(self.world.visual_range_m)
+                if self._step_min_ball_range_m is None or cur_r < self._step_min_ball_range_m:
+                    self._step_min_ball_range_m = cur_r
+                dist = max(0.0, cur_r - 0.174)
                 bearing = self.world.visual_bearing_rad
                 vx = float(np.clip(2.0 * dist * max(0.0, math.cos(bearing)), 0.0, 0.50))
                 if dist > 0.035 and abs(bearing) < 0.45 and vx < 0.34:
@@ -403,21 +426,40 @@ class AutonomousMicroduckRuntime:
                 tgt[5] = 0.34
                 tgt[6] = 0.62
                 tgt[7] = float(np.clip(0.8 * bearing, -0.45, 0.45))
-                if self.world.visual_range_m <= 0.205 and abs(bearing) < 0.18 and self._step_ticks > 15:
+                if cur_r <= 0.225 and abs(bearing) < 0.22 and self._step_ticks > 12:
                     step_done = True
                     step_outcome = "SUCCESS"
             else:
-                # Use short-term SpatialObjectMemory to turn directly back toward last-known ball direction!
-                mem_b = self.world.spatial_memory.get("red_ball", obs.now_s)
-                search_dir = (1.0 if mem_b.bearing_rad >= 0.0 else -1.0) if mem_b is not None else 1.0
-                act, tgt = _safe_vel(0.0, 0.0, 1.05 * search_dir)
-            if (not step_done) and self._step_ticks >= max_step_ticks:
+                # Use 2D Allocentric Cognitive Map landmark coordinates to turn directly back toward the ball!
+                mem_b = self.world.remembered_bearing("red_ball", obs.now_s)
+                if mem_b is not None:
+                    b_rad, b_dist, _ = mem_b
+                    vyaw = float(np.clip(1.9 * b_rad, -1.6, 1.6))
+                    vx = 0.24 if (abs(b_rad) < 0.40 and b_dist > 0.45 and not self.world.obstacle_close) else 0.0
+                    act, tgt = _safe_vel(vx, 0.0, vyaw)
+                else:
+                    act, tgt = _safe_vel(0.0, 0.0, 1.15)
+            # Progress-aware grace: if Microduck actively closed significant distance and is nearly in strike range,
+            # extend budget smoothly instead of aborting right at the finish line!
+            effective_max_ticks = max_step_ticks + self._approach_grace_ticks
+            if (
+                not step_done
+                and self._step_ticks >= effective_max_ticks
+                and self._approach_grace_ticks < 85
+                and self.world.ball_visible
+                and self.world.visual_range_m < 0.52
+                and self._step_start_ball_range_m is not None
+                and (self._step_start_ball_range_m - self.world.visual_range_m) >= 0.14
+            ):
+                self._approach_grace_ticks += 55
+                effective_max_ticks = max_step_ticks + self._approach_grace_ticks
+            if (not step_done) and self._step_ticks >= effective_max_ticks:
                 step_done = True
                 # Closed-loop check: if we never saw or never got within strike range, report FAILURE so mind can retry/replan!
                 if not self.world.ball_visible and not self._step_ever_saw_ball:
                     step_outcome = "FAILURE"
                     outcome_detail = "ball_not_visible"
-                elif self.world.ball_visible and self.world.visual_range_m > 0.32:
+                elif self.world.ball_visible and self.world.visual_range_m > 0.30:
                     step_outcome = "FAILURE"
                     outcome_detail = f"ball_still_far_{self.world.visual_range_m:.2f}m"
         elif step.kind == "BEAK_BOOP":

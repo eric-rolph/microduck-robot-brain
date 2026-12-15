@@ -10,6 +10,8 @@ from collections import deque
 import math
 from typing import Any, Literal, Optional
 
+from .cognitive_memory import AllocentricSpatialMap
+
 StateLevel = Literal["LOW", "MEDIUM", "HIGH"]
 
 
@@ -237,15 +239,21 @@ class WorldState:
         self.tof_center_clearance_m: float = 2.0
         self.tof_right_clearance_m: float = 2.0
 
-        # Egocentric short-term spatial memory (persists ball/person/object bearings across head/body turns!)
+        # Egocentric short-term spatial memory + persistent 2D allocentric cognitive map
         self.spatial_memory = SpatialObjectMemory(half_life_s=20.0)
+        self.spatial_map = AllocentricSpatialMap(size_m=4.0, resolution_m=0.10, landmark_half_life_s=65.0)
         self._last_world_ts: float = 0.0
 
     def update_orientation(self, roll: float, pitch: float) -> StateLevel:
-        """Update stability from roll/pitch deviation."""
+        """Update stability, near-fall arrest, and autonomous fall-recovery flag from IMU roll/pitch."""
         deviation = math.sqrt(roll**2 + pitch**2)
         self.tilt_deg = math.degrees(deviation)
         self.is_near_fall = (self.tilt_deg > 25.0)
+        # Latch fall state above 58 deg tilt; clear cleanly once upright below 38 deg
+        if self.tilt_deg > 58.0:
+            self.is_fallen = True
+        elif self.tilt_deg < 38.0:
+            self.is_fallen = False
         # Higher deviation means lower stability metric
         stability_score = max(0.0, 1.0 - deviation)
         self.stability = self.stability_trigger.update(stability_score)
@@ -300,6 +308,7 @@ class WorldState:
             self.person_range_m = float(range_m)
             self.person_waving = bool(waving)
             self.spatial_memory.observe("person", bearing_rad, range_m, self._last_world_ts)
+            self.spatial_map.observe_landmark("person", bearing_rad, range_m, self._last_world_ts)
         elif not self.person_visible:
             self.person_waving = False
         return self.person_visible
@@ -319,12 +328,44 @@ class WorldState:
             self.novel_object_bearing_rad = float(bearing_rad)
             self.novel_object_range_m = float(range_m)
             self.spatial_memory.observe(label, bearing_rad, range_m, self._last_world_ts)
+            self.spatial_map.observe_landmark(label, bearing_rad, range_m, self._last_world_ts)
 
     def integrate_yaw_delta(self, dyaw_rad: float, now_s: Optional[float] = None) -> None:
         """Update egocentric spatial object memory as Microduck rotates."""
         if now_s is not None:
             self._last_world_ts = float(now_s)
         self.spatial_memory.integrate_yaw_delta(dyaw_rad)
+
+    def integrate_motion(
+        self,
+        vx_body: float,
+        vy_body: float,
+        dyaw_rad: float,
+        dt_s: float,
+        now_s: Optional[float] = None,
+    ) -> None:
+        """Advance both egocentric yaw memory and 2D allocentric cognitive map via odometry."""
+        if now_s is not None:
+            self._last_world_ts = float(now_s)
+        self.spatial_memory.integrate_yaw_delta(dyaw_rad)
+        self.spatial_map.integrate_motion(vx_body, vy_body, dyaw_rad, dt_s)
+
+    def sync_world_pose(self, x: float, y: float, yaw: float, now_s: Optional[float] = None) -> None:
+        """Anchor 2D cognitive map pose (e.g. from visual odometry or simulator state)."""
+        if now_s is not None:
+            self._last_world_ts = float(now_s)
+        self.spatial_map.sync_pose(x, y, yaw)
+
+    def remembered_bearing(self, label: str, now_s: Optional[float] = None) -> Optional[tuple[float, float, float]]:
+        """Query `(bearing_rad, range_m, confidence)` from 2D allocentric map first, falling back to polar memory."""
+        t = self._last_world_ts if now_s is None else float(now_s)
+        lm = self.spatial_map.get_landmark_egocentric(label, t)
+        if lm is not None:
+            return lm
+        e = self.spatial_memory.get(label, t)
+        if e is not None:
+            return (e.bearing_rad, e.range_m, e.confidence)
+        return None
 
     def best_open_turn_direction(self) -> float:
         """Return +1.0 (turn left) or -1.0 (turn right) toward whichever ToF sector has more open room."""
@@ -412,6 +453,19 @@ class WorldState:
                     self.tof_left_clearance_m = min(left_m)
                 if right_m:
                     self.tof_right_clearance_m = min(right_m)
+                # Project full 8-column horizontal ToF azimuth fan into Microduck's 2D cognitive map
+                beams: list[tuple[float, float]] = []
+                for c in range(cols):
+                    col_vals = [
+                        distance_mm[r * cols + c] / 1000.0
+                        for r in range(mid_r0, mid_r1)
+                        if distance_mm[r * cols + c] > 10
+                    ]
+                    if col_vals:
+                        az = math.radians(24.0 - c * (48.0 / max(1, cols - 1)))
+                        beams.append((az, min(col_vals)))
+                if beams:
+                    self.spatial_map.update_from_tof_fan(beams)
 
                 # Bottom-row cliff check: sudden steep drop (> 0.65m looking downward) indicates table edge/stairs
                 bottom_depths_m = [
@@ -443,6 +497,7 @@ class WorldState:
         self.visual_track_id = track_id
         if locked:
             self.spatial_memory.observe("red_ball", bearing_rad, range_m, self._last_world_ts)
+            self.spatial_map.observe_landmark("red_ball", bearing_rad, range_m, self._last_world_ts)
         self.update_ball_visible(locked)
 
     def to_dict(self) -> dict[str, Any]:
@@ -466,6 +521,8 @@ class WorldState:
             "tof_center_clearance_m": round(self.tof_center_clearance_m, 3),
             "tof_right_clearance_m": round(self.tof_right_clearance_m, 3),
             "spatial_memory": self.spatial_memory.snapshot(self._last_world_ts),
+            "spatial_map": self.spatial_map.to_snapshot(self._last_world_ts),
+            "map_coverage_pct": self.spatial_map.coverage_pct,
             "tilt_deg": self.tilt_deg,
             "is_near_fall": self.is_near_fall,
             "target_locked": self.target_locked,

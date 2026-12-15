@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 import uuid
 
+from .cognitive_memory import EpisodicMemory, ObjectiveTelemetryLedger
 from .world_state import WorldState
 
 ObjectiveSource = Literal["SAFETY", "VERBAL_COMMAND", "PERCEPTION_EVENT", "INTRINSIC_DRIVE"]
@@ -75,6 +76,14 @@ class BehaviorStep:
     def describe(self) -> str:
         if self.kind == "REPOSITION_OPEN_SPACE":
             return "line up on the open floor"
+        if self.kind == "GREET_HUMAN":
+            return "turn and greet you"
+        if self.kind == "APPROACH_BALL":
+            return "line up on the red ball"
+        if self.kind == "KICK_BALL":
+            return "kick the red ball"
+        if self.kind == "BEAK_BOOP":
+            return "boop the red ball"
         if self.kind == "DUCKMOTION_MOOD" and self.target:
             mood_nice = self.target.replace("proud_bow", "bow").replace("_", " ")
             return "take a bow" if mood_nice == "bow" else f"{mood_nice} expression"
@@ -208,6 +217,10 @@ class AutonomousDuckMind:
 
         self.mind_change_log: deque[dict[str, Any]] = deque(maxlen=40)
         self.completed_log: deque[dict[str, Any]] = deque(maxlen=30)
+        self.episodic_memory = EpisodicMemory()
+        self.telemetry_ledger = ObjectiveTelemetryLedger()
+        self._last_coverage_pct: float = 0.0
+        self._last_pose_xy: tuple[float, float] = (0.0, 0.0)
 
         # Cooldowns so Microduck doesn't spam the exact same perceptual trigger endlessly
         self._last_ball_play_ts: float = -999.0
@@ -338,6 +351,20 @@ class AutonomousDuckMind:
                     )
                     self._log_mind_change(t, obj.title, obj.title, "Autonomous showmanship: decided to take a bow after somersault")
 
+            self.telemetry_ledger.on_step_succeeded(obj.objective_id)
+            if step is not None:
+                self.episodic_memory.record_episode(
+                    t_s=t,
+                    kind="STEP_DONE",
+                    title=obj.title,
+                    outcome="SUCCESS",
+                    location_xy=self._last_pose_xy,
+                    target=step.target,
+                    detail=detail or step.kind,
+                    mood=self.mood,
+                    skill_key=step.kind,
+                )
+
             obj.step_index += 1
             obj.step_started_ts = t
             if obj.step_index >= len(obj.steps):
@@ -348,11 +375,28 @@ class AutonomousDuckMind:
                     "source": obj.source,
                     "detail": detail or "completed",
                 })
+                self.telemetry_ledger.on_objective_finished(
+                    objective_id=obj.objective_id,
+                    outcome="SUCCESS",
+                    now_s=t,
+                    coverage_pct=self._last_coverage_pct,
+                )
+                self.episodic_memory.record_episode(
+                    t_s=t,
+                    kind="OBJECTIVE_DONE",
+                    title=obj.title,
+                    outcome="SUCCESS",
+                    location_xy=self._last_pose_xy,
+                    target=step.target if step else None,
+                    detail=detail or "completed",
+                    mood=self.mood,
+                )
                 self.active_objective = None
         else:
             # Closed-loop retry for recoverable motor misses BEFORE abandoning the objective!
             if step is not None and step.kind in RETRYABLE_STEPS and step.retries < step.max_retries:
                 step.retries += 1
+                self.telemetry_ledger.on_step_retried(obj.objective_id, reason=detail or f"{step.kind}_retry")
                 self.drives.caution = min(1.0, self.drives.caution + 0.06)
                 if step.kind in ("KICK_BALL", "BEAK_BOOP"):
                     # Re-approach the ball cleanly at its new physics position before retrying!
@@ -362,8 +406,11 @@ class AutonomousDuckMind:
                     else:
                         obj.steps.insert(
                             obj.step_index,
-                            BehaviorStep(kind="APPROACH_BALL", target=step.target or "red_ball", duration_s=3.2, voice_cue="inquire"),
+                            BehaviorStep(kind="APPROACH_BALL", target=step.target or "red_ball", duration_s=3.6, voice_cue="inquire"),
                         )
+                elif step.kind == "APPROACH_BALL" and detail == "ball_not_visible":
+                    # Insert a short targeted scan before retrying approach so we re-acquire the landmark
+                    step.duration_s = max(step.duration_s, 4.0)
                 obj.step_started_ts = t
                 self._log_mind_change(
                     t,
@@ -376,6 +423,24 @@ class AutonomousDuckMind:
             # Exhausted retries or non-retryable failure -> record disappointment and move on cleanly
             self.drives.satisfaction = max(0.0, self.drives.satisfaction - 0.18)
             self.drives.caution = min(1.0, self.drives.caution + 0.15)
+            self.telemetry_ledger.on_objective_finished(
+                objective_id=obj.objective_id,
+                outcome="FAILURE",
+                now_s=t,
+                coverage_pct=self._last_coverage_pct,
+                failure_reason=detail or (step.kind if step else "aborted"),
+            )
+            self.episodic_memory.record_episode(
+                t_s=t,
+                kind="OBJECTIVE_FAIL",
+                title=obj.title,
+                outcome="FAILURE",
+                location_xy=self._last_pose_xy,
+                target=step.target if step else None,
+                detail=detail or (step.kind if step else "aborted"),
+                mood=self.mood,
+                skill_key=step.kind if step else None,
+            )
             self._log_mind_change(
                 t,
                 obj.title,
@@ -408,25 +473,37 @@ class AutonomousDuckMind:
         if world.battery_percent < 30.0:
             self.drives.fatigue += 0.03 * dt
 
-        # Curiosity grows gently when idle/patrolling, rises on novel sights or sounds
+        # Curiosity adapts dynamically to REAL spatial map coverage (avoids permanent 1.00 peg!)
+        cov = world.spatial_map.coverage_pct
+        self._last_coverage_pct = cov
+        self._last_pose_xy = (world.spatial_map.pose_x, world.spatial_map.pose_y)
         if active_kind in ("PATROL", "SCAN_ROOM", "IDLE"):
-            self.drives.curiosity += 0.018 * dt
+            if cov < 40.0:
+                self.drives.curiosity += 0.014 * dt
+            elif cov > 55.0:
+                self.drives.curiosity -= 0.028 * dt
+            else:
+                self.drives.curiosity -= 0.006 * dt
+        elif cov > 45.0:
+            self.drives.curiosity -= 0.010 * dt
         if world.ball_visible or world.novel_object_label:
-            self.drives.curiosity += 0.04 * dt
-            self.drives.playfulness += 0.035 * dt
+            self.drives.curiosity += 0.015 * dt
+            self.drives.playfulness += 0.028 * dt
         else:
-            self.drives.playfulness += 0.008 * dt
+            self.drives.playfulness += 0.006 * dt
 
         if world.person_visible:
-            self.drives.social_affection += (0.06 if world.person_waving else 0.025) * dt
+            self.drives.social_affection += (0.045 if world.person_waving else 0.018) * dt
         else:
-            self.drives.social_affection -= 0.005 * dt
+            self.drives.social_affection -= 0.010 * dt
 
-        # Caution spikes on near-fall, cliff, obstacle, or rough terrain, relaxes when safe
-        if world.is_fallen or world.is_near_fall or world.cliff_detected or world.obstacle_close:
-            self.drives.caution += 0.20 * dt
+        # Caution spikes sharply on real falls/cliffs, gently on close obstacles, and relaxes cleanly when safe
+        if world.is_fallen or world.is_near_fall or world.cliff_detected:
+            self.drives.caution += 0.28 * dt
+        elif world.obstacle_close:
+            self.drives.caution += 0.08 * dt
         else:
-            self.drives.caution -= 0.04 * dt
+            self.drives.caution -= 0.14 * dt
 
         self.drives.clamp()
 
@@ -768,6 +845,14 @@ class AutonomousDuckMind:
 
             self.active_objective = best_obj
             best_obj.step_started_ts = now_s
+            self.telemetry_ledger.on_objective_started(
+                objective_id=best_obj.objective_id,
+                title=best_obj.title,
+                source=best_obj.source,
+                now_s=now_s,
+                coverage_pct=world.spatial_map.coverage_pct,
+                steps_planned=len(best_obj.steps),
+            )
             switched = True
             switch_reason = (
                 f"Switched '{prev_title}' ({prev_score:.1f}) -> '{best_obj.title}' ({best_score:.1f}): {best_obj.reason}"
@@ -875,6 +960,8 @@ class AutonomousDuckMind:
             "drives": self.drives.to_dict(),
             "recent_mind_changes": list(self.mind_change_log)[-5:],
             "recent_completions": list(self.completed_log)[-5:],
+            "episodic_memory": self.episodic_memory.snapshot(),
+            "telemetry_summary": self.telemetry_ledger.summary(),
         }
         if world is not None:
             snap["survival"] = {
@@ -885,6 +972,8 @@ class AutonomousDuckMind:
                 "is_brownout_risk": world.is_brownout_risk,
                 "stability": world.stability,
                 "forward_clearance_m": round(world.forward_clearance_m, 2),
+                "map_coverage_pct": world.spatial_map.coverage_pct,
+                "known_landmarks": sorted(world.spatial_map.landmarks.keys()),
             }
         return snap
 
@@ -908,6 +997,13 @@ class AutonomousDuckMind:
         elif snap["planned_next_candidates"]:
             top_next = snap["planned_next_candidates"][0]
             parts.append(f"Next I want to {top_next['title'].lower()}.")
+
+        # Spatial & episodic memory awareness when asked about memory/map/where
+        if world is not None and any(w in low for w in ("memory", "remember", "map", "where", "room", "explore")):
+            cov = world.spatial_map.coverage_pct
+            lms = list(world.spatial_map.landmarks.keys())
+            lm_str = f" and I remember {', '.join(lms)}" if lms else ""
+            parts.append(f"I've mapped {cov:.0f}% of this room{lm_str}.")
 
         # Health / feeling details if asked or noteworthy
         if any(w in low for w in ("feel", "mood", "battery", "health", "temp", "tired", "status", "how are")):
