@@ -1,17 +1,14 @@
-"""Live Interactive Microduck Sandbox (50 Hz MuJoCo + Duck Brain v2 + Real Vision/SLM + Web Cockpit).
+"""Microduck Interactive Studio (50 Hz MuJoCo + Duck Brain v2 + Prompt-to-Duck + .bvh/.mp4 Drop + MP4 Recording).
 
-Wires all real trained components into a single playable real-time sandbox:
-  - Tier 1: `ExecutiveV3Bridge` (`microduck_executive_v3_q4_k_m.gguf` via optional `llama_cpp`
-    with instant deterministic `VerbalMissionProcessor` fallback) + optional live microphone bus.
-  - Tier 2: `Sim2RealVisionBridge` running `head_camera_detector_sim2real_s.onnx` + pure-RGB
-    red-ball centroid localization on rendered `head_camera` frames (zero ground-truth cheats)
-    and real MuJoCo 8x8 raycast ToF depth + 3-sector obstacle clearances.
-  - Tier 3 & 4: Full `AutonomousMicroduckRuntime` (Duck Brain v2 priority arbiter, clearance guard,
-    autonomous post-somersault bow, closed-loop kick verification & retry, 50 Hz balance arrest,
-    15-DOF `mouth-v1` ONNX suite + `UniversalDuckMotionPlayer`).
-  - Interactive Web Cockpit (stdlib HTTP + SSE + live dual JPEG cameras `/api/frame/arena.jpg`
-    and `/api/frame/eyecam.jpg`, voice/text command bar, click-to-place red ball, push impulse,
-    rebuild tower, pause/resume, and E-STOP).
+Runs a real-time 50 Hz MuJoCo workshop arena with three interactive modes inside one studio:
+  1. Duck Brain v2 Autonomy: real `head_camera_detector_sim2real_s.onnx` + pure-RGB ball detection,
+     `microduck_executive_v3_q4_k_m.gguf` (optional `llama_cpp` with deterministic fallback),
+     8x8 raycast ToF, voice/text missions, red ball, 6-block tower, and push disturbances.
+  2. Live Prompt-to-Duck Choreography: type any natural-language sequence and stream unseen
+     3-dataset mocap clips live at 50 Hz on `v4_pi_fast` (521 KiB), `v5_expressive`, or `v4_mouth_v1`.
+  3. Drag-and-Drop `.bvh` / `.npz` / `.mp4` Playback + 1-Click MP4 Recording: drop any motion file
+     into the browser to retarget & play live on Microduck, frame with studio camera presets, and
+     record/download H.264 `+faststart` MP4 clips directly from the browser.
 """
 
 from __future__ import annotations
@@ -23,6 +20,9 @@ import io
 import json
 import math
 from pathlib import Path
+import re
+import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Optional
@@ -32,6 +32,17 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .autonomous_runtime import AutonomousMicroduckRuntime, DT_CTRL, RobotObservation, WORLD_DOWN
+from .prompt_to_duck import plan_choreography_from_prompt
+from .universal_duckmotion_player import (
+    DEFAULT_HELD_OUT_5K_BANK,
+    DEFAULT_UNIVERSAL_V4_ONNX,
+    DEFAULT_UNIVERSAL_V4_PI_ONNX,
+    DEFAULT_UNIVERSAL_V5_ONNX,
+    MotionBankIndex,
+    MotionClipTrajectory,
+    UniversalDuckMotionPlayer,
+)
+from .video2duck_cli import Video2DuckError, load_input_clip
 from .vision.head_camera import HeadCameraOnnxDetector
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +53,13 @@ DEFAULT_EXECUTIVE_GGUF = (
     ROOT / "models" / "colab_distilled" / "executive_v3" / "microduck_executive_v3_q4_k_m.gguf"
 )
 ROBOT_V2026_XML = ROOT / "microduck_brain" / "sim" / "mjcf" / "v2026_12" / "robot_allcollisions.xml"
+RECORDINGS_DIR = ROOT / "output" / "studio_recordings"
+
+STUDIO_POLICIES: dict[str, tuple[str, Path]] = {
+    "v4_pi_fast": ("v4_pi_fast (521 KiB · 41 kHz)", DEFAULT_UNIVERSAL_V4_PI_ONNX),
+    "v5_expressive": ("v5_expressive (126-D · Contact-Aware)", DEFAULT_UNIVERSAL_V5_ONNX),
+    "v4_mouth_v1": ("v4_mouth_v1 (124-D · Teacher)", DEFAULT_UNIVERSAL_V4_ONNX),
+}
 
 EXECUTIVE_SYSTEM_PROMPT = (
     "You are Microduck's stateless Tier-1 Robot Executive planner. "
@@ -65,6 +83,7 @@ TOWER_LAYOUT: tuple[tuple[str, tuple[float, float, float], tuple[float, float, f
     ("blk_4", (TOWER_X, TOWER_Y + 0.031, 0.084), (0.82, 0.30, 0.34, 1.0)),
     ("blk_5", (TOWER_X, TOWER_Y, 0.140), (0.95, 0.76, 0.24, 1.0)),
 )
+MAX_RECORDING_FRAMES = 1500  # 60 s @ 25 FPS
 
 
 @dataclass
@@ -78,6 +97,22 @@ class VisionSummary:
     onnx_detections: list[dict[str, Any]] = field(default_factory=list)
     inference_ms: float = 0.0
     backend: str = "rgb+onnx"
+
+
+@dataclass
+class ActiveMotionPlayback:
+    """Active live Universal DuckMotion playback state inside the 50 Hz physics loop."""
+
+    label: str
+    policy_key: str
+    clip: MotionClipTrajectory
+    segments: list[dict[str, Any]] = field(default_factory=list)
+    frame_idx: int = 0
+    rmse_sum: float = 0.0
+    rmse_count: int = 0
+    blend_from_tgt: Optional[np.ndarray] = None
+    blend_rem: int = 0
+    blend_total: int = 10
 
 
 class ExecutiveV3Bridge:
@@ -172,7 +207,6 @@ class Sim2RealVisionBridge:
         h, w = rgb.shape[:2]
         out = VisionSummary(backend=self.backend)
 
-        # 1. Run real trained YOLO11s sim-to-real ONNX detector
         if self._detector is not None:
             try:
                 dets = self._detector.detect(rgb)
@@ -189,7 +223,6 @@ class Sim2RealVisionBridge:
             except Exception:
                 pass
 
-        # 2. Pure-RGB red soccer ball segmentation (no MuJoCo ground truth!)
         r = rgb[:, :, 0].astype(np.float32)
         g = rgb[:, :, 1].astype(np.float32)
         b = rgb[:, :, 2].astype(np.float32)
@@ -222,7 +255,6 @@ def build_sandbox_mujoco_model() -> mujoco.MjModel:
     spec.visual.headlight.ambient = [0.46, 0.44, 0.41]
     spec.visual.headlight.diffuse = [0.65, 0.63, 0.60]
 
-    # Warm sunlit studio sky & oak-toned checker workshop floor
     tex = spec.add_texture()
     tex.name = "workshop_floor_tex"
     tex.type = mujoco.mjtTexture.mjTEXTURE_2D
@@ -245,14 +277,12 @@ def build_sandbox_mujoco_model() -> mujoco.MjModel:
     floor.material = "workshop_floor_mat"
     floor.friction = [1.0, 0.005, 0.0001]
 
-    # Studio directional light
     l1 = spec.worldbody.add_light()
     l1.pos = [1.4, -1.6, 2.6]
     l1.dir = [-0.25, 0.35, -0.90]
     l1.diffuse = [0.88, 0.85, 0.80]
     l1.castshadow = True
 
-    # Subtle workshop perimeter curbs (visible to 8x8 ToF!)
     for name, pos, size in (
         ("wall_north", [0.0, 1.55, 0.16], [1.65, 0.04, 0.16]),
         ("wall_south", [0.0, -1.55, 0.16], [1.65, 0.04, 0.16]),
@@ -266,7 +296,6 @@ def build_sandbox_mujoco_model() -> mujoco.MjModel:
         g.size = size
         g.rgba = [0.68, 0.58, 0.46, 1.0]
 
-    # Free-body crimson soccer ball
     b_body = spec.worldbody.add_body()
     b_body.name = "red_ball"
     b_body.pos = [0.46, 0.04, BALL_RADIUS_M + 0.002]
@@ -281,7 +310,6 @@ def build_sandbox_mujoco_model() -> mujoco.MjModel:
     b_geom.rgba = [0.88, 0.14, 0.12, 1.0]
     b_geom.friction = [0.45, 0.002, 0.0001]
 
-    # 6-block wooden pyramid tower
     for bname, bpos, brgba in TOWER_LAYOUT:
         tb = spec.worldbody.add_body()
         tb.name = bname
@@ -297,7 +325,6 @@ def build_sandbox_mujoco_model() -> mujoco.MjModel:
         tg.rgba = list(brgba)
         tg.friction = [0.82, 0.02, 0.005]
 
-    # Calibrate forward-facing head_camera (if present) or attach one to head body
     a_down = math.radians(-8.0)
     cam_found = False
     for cam in spec.cameras:
@@ -319,8 +346,43 @@ def build_sandbox_mujoco_model() -> mujoco.MjModel:
     return spec.compile()
 
 
+def _encode_rgb_frames_to_mp4(frames: list[np.ndarray], out_path: Path, *, fps: int = 25) -> Path:
+    """Encode a list of (H, W, 3) uint8 RGB frames into a web-ready H.264 +faststart MP4."""
+    import imageio_ffmpeg
+
+    if not frames:
+        raise RuntimeError("No frames captured to encode.")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    h, w = frames[0].shape[:2]
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    cmd = [
+        ff, "-y",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-pix_fmt", "rgb24",
+        "-s", f"{w}x{h}",
+        "-r", str(fps),
+        "-i", "-",
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "22",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        str(out_path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    for fr in frames:
+        proc.stdin.write(np.ascontiguousarray(fr, dtype=np.uint8).tobytes())
+    proc.stdin.close()
+    _, err = proc.communicate(timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {err.decode('utf-8', errors='ignore')[:300]}")
+    return out_path
+
+
 class LiveMicroduckSandbox:
-    """Thread-safe 50 Hz MuJoCo + Duck Brain v2 + Real ONNX Vision + Executive SLM engine."""
+    """Thread-safe 50 Hz MuJoCo Studio: Duck Brain v2 + Prompt-to-Duck + .bvh/.mp4 Drop + MP4 Recording."""
 
     def __init__(
         self,
@@ -331,12 +393,14 @@ class LiveMicroduckSandbox:
         enable_mic: bool = False,
         arena_size: tuple[int, int] = (640, 360),
         eyecam_size: tuple[int, int] = (320, 240),
+        recordings_dir: Path = RECORDINGS_DIR,
     ) -> None:
         self.model = build_sandbox_mujoco_model()
         self.data = mujoco.MjData(self.model)
         self.runtime = AutonomousMicroduckRuntime(enable_duckmotion=True)
         self.vision = Sim2RealVisionBridge(enable_onnx=enable_vision_onnx)
         self.executive = ExecutiveV3Bridge(enable_gguf=enable_gguf)
+        self.recordings_dir = Path(recordings_dir)
 
         self._qadr = np.array([int(self.model.joint(n).qposadr[0]) for n in self.runtime.joint_names])
         self._dadr = np.array([int(self.model.joint(n).dofadr[0]) for n in self.runtime.joint_names])
@@ -346,8 +410,12 @@ class LiveMicroduckSandbox:
         self._ball_fadr = int(self.model.jnt_qposadr[self.model.joint("red_ball_free").id])
         self._ball_vadr = int(self.model.jnt_dofadr[self.model.joint("red_ball_free").id])
         self._block_fadrs = [
-            (bname, bpos, int(self.model.jnt_qposadr[self.model.joint(f"{bname}_free").id]),
-             int(self.model.jnt_dofadr[self.model.joint(f"{bname}_free").id]))
+            (
+                bname,
+                bpos,
+                int(self.model.jnt_qposadr[self.model.joint(f"{bname}_free").id]),
+                int(self.model.jnt_dofadr[self.model.joint(f"{bname}_free").id]),
+            )
             for bname, bpos, _ in TOWER_LAYOUT
         ]
 
@@ -362,14 +430,32 @@ class LiveMicroduckSandbox:
         self._last_tof_matrix = np.full((8, 8), 2.0, dtype=np.float32)
         self._last_arena_jpg: bytes = b""
         self._last_eyecam_jpg: bytes = b""
+        self._last_arena_rgb: Optional[np.ndarray] = None
         self._last_tick_res: Any = None
         self._thought_log: list[dict[str, Any]] = []
         self._last_logged_step: str = ""
+        self._last_applied_ctrl = self.runtime.default_q.copy()
 
+        # Studio Prompt-to-Duck & .bvh/.npz/.mp4 live playback state
+        self._studio_players: dict[str, UniversalDuckMotionPlayer] = {}
+        self._held_out_bank: Optional[MotionBankIndex] = None
+        self._active_motion: Optional[ActiveMotionPlayback] = None
+        self._motion_prev_qvel = np.zeros(15, dtype=np.float32)
+        self._upload_status: str = "Ready to drop .bvh, .npz, or .mp4 files."
+
+        # 1-Click MP4 Recording state (captured on physics/GL thread @ 25 FPS)
+        self._is_recording = False
+        self._rec_frames: list[np.ndarray] = []
+        self._rec_started_s = 0.0
+        self._saved_recordings: list[dict[str, Any]] = []
+        self._refresh_saved_recordings_unlocked()
+
+        # Single shared MuJoCo Renderer (strictly created/used on ONE thread on Windows!)
         self._enable_render = bool(enable_render)
         self._arena_size = arena_size
         self._eyecam_size = eyecam_size
         self._ren_arena: Optional[mujoco.Renderer] = None
+        self._cam_mode = "follow"
         self._arena_cam = mujoco.MjvCamera()
         self._arena_cam.type = mujoco.mjtCamera.mjCAMERA_FREE
         self._arena_cam.distance = 1.28
@@ -382,10 +468,39 @@ class LiveMicroduckSandbox:
         if enable_mic:
             self.toggle_microphone(True)
 
+    def _get_held_out_bank(self) -> MotionBankIndex:
+        if self._held_out_bank is None:
+            self._held_out_bank = MotionBankIndex(DEFAULT_HELD_OUT_5K_BANK)
+        return self._held_out_bank
+
+    def _get_studio_player(self, policy_key: str) -> tuple[str, UniversalDuckMotionPlayer]:
+        key = policy_key if policy_key in STUDIO_POLICIES else "v4_pi_fast"
+        _, path = STUDIO_POLICIES[key]
+        if not path.is_file():
+            for fallback_key, (_, fp) in STUDIO_POLICIES.items():
+                if fp.is_file():
+                    key, path = fallback_key, fp
+                    break
+        if key not in self._studio_players:
+            self._studio_players[key] = UniversalDuckMotionPlayer(path)
+        return key, self._studio_players[key]
+
+    def _refresh_saved_recordings_unlocked(self) -> None:
+        if not self.recordings_dir.is_dir():
+            self._saved_recordings = []
+            return
+        recs = []
+        for p in sorted(self.recordings_dir.glob("*.mp4"), key=lambda x: x.stat().st_mtime, reverse=True)[:12]:
+            recs.append({
+                "name": p.name,
+                "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                "url": f"/api/recordings/{p.name}",
+            })
+        self._saved_recordings = recs
+
     def _init_renderers_if_needed(self) -> None:
         if not self._enable_render:
             return
-        # Use ONE shared MuJoCo Renderer (avoids Windows multi-GLContext framebuffer corruption!)
         if self._ren_arena is None:
             self._ren_arena = mujoco.Renderer(
                 self.model, height=self._arena_size[1], width=self._arena_size[0]
@@ -393,18 +508,20 @@ class LiveMicroduckSandbox:
 
     def reset_arena(self) -> None:
         with self._lock:
+            self._active_motion = None
             mujoco.mj_resetData(self.model, self.data)
             self.data.qpos[self._trunk_fadr : self._trunk_fadr + 3] = [0.0, 0.0, 0.148]
             self.data.qpos[self._trunk_fadr + 3 : self._trunk_fadr + 7] = [1.0, 0.0, 0.0, 0.0]
             self.data.qpos[self._qadr] = self.runtime.default_q
             self.data.ctrl[:15] = self.runtime.default_q
+            self._last_applied_ctrl = self.runtime.default_q.copy()
             self._place_ball_unlocked(0.46, 0.04)
             self._rebuild_tower_unlocked()
             mujoco.mj_forward(self.model, self.data)
             self.sim_time_s = 0.0
             self.step_count = 0
             self.runtime = AutonomousMicroduckRuntime(enable_duckmotion=True)
-            self._append_thought("Sandbox initialized — Microduck is awake and scanning the workshop.")
+            self._append_thought("Studio initialized. Ready for Duck Brain missions, prompts, or dropped files.")
 
     def _place_ball_unlocked(self, x: float, y: float) -> None:
         cx = float(np.clip(x, -1.35, 1.35))
@@ -421,11 +538,184 @@ class LiveMicroduckSandbox:
 
     def _append_thought(self, text: str, *, kind: str = "mind") -> None:
         self._thought_log.append({"t_s": round(self.sim_time_s, 1), "kind": kind, "text": text})
-        if len(self._thought_log) > 28:
-            self._thought_log = self._thought_log[-28:]
+        if len(self._thought_log) > 30:
+            self._thought_log = self._thought_log[-30:]
+
+    def _start_motion_clip_unlocked(
+        self,
+        clip: MotionClipTrajectory,
+        *,
+        label: str,
+        policy_key: str = "v4_pi_fast",
+        segments: Optional[list[dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        resolved_key, player = self._get_studio_player(policy_key)
+        q_now = self.data.qpos[self._qadr].astype(np.float32)
+        player.start(clip)
+        player._last_action = np.clip(
+            (q_now[: player.action_dim] - player.default_pose[: player.action_dim]) / max(1e-4, player.action_scale),
+            -2.0,
+            2.0,
+        ).astype(np.float32)
+        self._motion_prev_qvel = self.data.qvel[self._dadr].astype(np.float32).copy()
+        self._active_motion = ActiveMotionPlayback(
+            label=label,
+            policy_key=resolved_key,
+            clip=clip,
+            segments=segments or [
+                {"clause": label, "clip_id": clip.clip_id, "category": clip.category, "start_frame": 0, "end_frame": clip.num_frames}
+            ],
+            frame_idx=0,
+            blend_from_tgt=self._last_applied_ctrl.copy(),
+            blend_rem=10,
+            blend_total=10,
+        )
+        self._append_thought(
+            f"[Studio Motion] Playing '{label}' ({clip.duration_s:.1f}s) on {resolved_key}",
+            kind="motion",
+        )
+        return {
+            "label": label,
+            "policy": resolved_key,
+            "clip_id": clip.clip_id,
+            "frames": clip.num_frames,
+            "duration_s": round(clip.duration_s, 2),
+            "segments": self._active_motion.segments,
+        }
+
+    def play_prompt_choreography(
+        self,
+        prompt: str,
+        *,
+        policy_key: str = "v4_pi_fast",
+        seconds_per_move: float = 2.5,
+    ) -> dict[str, Any]:
+        """Plan and immediately stream a Prompt-to-Duck multi-clip choreography live at 50 Hz."""
+        clean = prompt.strip()
+        if not clean:
+            raise ValueError("Choreography prompt cannot be empty.")
+        max_frames = max(40, int(round(float(np.clip(seconds_per_move, 1.0, 5.0)) * 50.0)))
+        bank = self._get_held_out_bank()
+        plan = plan_choreography_from_prompt(clean, bank=bank, max_frames_per_clip=max_frames, bridge_frames=18)
+        segs = [
+            {
+                "clause": s.clause,
+                "clip_id": s.clip_id,
+                "category": s.category,
+                "start_frame": s.start_frame,
+                "end_frame": s.end_frame,
+            }
+            for s in plan.segments
+        ]
+        with self._lock:
+            return self._start_motion_clip_unlocked(
+                plan.trajectory,
+                label=clean,
+                policy_key=policy_key,
+                segments=segs,
+            )
+
+    def play_preset_motion(self, preset: str, *, policy_key: str = "v4_pi_fast") -> dict[str, Any]:
+        """Play a bundled zero-shot preset clip immediately."""
+        p = preset.strip().lower()
+        if p == "dance":
+            clip, _ = load_input_clip(preset="dance")
+            assert clip is not None
+            with self._lock:
+                return self._start_motion_clip_unlocked(clip, label="MusePose Human Dance (Zero-Shot)", policy_key=policy_key)
+        prompt_map = {
+            "bow": "bow politely",
+            "karate": "perform spin karate",
+            "salsa": "dance salsa",
+            "parkour": "dodge obstacles and sprint forward",
+        }
+        return self.play_prompt_choreography(prompt_map.get(p, p), policy_key=policy_key, seconds_per_move=3.0)
+
+    def play_uploaded_motion(
+        self,
+        filename: str,
+        raw_bytes: bytes,
+        *,
+        policy_key: str = "v4_pi_fast",
+        max_duration_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Retarget and stream an uploaded `.bvh`, `.npz`, or `.mp4` file live on Microduck."""
+        safe_name = Path(filename or "motion.bvh").name
+        ext = Path(safe_name).suffix.lower()
+        if ext not in (".bvh", ".npz", ".mp4", ".mov", ".webm", ".mkv", ".avi"):
+            raise ValueError(f"Unsupported file type '{ext}'. Drop a .bvh, .npz, or .mp4 file.")
+        if not raw_bytes:
+            raise ValueError("Uploaded file is empty.")
+
+        self._upload_status = f"Processing {safe_name}..."
+        with tempfile.TemporaryDirectory(prefix="microduck_studio_up_") as tmp:
+            tmp_dir = Path(tmp)
+            in_file = tmp_dir / safe_name
+            in_file.write_bytes(raw_bytes)
+            try:
+                clip, meta = load_input_clip(
+                    input_path=in_file,
+                    max_duration_s=max_duration_s,
+                    work_dir=tmp_dir,
+                )
+            except Video2DuckError as exc:
+                self._upload_status = f"Upload error: {exc}"
+                raise ValueError(str(exc)) from exc
+            if clip is None:
+                raise ValueError(f"Could not extract motion trajectory from {safe_name}.")
+
+        with self._lock:
+            info = self._start_motion_clip_unlocked(
+                clip,
+                label=f"{safe_name} ({meta.get('input_type', ext.lstrip('.'))})",
+                policy_key=policy_key,
+            )
+            self._upload_status = f"Playing {safe_name} ({clip.duration_s:.1f}s) on {info['policy']}"
+            return info
+
+    def stop_motion_playback(self) -> str:
+        with self._lock:
+            if self._active_motion is not None:
+                lbl = self._active_motion.label
+                self._active_motion = None
+                self._append_thought(f"[Studio Motion] Stopped '{lbl}'; returned to Duck Brain v2.", kind="motion")
+                return f"Stopped motion: {lbl}"
+            return "No active motion playback."
+
+    def start_recording(self) -> dict[str, Any]:
+        with self._lock:
+            self._rec_frames.clear()
+            self._is_recording = True
+            self._rec_started_s = self.sim_time_s
+            self._append_thought("Recording started (25 FPS studio capture).", kind="arena")
+            return {"recording": True, "message": "Recording started"}
+
+    def stop_recording(self) -> dict[str, Any]:
+        with self._lock:
+            self._is_recording = False
+            frames = list(self._rec_frames)
+            self._rec_frames.clear()
+        if not frames:
+            return {"recording": False, "saved": None, "message": "No frames captured."}
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        out_path = self.recordings_dir / f"microduck_studio_{ts}.mp4"
+        _encode_rgb_frames_to_mp4(frames, out_path, fps=25)
+        with self._lock:
+            self._refresh_saved_recordings_unlocked()
+            self._append_thought(f"Saved MP4 recording: {out_path.name} ({len(frames)} frames).", kind="arena")
+        return {
+            "recording": False,
+            "saved": {
+                "name": out_path.name,
+                "frames": len(frames),
+                "duration_s": round(len(frames) / 25.0, 2),
+                "size_mb": round(out_path.stat().st_size / (1024 * 1024), 2),
+                "url": f"/api/recordings/{out_path.name}",
+            },
+            "message": f"Saved {out_path.name} ({len(frames) / 25.0:.1f}s)",
+        }
 
     def _compute_tof_8x8_unlocked(self) -> np.ndarray:
-        """Raycast an 8x8 forward-looking ToF depth grid from Microduck's trunk."""
         pos = self.data.xpos[self._trunk_bid].copy()
         rot = self.data.xmat[self._trunk_bid].reshape(3, 3)
         origin = pos + rot @ np.array([0.07, 0.0, 0.03], dtype=np.float64)
@@ -445,33 +735,35 @@ class LiveMicroduckSandbox:
                 world_dir = rot @ local_dir
                 world_dir /= max(1e-9, float(np.linalg.norm(world_dir)))
                 dist = mujoco.mj_ray(
-                    self.model,
-                    self.data,
-                    origin,
-                    world_dir,
-                    geomgroup,
-                    1,
-                    self._trunk_bid,
-                    geomid,
+                    self.model, self.data, origin, world_dir, geomgroup, 1, self._trunk_bid, geomid
                 )
                 if dist >= 0.0:
                     grid[r, c] = float(np.clip(dist, 0.05, 2.0))
         return grid
 
-    def _encode_jpg(self, rgb: np.ndarray, *, quality: int = 78) -> bytes:
+    def _encode_jpg(self, rgb: np.ndarray, *, quality: int = 80) -> bytes:
         buf = io.BytesIO()
         Image.fromarray(rgb).save(buf, format="JPEG", quality=quality)
         return buf.getvalue()
+
+    def _update_arena_camera_unlocked(self) -> None:
+        tx, ty = float(self.data.xpos[self._trunk_bid][0]), float(self.data.xpos[self._trunk_bid][1])
+        if self._cam_mode == "wide":
+            self._arena_cam.lookat[:] = [0.42, 0.0, 0.14]
+        elif self._cam_mode == "closeup":
+            self._arena_cam.lookat[:] = [tx, ty, 0.17]
+        else:
+            self._arena_cam.lookat[:] = [0.65 * tx + 0.20, 0.65 * ty, 0.13]
 
     def _render_frames_unlocked(self) -> Optional[np.ndarray]:
         self._init_renderers_if_needed()
         if self._ren_arena is None:
             return None
 
-        tx, ty = float(self.data.xpos[self._trunk_bid][0]), float(self.data.xpos[self._trunk_bid][1])
-        self._arena_cam.lookat[:] = [0.55 * tx + 0.28, 0.55 * ty, 0.13]
+        self._update_arena_camera_unlocked()
         self._ren_arena.update_scene(self.data, camera=self._arena_cam)
         arena_rgb = self._ren_arena.render().copy()
+        self._last_arena_rgb = arena_rgb
         self._last_arena_jpg = self._encode_jpg(arena_rgb, quality=80)
 
         self._ren_arena.update_scene(self.data, camera="head_camera")
@@ -479,7 +771,6 @@ class LiveMicroduckSandbox:
         eye_pil = Image.fromarray(eye_full).resize((384, 216), Image.BILINEAR)
         eye_rgb = np.asarray(eye_pil, dtype=np.uint8)
 
-        # Overlay real detections on Eye Cam copy for the live cockpit
         draw = ImageDraw.Draw(eye_pil)
         vis = self._last_vision
         if vis.ball_bbox is not None:
@@ -495,13 +786,52 @@ class LiveMicroduckSandbox:
         self._last_eyecam_jpg = buf.getvalue()
         return eye_rgb
 
+    def _step_studio_motion_unlocked(self, obs: RobotObservation) -> np.ndarray:
+        assert self._active_motion is not None
+        mp = self._active_motion
+        _, player = self._get_studio_player(mp.policy_key)
+        done, tgt_raw, _ = player.step(
+            obs.gyro_3,
+            obs.grav_3,
+            obs.qpos_15.astype(np.float32),
+            self._motion_prev_qvel,
+        )
+        self._motion_prev_qvel = obs.qvel_15.astype(np.float32).copy()
+
+        tgt15 = np.zeros(15, dtype=np.float64)
+        if len(tgt_raw) >= 15:
+            tgt15[:] = tgt_raw[:15]
+        else:
+            tgt15[:] = np.insert(tgt_raw[:14], 9, 0.0)
+
+        if mp.blend_rem > 0 and mp.blend_from_tgt is not None:
+            alpha = 0.5 * (1.0 - math.cos(math.pi * (mp.blend_total - mp.blend_rem + 1) / mp.blend_total))
+            tgt15 = (1.0 - alpha) * mp.blend_from_tgt + alpha * tgt15
+            mp.blend_rem -= 1
+
+        # Compute live 14-DOF tracking RMSE against the reference clip
+        q_now_14 = np.delete(obs.qpos_15, 9)
+        ref_idx = min(mp.frame_idx, mp.clip.num_frames - 1)
+        q_ref_14 = mp.clip.qpos[ref_idx, 7:21]
+        mp.rmse_sum += float(np.degrees(np.sqrt(np.mean((q_now_14 - q_ref_14) ** 2))))
+        mp.rmse_count += 1
+        mp.frame_idx += 1
+
+        if done or mp.frame_idx >= mp.clip.num_frames - 1:
+            mean_rmse = mp.rmse_sum / max(1, mp.rmse_count)
+            self._append_thought(
+                f"[Studio Motion] Finished '{mp.label}' (mean RMSE {mean_rmse:.2f} deg).",
+                kind="motion",
+            )
+            self._active_motion = None
+        return tgt15
+
     def step_once(self, *, force_render: bool = False) -> dict[str, Any]:
-        """Run one deterministic 50 Hz physics + perception + Duck Brain v2 tick."""
+        """Run one deterministic 50 Hz physics + perception + Brain/Studio tick."""
         with self._lock:
             self.sim_time_s += DT_CTRL
             self.step_count += 1
 
-            # 1. Update 8x8 ToF at 10 Hz
             if self.step_count % 5 == 1:
                 self._last_tof_matrix = self._compute_tof_8x8_unlocked()
                 dist_mm = (self._last_tof_matrix * 1000.0).astype(np.int32).flatten().tolist()
@@ -510,7 +840,7 @@ class LiveMicroduckSandbox:
                     7.85 - 0.12 * min(1.0, abs(float(self.data.qvel[self._trunk_vadr])))
                 )
 
-            # 2. Render & run real ONNX + RGB vision at 5 Hz (or forced)
+            should_render_rec = self._is_recording and (self.step_count % 2 == 0)
             if self._enable_render and (force_render or self.step_count % 10 == 1):
                 eye_rgb = self._render_frames_unlocked()
                 if eye_rgb is not None:
@@ -521,10 +851,13 @@ class LiveMicroduckSandbox:
                         range_m=self._last_vision.ball_range_m,
                         now_s=self.sim_time_s,
                     )
-            elif self._enable_render and self.step_count % 4 == 0:
+            elif self._enable_render and (should_render_rec or self.step_count % 4 == 0):
                 self._render_frames_unlocked()
 
-            # 3. Step Duck Brain v2 + active 15-DOF ONNX motor policy
+            if self._is_recording and self._last_arena_rgb is not None and (force_render or self.step_count % 2 == 0):
+                if len(self._rec_frames) < MAX_RECORDING_FRAMES:
+                    self._rec_frames.append(self._last_arena_rgb.copy())
+
             rot = self.data.xmat[self._trunk_bid].reshape(3, 3)
             grav_3 = (rot.T @ WORLD_DOWN).astype(np.float32)
             gyro_3 = self.data.qvel[self._trunk_vadr + 3 : self._trunk_vadr + 6].astype(np.float32)
@@ -535,22 +868,26 @@ class LiveMicroduckSandbox:
                 grav_3=grav_3,
                 now_s=self.sim_time_s,
             )
-            res = self.runtime.step_tick(obs)
-            self._last_tick_res = res
 
-            # Log mind transitions cleanly
-            step_sig = f"{res.decision.active_objective.title}:{res.decision.active_step.kind}"
-            if step_sig != self._last_logged_step:
-                self._last_logged_step = step_sig
-                self._append_thought(
-                    f"[{res.active_policy_name}] {res.decision.active_objective.title} -> {res.decision.active_step.kind}"
-                )
-            for vr in res.verbal_replies:
-                if vr.reply_text:
-                    self._append_thought(f'Duck: "{vr.reply_text}"', kind="speech")
+            if self._active_motion is not None:
+                ctrl_target = self._step_studio_motion_unlocked(obs)
+            else:
+                res = self.runtime.step_tick(obs)
+                self._last_tick_res = res
+                ctrl_target = res.ctrl_target_15
 
-            # 4. Step real 50 Hz MuJoCo physics (4 substeps @ 200 Hz)
-            self.data.ctrl[:15] = res.ctrl_target_15
+                step_sig = f"{res.decision.active_objective.title}:{res.decision.active_step.kind}"
+                if step_sig != self._last_logged_step:
+                    self._last_logged_step = step_sig
+                    self._append_thought(
+                        f"[{res.active_policy_name}] {res.decision.active_objective.title} -> {res.decision.active_step.kind}"
+                    )
+                for vr in res.verbal_replies:
+                    if vr.reply_text:
+                        self._append_thought(f'Duck: "{vr.reply_text}"', kind="speech")
+
+            self._last_applied_ctrl = ctrl_target.copy()
+            self.data.ctrl[:15] = ctrl_target
             for _ in range(4):
                 mujoco.mj_step(self.model, self.data)
 
@@ -562,13 +899,15 @@ class LiveMicroduckSandbox:
         if not clean:
             return "Empty command ignored."
         with self._lock:
+            if clean.lower() in ("stop", "halt", "freeze"):
+                self._active_motion = None
             routed_text, _ = self.executive.route_command(clean)
             self._append_thought(f'User: "{clean}"', kind="user")
             self.runtime.inject_verbal_text(routed_text)
         return f"Queued ({self.executive.backend}): {routed_text}"
 
     def handle_arena_action(self, payload: dict[str, Any]) -> str:
-        """Apply an interactive workshop arena manipulation."""
+        """Apply an interactive workshop arena or camera action."""
         action = str(payload.get("action", "")).lower()
         with self._lock:
             if action == "move_ball":
@@ -598,6 +937,32 @@ class LiveMicroduckSandbox:
                 return "Arena reset"
             if action == "toggle_mic":
                 return self.toggle_microphone(not self._mic_active)
+            if action == "cam_preset":
+                preset = str(payload.get("preset", "follow")).lower()
+                if preset == "wide":
+                    self._cam_mode = "wide"
+                    self._arena_cam.distance = 1.95
+                    self._arena_cam.elevation = -25.0
+                    self._arena_cam.azimuth = 122.0
+                elif preset == "closeup":
+                    self._cam_mode = "closeup"
+                    self._arena_cam.distance = 0.68
+                    self._arena_cam.elevation = -14.0
+                    self._arena_cam.azimuth = 148.0
+                elif preset == "orbit_left":
+                    self._arena_cam.azimuth = (self._arena_cam.azimuth - 25.0) % 360.0
+                elif preset == "orbit_right":
+                    self._arena_cam.azimuth = (self._arena_cam.azimuth + 25.0) % 360.0
+                elif preset == "zoom_in":
+                    self._arena_cam.distance = max(0.45, self._arena_cam.distance - 0.20)
+                elif preset == "zoom_out":
+                    self._arena_cam.distance = min(2.80, self._arena_cam.distance + 0.22)
+                else:
+                    self._cam_mode = "follow"
+                    self._arena_cam.distance = 1.28
+                    self._arena_cam.elevation = -22.0
+                    self._arena_cam.azimuth = 132.0
+                return f"Camera: {preset}"
         return f"Unknown arena action: {action}"
 
     def toggle_microphone(self, enable: bool) -> str:
@@ -628,6 +993,7 @@ class LiveMicroduckSandbox:
         with self._lock:
             res = self._last_tick_res
             w = self.runtime.world
+            mp = self._active_motion
             ball_xyz = [round(float(v), 3) for v in self.data.qpos[self._ball_fadr : self._ball_fadr + 3]]
             duck_xyz = [round(float(v), 3) for v in self.data.xpos[self._trunk_bid]]
             rot = self.data.xmat[self._trunk_bid].reshape(3, 3)
@@ -640,19 +1006,37 @@ class LiveMicroduckSandbox:
                 if obj.step_index + 1 < len(obj.steps):
                     next_step = obj.steps[obj.step_index + 1].kind
 
+            motion_info = None
+            if mp is not None:
+                active_seg = mp.segments[0]["clip_id"] if mp.segments else mp.clip.clip_id
+                for seg in mp.segments:
+                    if seg["start_frame"] <= mp.frame_idx <= seg["end_frame"]:
+                        active_seg = f"{seg['clause']} ({seg['clip_id']})"
+                        break
+                motion_info = {
+                    "active": True,
+                    "label": mp.label,
+                    "policy": mp.policy_key,
+                    "frame": mp.frame_idx,
+                    "total_frames": mp.clip.num_frames,
+                    "progress_pct": round(100.0 * mp.frame_idx / max(1, mp.clip.num_frames - 1), 1),
+                    "mean_rmse_deg": round(mp.rmse_sum / max(1, mp.rmse_count), 2),
+                    "active_segment": active_seg,
+                }
+
             return {
                 "sim_time_s": round(self.sim_time_s, 2),
                 "step_count": self.step_count,
                 "paused": self.paused,
                 "fps": round(self.fps, 1),
                 "mic_active": self._mic_active,
-                "active_policy": res.active_policy_name if res is not None else "Locomotion RL",
-                "active_model": res.active_policy_model if res is not None else "velocity_mouth_v1 · 50 Hz",
-                "objective": res.decision.active_objective.title if res is not None else "IDLE",
-                "current_step": res.decision.active_step.kind if res is not None else "IDLE_WAIT",
-                "next_step": next_step or "AUTONOMOUS_SCAN",
-                "mood": res.decision.mood if res is not None else "CURIOUS",
-                "balance_arrest": bool(res.balance_arrest_active) if res is not None else False,
+                "active_policy": f"DuckMotion Studio ({mp.policy_key})" if mp is not None else (res.active_policy_name if res is not None else "Locomotion RL"),
+                "active_model": STUDIO_POLICIES[mp.policy_key][0] if mp is not None else (res.active_policy_model if res is not None else "velocity_mouth_v1 · 50 Hz"),
+                "objective": f"Motion: {mp.label}" if mp is not None else (res.decision.active_objective.title if res is not None else "IDLE"),
+                "current_step": f"FRAME {mp.frame_idx}/{mp.clip.num_frames}" if mp is not None else (res.decision.active_step.kind if res is not None else "IDLE_WAIT"),
+                "next_step": "RETURN_TO_BRAIN" if mp is not None else (next_step or "AUTONOMOUS_SCAN"),
+                "mood": "PERFORMING" if mp is not None else (res.decision.mood if res is not None else "CURIOUS"),
+                "balance_arrest": bool(res.balance_arrest_active) if (res is not None and mp is None) else False,
                 "tilt_deg": tilt_deg,
                 "battery_v": round(float(w.battery_volts), 2),
                 "slm_backend": self.executive.backend,
@@ -670,6 +1054,12 @@ class LiveMicroduckSandbox:
                 "ball_xyz": ball_xyz,
                 "tower_intact": self._count_intact_blocks_unlocked(),
                 "thoughts": list(self._thought_log[-10:]),
+                "motion": motion_info,
+                "upload_status": self._upload_status,
+                "recording": self._is_recording,
+                "recording_frames": len(self._rec_frames),
+                "recording_s": round(len(self._rec_frames) / 25.0, 1),
+                "recordings": list(self._saved_recordings),
             }
 
     def get_arena_jpeg(self) -> bytes:
@@ -730,7 +1120,7 @@ SANDBOX_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Microduck Live Interactive Sandbox</title>
+<title>Microduck Interactive Studio</title>
 <style>
   :root {
     --bg: #FAF8F4; --surface: #FFFFFF; --tint: #F3EFE7;
@@ -741,11 +1131,11 @@ SANDBOX_HTML = """<!DOCTYPE html>
   body { margin: 0; font-family: Inter, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); font-size: 14px; }
   header {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 14px 20px; background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 13px 20px; background: var(--surface); border-bottom: 1px solid var(--border);
   }
   .brand { font-weight: 700; font-size: 17px; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; }
   .dot { width: 11px; height: 11px; border-radius: 3px; background: linear-gradient(135deg, var(--accent), var(--crimson)); }
-  .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .policy-pill {
     padding: 6px 12px; border-radius: 8px; background: #FFF8EC; border: 1px solid var(--accent);
     font-weight: 600; font-size: 13px; color: var(--accent-ink);
@@ -753,36 +1143,69 @@ SANDBOX_HTML = """<!DOCTYPE html>
   .btn {
     border: 1px solid var(--border); background: var(--surface); color: var(--ink);
     padding: 7px 12px; border-radius: 8px; font-weight: 600; font-size: 13px; cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease;
   }
   .btn:hover { border-color: var(--ink); }
+  .btn-sm { padding: 5px 9px; font-size: 12px; }
   .btn-primary { background: var(--accent); border-color: var(--accent); color: var(--ink); }
   .btn-danger { background: var(--crimson); border-color: var(--crimson); color: #fff; }
-  main { max-width: 1260px; margin: 0 auto; padding: 18px 20px 28px; display: grid; grid-template-columns: 1.45fr 1fr; gap: 18px; }
-  @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+  .btn-rec { background: #FFF5F5; border-color: #E7A19B; color: var(--crimson); }
+  .btn-rec.is-rec { background: var(--crimson); border-color: var(--crimson); color: #fff; }
+  main { max-width: 1280px; margin: 0 auto; padding: 18px 20px 28px; display: grid; grid-template-columns: 1.48fr 1fr; gap: 18px; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
-  .card h2 { margin: 0 0 10px; font-size: 14px; letter-spacing: -0.01em; display: flex; justify-content: space-between; align-items: center; }
+  .card h2 { margin: 0 0 10px; font-size: 14px; letter-spacing: -0.01em; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .sub { font-size: 12px; color: var(--muted); font-weight: 500; }
   .cams { display: grid; grid-template-columns: 1.45fr 1fr; gap: 12px; align-items: start; }
   @media (max-width: 680px) { .cams { grid-template-columns: 1fr; } }
   .cam-box { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--surface); }
   .cam-box img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; background: #14171D; }
   .cam-cap { padding: 7px 10px; background: var(--tint); font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .cmd-form { display: flex; gap: 8px; margin-bottom: 10px; }
-  .cmd-form input {
-    flex: 1; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px;
-    font-size: 14px; background: var(--bg); color: var(--ink);
+  .cam-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-items: center; }
+  .mode-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 14px; padding-bottom: 10px; flex-wrap: wrap; }
+  .mode-tab {
+    background: var(--tint); border: 1px solid var(--border); color: var(--muted);
+    padding: 7px 13px; border-radius: 8px; font-weight: 600; font-size: 13px; cursor: pointer;
   }
-  .quick-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .mode-tab.is-active { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .tab-pane { display: none; }
+  .tab-pane.is-active { display: block; }
+  .cmd-form { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+  .cmd-form input, .cmd-form select {
+    padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px;
+    font-size: 13px; background: var(--bg); color: var(--ink);
+  }
+  .cmd-form input { flex: 1; min-width: 220px; }
+  .quick-row { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 10px; }
+  .progress-box {
+    margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+    background: #FFF9EE; border: 1px solid #F0D098; font-size: 12px;
+  }
+  .progress-track { height: 7px; background: #E9DEC9; border-radius: 4px; overflow: hidden; margin: 6px 0; }
+  .progress-fill { height: 100%; background: var(--accent); width: 0%; transition: width 120ms linear; }
+  .dropzone {
+    border: 2px dashed #CFC5B4; border-radius: 12px; padding: 20px 16px;
+    text-align: center; background: var(--bg); cursor: pointer; margin-bottom: 12px;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+  .dropzone.is-over { border-color: var(--accent-ink); background: #FFF8EC; }
+  .dropzone strong { display: block; margin-bottom: 4px; }
+  .rec-list { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+  .rec-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-size: 12px;
+  }
+  .rec-item a { color: var(--accent-ink); font-weight: 600; text-decoration: none; }
   .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
   .stat { background: var(--tint); border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; min-width: 0; }
   .stat .k { font-size: 11px; color: var(--muted); }
   .stat .v { font-size: 13px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; word-break: break-word; line-height: 1.3; }
-  .tof-wrap { display: grid; grid-template-columns: 150px 1fr; gap: 14px; align-items: start; }
+  .tof-wrap { display: grid; grid-template-columns: 148px 1fr; gap: 14px; align-items: start; }
   @media (max-width: 560px) { .tof-wrap { grid-template-columns: 1fr; } }
   .tof-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px; aspect-ratio: 1 / 1; }
   .tof-cell { border-radius: 3px; font-size: 0; }
   .thoughts {
-    max-height: 185px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px;
+    max-height: 210px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px;
     padding: 8px 10px; background: var(--bg); font-family: ui-monospace, Consolas, monospace; font-size: 12px;
   }
   .thought-line { padding: 3px 0; border-bottom: 1px dashed var(--border); }
@@ -791,9 +1214,10 @@ SANDBOX_HTML = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand"><span class="dot"></span>Microduck Live Interactive Sandbox</div>
+  <div class="brand"><span class="dot"></span>Microduck Interactive Studio</div>
   <div class="header-right">
     <span class="policy-pill" id="policy-badge">Policy: Locomotion RL</span>
+    <button class="btn btn-rec" id="record-btn" type="button">Record MP4</button>
     <button class="btn" id="pause-btn" type="button">Pause</button>
     <button class="btn" id="reset-btn" type="button">Reset Arena</button>
     <button class="btn btn-danger" id="estop-btn" type="button">E-STOP</button>
@@ -810,34 +1234,97 @@ SANDBOX_HTML = """<!DOCTYPE html>
         </div>
         <div class="cam-box">
           <img id="eye-img" src="/api/frame/eyecam.jpg" alt="Microduck Eye Cam with live ONNX detections" />
-          <div class="cam-cap"><span>Eye Cam (Real RGB + ONNX)</span><span id="vision-readout">ball: scanning</span></div>
+          <div class="cam-cap"><span>Eye Cam (RGB + ONNX)</span><span id="vision-readout">scanning</span></div>
         </div>
+      </div>
+      <div class="cam-bar">
+        <span class="sub" style="margin-right:2px;">Cam:</span>
+        <button class="btn btn-sm" type="button" data-cam="follow">Follow</button>
+        <button class="btn btn-sm" type="button" data-cam="wide">Wide</button>
+        <button class="btn btn-sm" type="button" data-cam="closeup">Close-Up</button>
+        <button class="btn btn-sm" type="button" data-cam="orbit_left">Orbit L</button>
+        <button class="btn btn-sm" type="button" data-cam="orbit_right">Orbit R</button>
+        <button class="btn btn-sm" type="button" data-cam="zoom_in">Zoom +</button>
+        <button class="btn btn-sm" type="button" data-cam="zoom_out">Zoom -</button>
       </div>
     </div>
 
     <div class="card">
-      <h2>Interactive Missions &amp; Arena Controls <span class="sub" id="slm-readout">SLM: deterministic_v2</span></h2>
-      <form class="cmd-form" id="cmd-form">
-        <input id="cmd-input" type="text" placeholder="Type a mission: do a somersault, kick the ball, take a bow, what are you doing?" autocomplete="off" />
-        <button class="btn btn-primary" type="submit">Send</button>
-      </form>
-      <div class="quick-row">
-        <button class="btn" type="button" data-cmd="do a somersault">Somersault + Auto Bow</button>
-        <button class="btn" type="button" data-cmd="kick the red ball">Kick Red Ball</button>
-        <button class="btn" type="button" data-cmd="take a bow">Bow</button>
-        <button class="btn" type="button" data-cmd="what are you doing?">Ask Mind Status</button>
-        <button class="btn" type="button" data-arena="nudge_duck">Push Test (0.22 m/s)</button>
-        <button class="btn" type="button" data-arena="move_ball_left">Move Ball Left</button>
-        <button class="btn" type="button" data-arena="move_ball_center">Ball Center</button>
-        <button class="btn" type="button" data-arena="rebuild_tower">Rebuild Tower</button>
+      <div class="mode-tabs" role="tablist">
+        <button class="mode-tab is-active" type="button" role="tab" data-tab="brain">1. Duck Brain</button>
+        <button class="mode-tab" type="button" role="tab" data-tab="prompt">2. Prompt-to-Duck</button>
+        <button class="mode-tab" type="button" role="tab" data-tab="drop">3. Drop File &amp; MP4s</button>
       </div>
-      <div class="sub" id="cmd-status">Ready for live interaction.</div>
+
+      <div class="tab-pane is-active" id="pane-brain">
+        <form class="cmd-form" id="cmd-form">
+          <input id="cmd-input" type="text" placeholder="Type a mission: do a somersault, kick the ball, take a bow, what are you doing?" autocomplete="off" />
+          <button class="btn btn-primary" type="submit">Send</button>
+        </form>
+        <div class="quick-row">
+          <button class="btn" type="button" data-cmd="do a somersault">Somersault + Auto Bow</button>
+          <button class="btn" type="button" data-cmd="kick the red ball">Kick Red Ball</button>
+          <button class="btn" type="button" data-cmd="take a bow">Bow</button>
+          <button class="btn" type="button" data-cmd="what are you doing?">Ask Mind Status</button>
+          <button class="btn" type="button" data-arena="nudge_duck">Push Test (0.22 m/s)</button>
+          <button class="btn" type="button" data-arena="move_ball_left">Move Ball Left</button>
+          <button class="btn" type="button" data-arena="move_ball_center">Ball Center</button>
+          <button class="btn" type="button" data-arena="rebuild_tower">Rebuild Tower</button>
+        </div>
+        <div class="sub" id="cmd-status">Ready for live interaction.</div>
+      </div>
+
+      <div class="tab-pane" id="pane-prompt">
+        <form class="cmd-form" id="choreo-form">
+          <input id="choreo-input" type="text" value="bow politely, dance salsa, perform spin karate, then sprint forward" placeholder="Type any sequence: bow, salsa, spin karate, sprint..." autocomplete="off" />
+          <select id="choreo-policy" aria-label="DuckMotion Policy">
+            <option value="v4_pi_fast">v4_pi_fast (521 KiB · 41 kHz)</option>
+            <option value="v5_expressive">v5_expressive (126-D Contact)</option>
+            <option value="v4_mouth_v1">v4_mouth_v1 (124-D Teacher)</option>
+          </select>
+          <button class="btn btn-primary" type="submit">Run Live</button>
+          <button class="btn" id="stop-motion-btn" type="button">Stop Motion</button>
+        </form>
+        <div class="quick-row">
+          <button class="btn btn-sm" type="button" data-choreo="bow politely, dance salsa, perform spin karate, then sprint forward">Bow -> Salsa -> Karate -> Sprint</button>
+          <button class="btn btn-sm" type="button" data-choreo="wave hello, walk forward, celebrate with disco dance, then bow">Wave -> Walk -> Disco -> Bow</button>
+          <button class="btn btn-sm" type="button" data-choreo="perform spin karate, recover balance, then bow politely">Karate -> Balance -> Bow</button>
+        </div>
+        <div class="sub" id="choreo-status">Chains unseen 3-dataset mocap clips live at 50 Hz.</div>
+        <div class="progress-box" id="motion-progress" hidden>
+          <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <strong id="motion-seg-label">Playing clip</strong>
+            <span id="motion-rmse-label">RMSE: 0.0 deg</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="motion-bar"></div></div>
+        </div>
+      </div>
+
+      <div class="tab-pane" id="pane-drop">
+        <div class="dropzone" id="motion-dropzone">
+          <strong>Drop a .bvh, .npz, or .mp4 file here (or click to browse)</strong>
+          <span class="sub">Retargets zero-shot and plays live on Microduck at 50 Hz</span>
+          <input id="motion-file-input" type="file" accept=".bvh,.npz,.mp4,.mov,.webm" hidden />
+        </div>
+        <div class="quick-row">
+          <span class="sub" style="align-self:center;">Quick zero-shot clips:</span>
+          <button class="btn btn-sm" type="button" data-preset="dance">MusePose Dance</button>
+          <button class="btn btn-sm" type="button" data-preset="karate">Spin Karate</button>
+          <button class="btn btn-sm" type="button" data-preset="salsa">Salsa Dance</button>
+          <button class="btn btn-sm" type="button" data-preset="parkour">Parkour Sprint</button>
+        </div>
+        <div class="sub" id="upload-status">Ready to drop .bvh, .npz, or .mp4 files.</div>
+        <div style="margin-top:14px;">
+          <strong style="font-size:13px;">Saved Studio MP4 Recordings</strong>
+          <div class="rec-list" id="recordings-list"><span class="sub">Click "Record MP4" in the header to capture a video.</span></div>
+        </div>
+      </div>
     </div>
   </section>
 
   <section style="display:flex;flex-direction:column;gap:16px;">
     <div class="card">
-      <h2>Duck Brain v2 Telemetry <span class="sub" id="mood-readout">Mood: CURIOUS</span></h2>
+      <h2>Live Telemetry <span class="sub" id="mood-readout">Mood: CURIOUS</span></h2>
       <div class="stats">
         <div class="stat"><div class="k">Objective</div><div class="v" id="obj-val">IDLE</div></div>
         <div class="stat"><div class="k">Current Step</div><div class="v" id="step-val">IDLE_WAIT</div></div>
@@ -852,7 +1339,7 @@ SANDBOX_HTML = """<!DOCTYPE html>
           <div class="tof-grid" id="tof-grid"></div>
         </div>
         <div>
-          <div class="sub" style="margin-bottom:6px;">Internal Thought &amp; Speech Log</div>
+          <div class="sub" style="margin-bottom:6px;">Event, Speech &amp; Motion Log</div>
           <div class="thoughts" id="thought-log"></div>
         </div>
       </div>
@@ -868,37 +1355,132 @@ for (let i = 0; i < 64; i++) {
   tofGrid.appendChild(c);
 }
 
+let isRecording = false;
+let lastRecSig = "";
+
 async function postJson(url, body) {
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  const data = await res.json();
-  document.getElementById("cmd-status").textContent = data.message || "OK";
+  return res.json();
 }
 
+// Studio Mode Tabs
+document.querySelectorAll(".mode-tab").forEach((tab) => {
+  tab.addEventListener("click", () => {
+    const key = tab.dataset.tab;
+    document.querySelectorAll(".mode-tab").forEach((t) => t.classList.toggle("is-active", t === tab));
+    document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("is-active", p.id === `pane-${key}`));
+  });
+});
+
+// Camera controls
+document.querySelectorAll("[data-cam]").forEach((btn) => {
+  btn.addEventListener("click", () => postJson("/api/arena", { action: "cam_preset", preset: btn.dataset.cam }));
+});
+
+// Duck Brain mission controls
 document.getElementById("cmd-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const inp = document.getElementById("cmd-input");
   if (!inp.value.trim()) return;
-  await postJson("/api/command", { command: inp.value.trim() });
+  const data = await postJson("/api/command", { command: inp.value.trim() });
+  document.getElementById("cmd-status").textContent = data.message || "OK";
   inp.value = "";
 });
 
 document.querySelectorAll("[data-cmd]").forEach((btn) => {
-  btn.addEventListener("click", () => postJson("/api/command", { command: btn.dataset.cmd }));
-});
-
-document.querySelectorAll("[data-arena]").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const a = btn.dataset.arena;
-    if (a === "move_ball_left") postJson("/api/arena", { action: "move_ball", x: 0.42, y: 0.34 });
-    else if (a === "move_ball_center") postJson("/api/arena", { action: "move_ball", x: 0.48, y: 0.0 });
-    else postJson("/api/arena", { action: a });
+  btn.addEventListener("click", async () => {
+    const data = await postJson("/api/command", { command: btn.dataset.cmd });
+    document.getElementById("cmd-status").textContent = data.message || "OK";
   });
 });
 
+document.querySelectorAll("[data-arena]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const a = btn.dataset.arena;
+    let payload = { action: a };
+    if (a === "move_ball_left") payload = { action: "move_ball", x: 0.42, y: 0.34 };
+    else if (a === "move_ball_center") payload = { action: "move_ball", x: 0.48, y: 0.0 };
+    const data = await postJson("/api/arena", payload);
+    document.getElementById("cmd-status").textContent = data.message || "OK";
+  });
+});
+
+// Prompt-to-Duck choreography
+document.getElementById("choreo-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const prompt = document.getElementById("choreo-input").value.trim();
+  const policy = document.getElementById("choreo-policy").value;
+  if (!prompt) return;
+  document.getElementById("choreo-status").textContent = "Planning unseen clips...";
+  const data = await postJson("/api/choreography", { prompt, policy, seconds_per_move: 2.5 });
+  document.getElementById("choreo-status").textContent = data.ok
+    ? `Playing ${data.segments.length} clips (${data.duration_s}s) on ${data.policy}`
+    : `Error: ${data.error}`;
+});
+
+document.querySelectorAll("[data-choreo]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.getElementById("choreo-input").value = btn.dataset.choreo;
+    document.getElementById("choreo-form").dispatchEvent(new Event("submit"));
+  });
+});
+
+document.getElementById("stop-motion-btn").addEventListener("click", async () => {
+  const data = await postJson("/api/choreography", { action: "stop" });
+  document.getElementById("choreo-status").textContent = data.message || "Stopped";
+});
+
+// Drag-and-drop & file picker upload
+const dropzone = document.getElementById("motion-dropzone");
+const fileInput = document.getElementById("motion-file-input");
+
+async function uploadMotionFile(file) {
+  const policy = document.getElementById("choreo-policy").value;
+  document.getElementById("upload-status").textContent = `Uploading & retargeting ${file.name}...`;
+  const res = await fetch("/api/upload_motion", {
+    method: "POST",
+    headers: { "X-Filename": file.name, "X-Policy": policy },
+    body: file,
+  });
+  const data = await res.json();
+  document.getElementById("upload-status").textContent = data.ok
+    ? `Playing ${data.label} (${data.duration_s}s) on ${data.policy}`
+    : `Error: ${data.error}`;
+}
+
+dropzone.addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", () => {
+  if (fileInput.files && fileInput.files[0]) uploadMotionFile(fileInput.files[0]);
+});
+dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("is-over"); });
+dropzone.addEventListener("dragleave", () => dropzone.classList.remove("is-over"));
+dropzone.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dropzone.classList.remove("is-over");
+  if (e.dataTransfer.files && e.dataTransfer.files[0]) uploadMotionFile(e.dataTransfer.files[0]);
+});
+
+document.querySelectorAll("[data-preset]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const policy = document.getElementById("choreo-policy").value;
+    document.getElementById("upload-status").textContent = `Loading preset ${btn.dataset.preset}...`;
+    const data = await postJson("/api/preset_motion", { preset: btn.dataset.preset, policy });
+    document.getElementById("upload-status").textContent = data.ok
+      ? `Playing ${data.label} (${data.duration_s}s) on ${data.policy}`
+      : `Error: ${data.error}`;
+  });
+});
+
+// Header controls & 1-click MP4 recording
+document.getElementById("record-btn").addEventListener("click", async () => {
+  const action = isRecording ? "stop" : "start";
+  const data = await postJson("/api/record", { action });
+  document.getElementById("cmd-status").textContent = data.message || "OK";
+});
 document.getElementById("pause-btn").addEventListener("click", () => postJson("/api/arena", { action: "toggle_pause" }));
 document.getElementById("reset-btn").addEventListener("click", () => postJson("/api/arena", { action: "reset" }));
 document.getElementById("estop-btn").addEventListener("click", () => postJson("/api/command", { command: "stop" }));
@@ -906,21 +1488,46 @@ document.getElementById("estop-btn").addEventListener("click", () => postJson("/
 const es = new EventSource("/api/events");
 es.onmessage = (ev) => {
   const d = JSON.parse(ev.data);
-  document.getElementById("policy-badge").textContent = `Policy: ${d.active_policy} (${d.active_model})`;
+  isRecording = Boolean(d.recording);
+  const recBtn = document.getElementById("record-btn");
+  recBtn.classList.toggle("is-rec", isRecording);
+  recBtn.textContent = isRecording ? `Stop & Save (${d.recording_s.toFixed(1)}s)` : "Record MP4";
+
+  document.getElementById("policy-badge").textContent = `Policy: ${d.active_policy}`;
   document.getElementById("fps-readout").textContent = `${d.fps.toFixed(1)} Hz · t=${d.sim_time_s.toFixed(1)}s`;
   document.getElementById("tower-readout").textContent = `Tower: ${d.tower_intact}/6 intact`;
   document.getElementById("vision-readout").textContent = d.ball_visible
     ? `ball ${d.ball_range_m.toFixed(2)}m · ${d.vision_ms.toFixed(0)}ms`
     : `scanning · ${d.vision_backend}`;
-  document.getElementById("slm-readout").textContent = `SLM: ${d.slm_backend}`;
   document.getElementById("mood-readout").textContent = `Mood: ${d.mood}`;
+  const prettyStep = (s) => String(s || "").replaceAll("_", " ");
   document.getElementById("obj-val").textContent = d.objective;
-  document.getElementById("step-val").textContent = d.current_step;
-  document.getElementById("next-val").textContent = d.next_step;
+  document.getElementById("step-val").textContent = prettyStep(d.current_step);
+  document.getElementById("next-val").textContent = prettyStep(d.next_step);
   document.getElementById("tilt-val").textContent = `${d.tilt_deg.toFixed(1)} deg`;
   document.getElementById("batt-val").textContent = `${d.battery_v.toFixed(2)} V`;
   document.getElementById("tof-val").textContent = `${d.tof_center_m.toFixed(2)} m`;
   document.getElementById("pause-btn").textContent = d.paused ? "Resume" : "Pause";
+
+  const mpBox = document.getElementById("motion-progress");
+  if (d.motion && d.motion.active) {
+    mpBox.hidden = false;
+    document.getElementById("motion-seg-label").textContent = d.motion.active_segment;
+    document.getElementById("motion-rmse-label").textContent = `RMSE: ${d.motion.mean_rmse_deg.toFixed(2)} deg (${d.motion.progress_pct.toFixed(0)}%)`;
+    document.getElementById("motion-bar").style.width = `${d.motion.progress_pct}%`;
+  } else {
+    mpBox.hidden = true;
+  }
+
+  const recs = d.recordings || [];
+  const recSig = recs.map((r) => `${r.name}:${r.size_mb}`).join("|");
+  if (recSig !== lastRecSig) {
+    lastRecSig = recSig;
+    const host = document.getElementById("recordings-list");
+    host.innerHTML = recs.length
+      ? recs.map((r) => `<div class="rec-item"><span>${r.name} (${r.size_mb} MB)</span><a href="${r.url}" download>Download MP4</a></div>`).join("")
+      : `<span class="sub">Click "Record MP4" in the header to capture a video.</span>`;
+  }
 
   if (Array.isArray(d.tof_matrix) && d.tof_matrix.length === 8) {
     const cells = tofGrid.children;
@@ -963,7 +1570,7 @@ pollCam("eye-img", "/api/frame/eyecam.jpg");
 
 
 class LiveSandboxServer:
-    """Stdlib HTTP + SSE + live dual-camera JPEG server wrapping `LiveMicroduckSandbox`."""
+    """Stdlib HTTP + SSE + dual-camera JPEG + motion upload + MP4 download server."""
 
     def __init__(self, sandbox: LiveMicroduckSandbox, *, host: str = "127.0.0.1", port: int = 8765) -> None:
         self.sandbox = sandbox
@@ -979,6 +1586,14 @@ class LiveSandboxServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
+            def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def do_GET(self) -> None:
                 path = self.path.split("?", 1)[0]
                 if path in ("/", "/index.html"):
@@ -991,12 +1606,7 @@ class LiveSandboxServer:
                     return
 
                 if path == "/api/state":
-                    body = json.dumps(sandbox.get_telemetry_snapshot()).encode("utf-8")
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._send_json(sandbox.get_telemetry_snapshot())
                     return
 
                 if path == "/api/frame/arena.jpg":
@@ -1019,6 +1629,24 @@ class LiveSandboxServer:
                     self.wfile.write(jpg)
                     return
 
+                if path.startswith("/api/recordings/"):
+                    fname = path.removeprefix("/api/recordings/")
+                    if not re.fullmatch(r"[A-Za-z0-9._-]+\.mp4", fname):
+                        self.send_error(HTTPStatus.BAD_REQUEST)
+                        return
+                    fpath = sandbox.recordings_dir / fname
+                    if not fpath.is_file():
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    data = fpath.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
                 if path == "/api/events":
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/event-stream")
@@ -1039,6 +1667,17 @@ class LiveSandboxServer:
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
+                if self.path == "/api/upload_motion":
+                    raw = self.rfile.read(length) if length > 0 else b""
+                    fname = self.headers.get("X-Filename", "upload.bvh")
+                    policy = self.headers.get("X-Policy", "v4_pi_fast")
+                    try:
+                        info = sandbox.play_uploaded_motion(fname, raw, policy_key=policy)
+                        self._send_json({"ok": True, **info})
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
                     data = json.loads(raw.decode("utf-8"))
@@ -1047,18 +1686,50 @@ class LiveSandboxServer:
 
                 if self.path == "/api/command":
                     msg = sandbox.handle_command(str(data.get("command", "")))
-                elif self.path == "/api/arena":
-                    msg = sandbox.handle_arena_action(data)
-                else:
-                    self.send_error(HTTPStatus.NOT_FOUND)
+                    self._send_json({"ok": True, "message": msg})
                     return
 
-                body = json.dumps({"ok": True, "message": msg}).encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                if self.path == "/api/arena":
+                    msg = sandbox.handle_arena_action(data)
+                    self._send_json({"ok": True, "message": msg})
+                    return
+
+                if self.path == "/api/choreography":
+                    if str(data.get("action", "")).lower() == "stop":
+                        self._send_json({"ok": True, "message": sandbox.stop_motion_playback()})
+                        return
+                    try:
+                        info = sandbox.play_prompt_choreography(
+                            str(data.get("prompt", "")),
+                            policy_key=str(data.get("policy", "v4_pi_fast")),
+                            seconds_per_move=float(data.get("seconds_per_move", 2.5)),
+                        )
+                        self._send_json({"ok": True, **info})
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+
+                if self.path == "/api/preset_motion":
+                    try:
+                        info = sandbox.play_preset_motion(
+                            str(data.get("preset", "dance")),
+                            policy_key=str(data.get("policy", "v4_pi_fast")),
+                        )
+                        self._send_json({"ok": True, **info})
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+
+                if self.path == "/api/record":
+                    act = str(data.get("action", "start")).lower()
+                    try:
+                        res = sandbox.stop_recording() if act == "stop" else sandbox.start_recording()
+                        self._send_json({"ok": True, **res})
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+
+                self.send_error(HTTPStatus.NOT_FOUND)
 
         self._httpd = ThreadingHTTPServer((self.host, self.port), Handler)
         self.port = int(self._httpd.server_address[1])
