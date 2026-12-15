@@ -89,7 +89,13 @@ done, target_q15, action_15 = player.step(
 print(f"50 Hz target ready (done={done}, dof={len(target_q15)}, frames={plan.trajectory.num_frames})")
 ```
 
-## Simulation Views
+## Simulation & Interactive Studio Views
+
+Run the local **Microduck Interactive Studio** (`microduck-sandbox --port 8767`) to test policies across 4 MuJoCo arenas with a live Sim2Real perturbation twin, 3-channel 50 Hz oscilloscope, 15-DOF XL330 diagnostics, Bayesian 2D occupancy map with click-to-navigate A*, an optional AI Human Scene Partner, and 50 Hz CSV/JSON export. For physical hardware deployment on Raspberry Pi CM4, calibrate IMU bias and joint trims with `microduck-calibrate --live` and deploy via `./scripts/deploy_to_cm4.sh`.
+
+<p align="center">
+  <img src="media/interactive_studio_lab.png" alt="Microduck Interactive Studio Research Lab with 50 Hz oscilloscope, 15-DOF XL330 bars, Bayesian 2D spatial map, and Eye Cam detections" width="760" />
+</p>
 
 <p align="center">
   <img src="media/living_cognitive_strip.png" alt="Voice missions, Eye Cam view, active policy switching, and ball interaction" width="760" />

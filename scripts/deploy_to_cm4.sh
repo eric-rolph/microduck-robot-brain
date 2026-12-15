@@ -2,20 +2,22 @@
 # One-command Raspberry Pi CM4 deployment script for physical Microduck.
 # Usage:
 #   ./scripts/deploy_to_cm4.sh duck@microduck.local
+#   ONNXRUNTIME_ROOT=/opt/onnxruntime ./scripts/deploy_to_cm4.sh duck@microduck.local
 set -euo pipefail
 
 TARGET="${1:-duck@microduck.local}"
 REMOTE_DIR="/home/duck/microduck-robot-brain"
 BUNDLE_LOCAL="output/microduck_cm4_bundle.tar.gz"
+ORT_ROOT="${ONNXRUNTIME_ROOT:-}"
 
-echo "[1/4] Building verified CM4 deployment bundle..."
+echo "[1/5] Building verified CM4 deployment bundle..."
 python3 scripts/build_cm4_bundle.py --output "${BUNDLE_LOCAL}"
 
-echo "[2/4] Uploading bundle to ${TARGET}:${REMOTE_DIR}..."
+echo "[2/5] Uploading bundle to ${TARGET}:${REMOTE_DIR}..."
 ssh "${TARGET}" "mkdir -p ${REMOTE_DIR}"
 scp "${BUNDLE_LOCAL}" "${TARGET}:${REMOTE_DIR}/microduck_cm4_bundle.tar.gz"
 
-echo "[3/4] Installing lightweight DuckBrain runtime + Core 3 RT systemd units on CM4..."
+echo "[3/5] Installing DuckBrain Python runtime and Core 3 RT systemd units on CM4..."
 ssh "${TARGET}" bash -s <<'EOF'
 set -euo pipefail
 cd /home/duck/microduck-robot-brain
@@ -32,8 +34,55 @@ sudo chmod +x scripts/shield_rt_cores.sh
 sudo systemctl daemon-reload
 EOF
 
-echo "[4/4] Running hardware pre-flight verification on CM4..."
-ssh "${TARGET}" "cd ${REMOTE_DIR} && python3 scripts/check_physical_duck.py || python3 scripts/check_physical_duck.py --dry-run"
+echo "[4/5] Building and benchmarking C++20 robotd on CM4..."
+ssh "${TARGET}" "ORT_ROOT='${ORT_ROOT}' bash -s" <<'EOF'
+set -euo pipefail
+cd /home/duck/microduck-robot-brain
 
-echo "CM4 deployment complete! Launch interactive brain with:"
+if ! command -v cmake >/dev/null 2>&1; then
+  echo "  [warn] cmake not found on CM4; skipping native C++20 robotd build."
+  exit 0
+fi
+
+CMAKE_ARGS=(-DCMAKE_BUILD_TYPE=Release)
+if [ -n "${ORT_ROOT}" ] && [ -d "${ORT_ROOT}" ]; then
+  CMAKE_ARGS+=("-DONNXRUNTIME_ROOT=${ORT_ROOT}")
+elif [ -d "/opt/onnxruntime" ]; then
+  CMAKE_ARGS+=("-DONNXRUNTIME_ROOT=/opt/onnxruntime")
+elif [ -d "/usr/local/onnxruntime" ]; then
+  CMAKE_ARGS+=("-DONNXRUNTIME_ROOT=/usr/local/onnxruntime")
+fi
+
+cmake -S . -B build "${CMAKE_ARGS[@]}"
+cmake --build build --parallel "$(nproc)"
+
+BENCH_ARGS=(--benchmark 1000)
+POLICY_ONNX="models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx"
+if [ -f "${POLICY_ONNX}" ]; then
+  BENCH_ARGS+=(--onnx "${POLICY_ONNX}")
+fi
+if [ -f "config/hardware_calibration.json" ]; then
+  BENCH_ARGS+=(--calib "config/hardware_calibration.json")
+fi
+
+./build/robotd "${BENCH_ARGS[@]}"
+EOF
+
+echo "[5/5] Verifying calibration and running hardware pre-flight checks on CM4..."
+ssh "${TARGET}" bash -s <<'EOF'
+set -euo pipefail
+cd /home/duck/microduck-robot-brain
+
+if [ -f "config/hardware_calibration.json" ]; then
+  microduck-calibrate --verify config/hardware_calibration.json
+else
+  echo "  [info] No config/hardware_calibration.json found yet."
+  echo "  Place Microduck flat on level ground and run:"
+  echo "    microduck-calibrate --live --output config/hardware_calibration.json"
+fi
+
+python3 scripts/check_physical_duck.py || python3 scripts/check_physical_duck.py --dry-run
+EOF
+
+echo "CM4 deployment complete. Launch interactive brain on the robot with:"
 echo "  ssh ${TARGET} 'cd ${REMOTE_DIR} && python3 scripts/run_physical_microduck.py --interactive --dashboard'"

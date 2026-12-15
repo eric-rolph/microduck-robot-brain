@@ -64,23 +64,29 @@ microduck-video2duck --preset dance --output-dir runs/dance_report
 microduck-video2duck path/to/motion.bvh --output-dir runs/bvh_eval
 microduck-video2duck path/to/dance.mp4 --output-dir runs/video_eval`,
 
-  sandbox: `# Start the interactive 50 Hz MuJoCo sandbox + dual-camera web cockpit
-# Wires head_camera_detector_sim2real_s.onnx, Duck Brain v2, and 8x8 ToF
-python scripts/run_live_sandbox.py --port 8767
+  sandbox: `# Start the 50 Hz Microduck Interactive Studio (4 arenas + Research Lab + AI Human)
+microduck-sandbox --port 8767
+# or: python scripts/run_live_sandbox.py --port 8767
 
-# Open http://127.0.0.1:8767 in your browser to send missions,
-# relocate the red ball, run push tests, or inspect Eye Cam detections.
+# Open http://127.0.0.1:8767 to:
+# - Click the 2D Bayesian map for A* navigation or drop .bvh/.npz/.mp4 clips
+# - Perturb backlash, latency, friction, and IMU bias live in Research Lab
+# - Toggle the AI Human Scene Partner (Gemini, Ollama, or offline improv)
+# - Export unaliased 50 Hz CSV/JSON telemetry logs
 
 # Run the full local test suite
 python -m pytest -p no:xonsh tests/ -q`,
 
-  cm4: `# Build and verify a SHA256-manifested Raspberry Pi CM4 bundle locally
-python scripts/build_cm4_bundle.py --output output/microduck_cm4_bundle.tar.gz
-
-# Deploy lightweight runtime, 521 KiB ONNX policy, and Core 3 RT systemd units
+  cm4: `# Build a SHA256-manifested Raspberry Pi CM4 bundle and deploy over SSH
+# (installs Python runtime, Core 3 RT systemd units, builds & benchmarks C++20 robotd)
 ./scripts/deploy_to_cm4.sh duck@microduck.local
 
-# Run interactive console + live cockpit on the physical robot
+# Calibrate 15-DOF joint zero trims and IMU bias on level ground
+microduck-calibrate --live --output config/hardware_calibration.json
+microduck-calibrate --verify config/hardware_calibration.json
+
+# Run hardware pre-flight checks and interactive control on the robot
+python scripts/check_physical_duck.py
 python scripts/run_physical_microduck.py --interactive --dashboard`,
 };
 

@@ -10,8 +10,9 @@
 
 An open-source control stack and universal ONNX motion controller for the **Pollen Robotics Microduck biped** (Dec 2026 `15-DOF mouth-v1` with actuated beak and `14-DOF` legacy).
 
-- **Duck Brain v2** handles voice input, object tracking, short-term spatial memory, 8×8 Time-of-Flight obstacle clearance, and multi-policy switching without running a language model inside the 50 Hz walking loop.
+- **Duck Brain v2** handles voice input, object tracking, Bayesian 2D occupancy mapping, 8×8 Time-of-Flight obstacle clearance, and multi-policy switching without running a language model inside the 50 Hz walking loop.
 - **Universal DuckMotion** tracks `5,102+` human mocap clips, arbitrary unseen `.bvh` files, and human `.mp4` videos zero-shot at 50 Hz using a single `521 KiB`–`5.03 MiB` ONNX model.
+- **Microduck Interactive Studio** provides a 50 Hz MuJoCo desktop workbench with 4 hot-swappable arenas, a toggleable AI Human Scene Partner, drag-and-drop `.bvh`/`.npz`/`.mp4` testing, click-to-navigate A* pathfinding, live Sim2Real perturbations, a 3-channel 50 Hz oscilloscope, and 15-DOF XL330 actuator diagnostics.
 
 <p align="center">
   <img src="docs/assets/microduck_hero.gif" alt="Microduck 50 Hz MuJoCo voice missions, human mocap retargeting, and unscripted ball physics" width="760" />
@@ -132,23 +133,35 @@ pip install -e ".[dev]"
 python -m pytest -p no:xonsh tests/ -q
 ```
 
-### 3. Run the Live Interactive MuJoCo Sandbox
+### 3. Run the Microduck Interactive Studio (50 Hz MuJoCo Workbench)
 
-Starts a 50 Hz MuJoCo workshop arena wired to `head_camera_detector_sim2real_s.onnx`, `microduck_executive_v3_q4_k_m.gguf` (with deterministic fallback), 8×8 raycast ToF, and Duck Brain v2, served through a dual-camera web cockpit:
+Starts a 50 Hz MuJoCo workbench wired to `head_camera_detector_sim2real_s.onnx`, `microduck_executive_v3_q4_k_m.gguf` (with deterministic fallback), 8×8 raycast ToF, Bayesian 2D occupancy mapping + 8-connected A* click-to-navigate, and Duck Brain v2 across 4 hot-swappable arenas (`Workshop`, `Slalom`, `Living Room`, `Soccer Pitch`):
 
 ```bash
-python scripts/run_live_sandbox.py --port 8767
-# Open http://127.0.0.1:8767 to send commands, move the red ball, or trigger push tests
+microduck-sandbox --port 8767
+# or: python scripts/run_live_sandbox.py --port 8767
+# Open http://127.0.0.1:8767
 ```
+
+The Studio organizes controls into five tabs:
+1. **Duck Brain**: Voice/text mission queue, one-click skills (`bow`, `somersault`, `kick`, `patrol`), episodic memory, and active policy readout.
+2. **AI Human**: Toggle an embodied scene partner (`Coach`, `Comedy`, `Drama`, or `Random Mix`) powered by Gemini, local Ollama, or offline improv to converse with Microduck and issue dynamic goals.
+3. **Prompt-to-Duck**: Stitch unseen mocap clips from plain text descriptions with cosine cross-fading.
+4. **Custom Upload & Record**: Drop `.bvh`, `.npz`, or `.mp4` files to evaluate zero-shot in live physics and record MP4 clips.
+5. **Research Lab**: Live Sim2Real perturbation sliders (`backlash`, `latency`, `floor friction`, `IMU bias` + calibration compensation), `gt` vs contact-gated onboard `odom` switching, a 3-channel 50 Hz oscilloscope (roll/pitch/foot GRFs), 15-DOF XL330 error/torque bars, and 50 Hz CSV / JSON telemetry export.
+
+<p align="center">
+  <img src="docs/assets/interactive_studio_lab.png" alt="Microduck Interactive Studio Research Lab showing 50 Hz oscilloscope, 15-DOF XL330 bars, Bayesian 2D spatial map, and Eye Cam detections" width="760" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/interactive_studio_human_soccer.png" alt="Microduck Interactive Studio Soccer Pitch arena with embodied AI Human Scene Partner, two-way dialogue, and live Eye Cam" width="760" />
+</p>
 
 For the lightweight stdlib-only telemetry cockpit (works on Raspberry Pi CM4 without MuJoCo):
 ```bash
 microduck-run --dry-run --interactive --dashboard
 ```
-
-<p align="center">
-  <img src="docs/assets/dashboard_cockpit.png" alt="Microduck live web telemetry cockpit" width="760" />
-</p>
 
 ### 4. Evaluate Custom Clips with `microduck-video2duck`
 
@@ -167,17 +180,24 @@ microduck-video2duck path/to/motion.bvh --output-dir runs/bvh_eval
 microduck-video2duck path/to/dance.mp4 --output-dir runs/video_eval  # requires opencv-python + mediapipe
 ```
 
-### 5. Build the C++20 Real-Time Daemon
+### 5. Build & Benchmark the C++20 Real-Time Daemon
+
+`src/robotd_main.cpp` and `include/onnx_policy_runner.hpp` execute 15-DOF `mouth-v1` ONNX policies with zero heap allocations inside the 50 Hz loop, applying hardware calibration trims, a 250 ms IPC watchdog, `25°` balance arrest, and XL330 slew clamping:
 
 ```bash
-mkdir build && cd build
-cmake ..
-cmake --build . --config Release
+# Portable build (or pass -DONNXRUNTIME_ROOT=/opt/onnxruntime to link native ONNX Runtime)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+
+# Benchmark 1,000 control steps (prints p50 / p95 / p99 latency in microseconds)
+./build/robotd --benchmark 1000 \
+  --onnx models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx \
+  --calib config/hardware_calibration.json
 ```
 
 ```bash
-./robotd            # Terminal 1: 50 Hz real-time motor daemon
-./bt_bridge_node    # Terminal 2: Behavior tree IPC client
+./build/robotd            # Terminal 1: 50 Hz real-time motor daemon
+./build/bt_bridge_node    # Terminal 2: Behavior tree IPC client
 ```
 
 ---
@@ -186,19 +206,21 @@ cmake --build . --config Release
 
 `systemd/robotd.service` and `systemd/realtime.slice` isolate **Core 3** (highest core on the 4-core Raspberry Pi CM4, cores `0–3`) for `SCHED_FIFO` priority 99 motor control.
 
-Package the lightweight runtime, `521 KiB` `v4_pi_fast.onnx`, Dec 2026 `mouth-v1` skill suite, `head_camera_detector_sim2real_s.onnx`, and Core 3 real-time systemd configs into a SHA256-verified archive and deploy over SSH:
+Package the lightweight runtime, C++20 `robotd` sources, `521 KiB` `v4_pi_fast.onnx`, Dec 2026 `mouth-v1` skill suite, `head_camera_detector_sim2real_s.onnx`, and Core 3 real-time systemd configs into a SHA256-verified archive and deploy over SSH:
 
 ```bash
 # Build and verify bundle locally
 python scripts/build_cm4_bundle.py --output output/microduck_cm4_bundle.tar.gz
 
-# One-command SSH deploy + Core 3 RT systemd setup + hardware pre-flight check
+# One-command SSH deploy + Core 3 RT systemd setup + C++20 robotd build/benchmark + pre-flight check
 ./scripts/deploy_to_cm4.sh duck@microduck.local
 ```
 
-Or run the pre-flight check and interactive brain directly on the robot (or over SSH-forwarded Unix sockets):
+Calibrate IMU resting bias and 15-DOF joint zero trims on level ground, verify hardware gates, and start the interactive brain:
 
 ```bash
+microduck-calibrate --live --output config/hardware_calibration.json
+microduck-calibrate --verify config/hardware_calibration.json
 python scripts/check_physical_duck.py
 python scripts/run_physical_microduck.py --interactive --dashboard
 ```
@@ -212,12 +234,15 @@ For manual kernel tuning (`isolcpus=3 nohz_full=3 rcu_nocbs=3`), `cyclictest` ve
 ```text
 microduck-robot-brain/
 ├── CMakeLists.txt                   # C++20 build config for robotd and bt_bridge
-├── include/                         # Cache-aligned shared memory structs and POSIX SeqLock
-├── src/                             # 50 Hz C++20 robotd daemon and BT IPC bridge
+├── include/                         # 15-DOF SeqLock shared memory & C++20 OnnxPolicyRunner
+├── src/                             # 50 Hz C++20 robotd daemon (--onnx, --calib, --benchmark)
 ├── microduck_brain/                 # Core Python package
 │   ├── autonomous_mind.py           # Duck Brain v2 priority arbiter, clearance guard & retry
-│   ├── autonomous_runtime.py        # 50 Hz runtime, balance arrest, slew clamp & policy telemetry
-│   ├── live_sandbox.py              # Interactive 50 Hz MuJoCo + ONNX vision + web cockpit
+│   ├── autonomous_runtime.py        # 50 Hz runtime, balance arrest, slew clamp & calibration
+│   ├── cognitive_memory.py          # Bayesian 2D occupancy map, A* planner & episodic memory
+│   ├── ai_human_partner.py          # Embodied AI Human Scene Partner (Gemini/Ollama/Offline)
+│   ├── hardware_calibration.py      # microduck-calibrate CLI (--sim / --live / --verify)
+│   ├── live_sandbox.py              # Interactive Studio: 4 arenas, Research Lab, 50 Hz exports
 │   ├── world_state.py               # SpatialObjectMemory, Schmitt hysteresis & 3-sector ToF
 │   ├── audio/live_audio_io.py       # Async Whisper ASR, echo mute gate & Kokoro-82M TTS
 │   ├── universal_duckmotion_player.py # Unified 98-D/120-D/124-D/126-D ONNX runtime player
@@ -231,7 +256,7 @@ microduck-robot-brain/
 ├── hf_space_showcase/               # Live static Hugging Face Showcase Website
 ├── systemd/ & sysctl/               # Real-time Core 3 systemd units & kernel tuning
 ├── scripts/                         # Sandbox, CM4 bundler/deployer, Colab runners & evaluation
-└── tests/                           # 152+ pytest unit & integration tests
+└── tests/                           # 168+ pytest unit & integration tests
 ```
 
 ## License

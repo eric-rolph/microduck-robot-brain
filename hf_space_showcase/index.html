@@ -22,6 +22,7 @@
       <nav class="site-nav" aria-label="Primary">
         <a href="#theater">Videos</a>
         <a href="#brain">How It Works</a>
+        <a href="#studio">Studio</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#quickstart">How to Use</a>
         <a href="https://github.com/eric-rolph/microduck-robot-brain" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -164,9 +165,9 @@
 
           <article class="tier-card">
             <div class="tier-num">Tier 2</div>
-            <h3>World State &amp; 3-Sector ToF</h3>
+            <h3>World State, 2D Spatial Map &amp; ToF</h3>
             <p>
-              Converts raw IMU, camera, and 8x8 Time-of-Flight readings into debounced world state. Schmitt hysteresis prevents stability flapping, 7-of-10-frame visual debouncing filters detector flicker, short-term spatial memory retains object positions during brief occlusions, and ToF readings split into left, center, and right clearance cones.
+              Converts raw IMU, camera, and 8x8 Time-of-Flight readings into debounced world state and a Bayesian log-odds 2D occupancy grid. Supports 8-connected A* click-to-navigate, contact-gated dual odometry (ground truth vs onboard), 7-of-10-frame visual debouncing, and 3-sector ToF clearance cones.
             </p>
           </article>
 
@@ -180,9 +181,9 @@
 
           <article class="tier-card">
             <div class="tier-num">Tier 4</div>
-            <h3>50 Hz Real-Time Execution</h3>
+            <h3>50 Hz C++20 Real-Time Execution</h3>
             <p>
-              Runs on an isolated Raspberry Pi CM4 core (Core 3, SCHED_FIFO) communicating over a lock-free POSIX SeqLock. Includes a 50 Hz near-fall balance arrest above 25 deg body tilt, XL330 thermal slew clamping, upright boop handling, and unified inference for 14-DOF and 15-DOF mouth-v1 ONNX policies.
+              Runs on an isolated Raspberry Pi CM4 core (Core 3, SCHED_FIFO) over a lock-free POSIX SeqLock with zero-allocation C++20 ONNX inference, <code>microduck-calibrate</code> IMU/joint trim loading, a 250 ms IPC watchdog, 25 deg balance arrest, and XL330 slew clamping for 15-DOF mouth-v1 hardware.
             </p>
           </article>
         </div>
@@ -204,7 +205,33 @@
       </div>
     </section>
 
-    <section class="section" id="benchmarks">
+    <section class="section" id="studio">
+      <div class="container">
+        <div class="section-head">
+          <h2>Interactive Research Studio &amp; Sim-to-Real Lab</h2>
+          <p class="section-lead">
+            Launch <code>microduck-sandbox</code> locally to test policies across four hot-swappable MuJoCo arenas (Workshop, Slalom, Living Room, Soccer Pitch), perturb backlash, latency, floor friction, and IMU bias live, inspect 50 Hz waveforms and 15-DOF XL330 loads, or converse with an embodied AI Human Scene Partner.
+          </p>
+        </div>
+
+        <div class="visual-pair">
+          <figure class="visual-card visual-card-studio">
+            <img src="media/interactive_studio_lab.png" alt="Microduck Interactive Studio Research Lab with 50 Hz oscilloscope, 15-DOF XL330 bars, Bayesian 2D spatial map, and Eye Cam detections" loading="lazy" />
+            <figcaption>
+              <strong>50 Hz Research Lab:</strong> Live Sim2Real perturbation twin with calibration compensation, 3-channel oscilloscope (roll, pitch, foot GRFs), 15-DOF XL330 error/torque bars, click-to-navigate Bayesian 2D map, and 50 Hz CSV/JSON export.
+            </figcaption>
+          </figure>
+          <figure class="visual-card visual-card-studio">
+            <img src="media/interactive_studio_human_soccer.png" alt="Microduck Interactive Studio Soccer Pitch arena with embodied AI Human Scene Partner and live Eye Cam" loading="lazy" />
+            <figcaption>
+              <strong>Multi-Arena &amp; AI Human Partner:</strong> Switch live between four MuJoCo environments and toggle an embodied human scene partner (Gemini, local Ollama, or offline improv) for conversational missions and ball play.
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-tinted" id="benchmarks">
       <div class="container">
         <div class="section-head">
           <h2>Zero-Shot Policy Benchmarks</h2>
@@ -288,7 +315,7 @@
       </div>
     </section>
 
-    <section class="section section-tinted" id="quickstart">
+    <section class="section" id="quickstart">
       <div class="container">
         <div class="section-head">
           <h2>How to Use It</h2>
@@ -302,7 +329,7 @@
             <div class="code-tabs" role="tablist" aria-label="Usage Examples">
               <button class="code-tab is-active" type="button" role="tab" aria-selected="true" data-code="python">Python (HF Hub)</button>
               <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="cli">Video-to-Duck CLI</button>
-              <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="sandbox">Live MuJoCo Sandbox</button>
+              <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="sandbox">Interactive Studio</button>
               <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="cm4">Raspberry Pi CM4</button>
             </div>
             <button class="copy-btn" type="button" id="copy-code-btn">Copy snippet</button>

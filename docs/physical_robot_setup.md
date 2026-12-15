@@ -1,71 +1,138 @@
-# Physical Microduck robot setup
+# Physical Microduck Robot Setup
 
-Guide for deploying DuckBrain to the physical Microduck biped robot from Pollen Robotics.
+Guide for calibrating, building, and deploying Duck Brain v2 and Universal DuckMotion on the physical Pollen Robotics Microduck biped (Raspberry Pi Compute Module 4).
 
 ## Hardware overview
 
-- **Dimensions**: 25 cm height, 800 g weight
-- **Actuation**: 14 Dynamixel XL330 servos (5 per leg, 4 in neck/head) plus 1 beak gripper motor
-- **Sensors**: 6-axis IMU on trunk base, 8x8 matrix Time-of-Flight (ToF) range sensor, wide-angle camera, stereo microphones
-- **Compute**: Raspberry Pi Compute Module 4 (CM4) running Linux with PREEMPT_RT kernel or real-time priority
-- **Daemons**: Pollen `robotd` (motor control, kinematic solver, joint telemetry) and `tofd` (depth sensor stream)
+- **Dimensions**: 25 cm height, ~800 g weight
+- **Actuation**:
+  - **Dec 2026 `mouth-v1` (15-DOF)**: 15 Dynamixel XL330 servos (5 per leg, 4 in neck/head, 1 actuated beak/mouth joint)
+  - **Legacy (14-DOF)**: 14 Dynamixel XL330 servos (no beak actuator)
+- **Sensors**: 6-axis IMU on trunk base, 8x8 matrix Time-of-Flight (ToF) range sensor, wide-angle head camera, stereo microphones
+- **Compute**: Raspberry Pi Compute Module 4 (CM4, 4 cores `0-3`) running Linux with `PREEMPT_RT` or `SCHED_FIFO` real-time scheduling
+- **Daemons**: C++20 `robotd` (50 Hz real-time ONNX inference, calibration compensation, balance arrest, XL330 slew clamping) and Pollen `robotd`/`tofd` JSON-RPC daemons
 
 ## Architecture on physical hardware
 
-```
-User Voice / Text
+```text
+User Voice / Text / Web Cockpit
        │
        ▼
-┌────────────────────────────────────────────────────────┐
-│ DuckBrain (Python 3.10+)                               │
-│  ├─ Tier 1: Intent parser (stateless command parsing) │
-│  ├─ Tier 2: WorldState (IMU stability, ToF, battery)   │
-│  ├─ Tier 3: Behavior tree (20 Hz executive logic)      │
-│  └─ Tier 4: Hardware bridge (JSON-RPC client)          │
-└───────────────────────┬────────────────────────────────┘
-                        │ JSON-RPC 2.0 (Unix socket or TCP)
-       ┌────────────────┴───────────────┐
-       ▼                                ▼
-┌──────────────┐                 ┌─────────────┐
-│ robotd       │                 │ tofd        │
-│ /run/robotd  │                 │ /run/tofd   │
-│ .sock        │                 │ /tof.sock   │
-└──────┬───────┘                 └─────────────┘
-       │ Dynamixel Bus (TTL 1 Mbps)
-       ▼
- 14x XL330 Servos
+┌──────────────────────────────────────────────────────────┐
+│ Duck Brain v2 (Python 3.11+, CM4 Cores 1-2, Nice=-5)     │
+│  ├─ Tier 1: Stateless intent parser + Faster-Whisper ASR │
+│  ├─ Tier 2: WorldState + 2D Bayesian spatial map + ToF   │
+│  ├─ Tier 3: AutonomousMind mission arbiter & retry loop  │
+│  └─ Tier 4: Hardware bridge (JSON-RPC or POSIX SeqLock)  │
+└───────────────────────────┬──────────────────────────────┘
+                            │ JSON-RPC 2.0 / POSIX Shared Memory
+          ┌─────────────────┴─────────────────┐
+          ▼                                   ▼
+┌────────────────────────────────┐   ┌─────────────────┐
+│ C++20 robotd (Core 3, FIFO 99) │   │ tofd            │
+│  ├─ OnnxPolicyRunner (15-DOF)  │   │ /run/tofd/      │
+│  ├─ IMU bias + joint trim cal  │   │ tof.sock        │
+│  ├─ 25° balance arrest + slew  │   └─────────────────┘
+│  └─ 250 ms IPC watchdog        │
+└────────────────┬───────────────┘
+                 │ Dynamixel Bus (TTL 1 Mbps)
+                 ▼
+       15x XL330 Servos (mouth-v1)
 ```
 
-## Deployment modes
+## One-command CM4 deployment
+
+Build a SHA256-manifested deployment archive locally (`output/microduck_cm4_bundle.tar.gz`), copy it to the Pi, install the lightweight Python runtime (`microduck-run`, `microduck-calibrate`, `microduck-sandbox`), apply Core 3 RT systemd units, compile and benchmark C++20 `robotd`, and run hardware pre-flight checks:
+
+```bash
+./scripts/deploy_to_cm4.sh duck@microduck.local
+```
+
+If ONNX Runtime C++ headers/libraries are installed at a custom prefix on the CM4 (default auto-search checks `/opt/onnxruntime` and `/usr/local/onnxruntime`):
+
+```bash
+ONNXRUNTIME_ROOT=/opt/onnxruntime ./scripts/deploy_to_cm4.sh duck@microduck.local
+```
+
+## Building and benchmarking C++20 `robotd`
+
+`src/robotd_main.cpp` and `include/onnx_policy_runner.hpp` execute 15-DOF `mouth-v1` policies with zero heap allocations in the 50 Hz control loop, applying hardware calibration trims, 250 ms IPC watchdog protection, 25° near-fall balance arrest, and XL330 per-tick slew clamping.
+
+```bash
+# Build portable C++20 daemon (works without ONNX Runtime for IPC & safety verification)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+
+# Build with native ONNX Runtime C++ API linked for embedded 50 Hz inference
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DONNXRUNTIME_ROOT=/opt/onnxruntime
+cmake --build build --parallel
+
+# Benchmark 1,000 control steps (latency p50 / p95 / p99 in microseconds)
+./build/robotd --benchmark 1000 \
+  --onnx models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx \
+  --calib config/hardware_calibration.json
+```
+
+Runtime flags supported by `./build/robotd`:
+- `--onnx <path>`: Load a `15-DOF` ONNX policy into `OnnxPolicyRunner`
+- `--calib <path>`: Load IMU bias, joint zero trims, and servo direction masks from `hardware_calibration.json`
+- `--max-slew <rad>`: Override max per-tick XL330 joint slew (default `0.18 rad/tick` at 50 Hz)
+- `--benchmark <N>`: Run `N` zero-allocation control ticks and print p50/p95/p99 latency without binding hardware
+
+## Physical hardware calibration (`microduck-calibrate`)
+
+Before running untethered policies on a physical robot, measure the IMU roll/pitch/gyro resting bias, per-joint zero-pose offsets, and servo sign masks into `config/hardware_calibration.json`. Both Python `AutonomousRuntime` and C++20 `robotd` load the same JSON schema.
+
+```bash
+# 1. Measure live IMU bias and joint trims while Microduck stands still on a flat surface
+microduck-calibrate --live --output config/hardware_calibration.json
+
+# 2. Or generate a synthetic calibration file in MuJoCo simulation for offline testing
+microduck-calibrate --sim --output config/hardware_calibration.json
+
+# 3. Validate bounds, finite values, and 15-DOF joint ordering on an existing profile
+microduck-calibrate --verify config/hardware_calibration.json
+```
+
+`microduck-calibrate --verify` checks that:
+- All 15 `mouth-v1` joints match canonical ordering (`left_hip_yaw` through `mouth`).
+- Static IMU pitch/roll offsets stay within safe physical tolerances (`<= 15°`) and gyro drift is bounded.
+- Joint zero trims stay within `±0.35 rad` (`±20°`) and sign masks are strictly `+1` or `-1`.
+
+## Manual deployment modes
 
 ### Mode 1: Onboard CM4 execution
 
-DuckBrain runs directly on the Raspberry Pi CM4 alongside `robotd`.
-
-1. Clone repository to `/home/duck/microduck-robot-brain`:
+1. Clone the repository to `/home/duck/microduck-robot-brain`:
    ```bash
    git clone https://github.com/eric-rolph/microduck-robot-brain.git /home/duck/microduck-robot-brain
    cd /home/duck/microduck-robot-brain
    ```
 
-2. Create virtual environment and install dependencies:
+2. Create a virtual environment and install the lightweight runtime (no PyTorch or MuJoCo required on CM4):
    ```bash
    python3 -m venv .venv
    source .venv/bin/activate
    pip install -e .
    ```
 
-3. Run pre-flight hardware diagnostics:
+3. Run calibration and pre-flight hardware diagnostics:
    ```bash
+   microduck-calibrate --live --output config/hardware_calibration.json
    python3 scripts/check_physical_duck.py
    ```
 
-4. Install systemd service for automatic launch on boot:
+4. Install systemd units for automatic launch and Core 3 isolation:
    ```bash
+   sudo cp sysctl/99-realtime.conf /etc/sysctl.d/
+   sudo sysctl --system
+   sudo mkdir -p /etc/systemd/system.conf.d
+   sudo cp systemd/10-cpu-affinity.conf /etc/systemd/system.conf.d/
+   sudo cp systemd/realtime.slice /etc/systemd/system/
+   sudo cp systemd/robotd.service /etc/systemd/system/
    sudo cp systemd/microduck-brain.service /etc/systemd/system/
    sudo systemctl daemon-reload
-   sudo systemctl enable microduck-brain.service
-   sudo systemctl start microduck-brain.service
+   sudo systemctl enable --now microduck-brain.service
    ```
 
 5. Inspect service logs:
@@ -75,37 +142,37 @@ DuckBrain runs directly on the Raspberry Pi CM4 alongside `robotd`.
 
 ### Mode 2: Remote workstation control over Wi-Fi
 
-Run DuckBrain on your laptop or development workstation while Microduck runs `robotd` on the physical robot.
+Run Duck Brain v2 on a laptop or workstation while Microduck runs `robotd` and `tofd` onboard:
 
-1. Forward robotd and tofd sockets through SSH:
+1. Forward sockets over SSH:
    ```bash
    ssh -N -L 8088:/run/robotd.sock -L 8089:/run/tofd/tof.sock duck@microduck.local
    ```
 
-2. Run pre-flight check targeting forwarded ports:
+2. Run pre-flight checks against forwarded ports:
    ```bash
    python scripts/check_physical_duck.py --endpoint localhost:8088 --tof-endpoint localhost:8089
    ```
 
-3. Launch interactive control console:
+3. Launch the interactive console and telemetry cockpit:
    ```bash
-   python scripts/run_physical_microduck.py --endpoint localhost:8088 --tof-endpoint localhost:8089 --interactive
+   python scripts/run_physical_microduck.py --endpoint localhost:8088 --tof-endpoint localhost:8089 --interactive --dashboard
    ```
 
 ## Pre-flight hardware checks
 
-Run `scripts/check_physical_duck.py` before untethered runs. The script evaluates 5 gates:
+Run `scripts/check_physical_duck.py` before untethered operation. It checks 5 gates:
 
 1. **Daemon reachability**: Confirms JSON-RPC communication with `robotd`.
 2. **Battery voltage**:
-   - Above 7.0V: Optimal (2S LiPo).
-   - 6.5V to 7.0V: Warning, recharge recommended.
-   - Below 6.5V: Lockout. Locomotion is blocked to prevent brownouts and Dynamixel controller resets.
+   - Above `7.0 V`: Optimal (2S LiPo).
+   - `6.5 V` to `7.0 V`: Warning, recharge recommended.
+   - Below `6.5 V`: Lockout — locomotion is blocked to prevent brownouts and Dynamixel controller resets.
 3. **Safety flags**: Verifies `fallen == false` and `limp == false`.
 4. **ToF depth sensor**: Verifies 8x8 matrix distance streaming from `tofd`.
-5. **Actuator smoke test**: Executes non-locomotive motion (beak open/close, slight head tilt, quack sound).
+5. **Actuator smoke test**: Executes non-locomotive motion (beak open/close, head tilt, quack sound).
 
-To run without physical hardware connected (offline or CI):
+Offline / CI dry run:
 ```bash
 python scripts/check_physical_duck.py --dry-run
 ```
@@ -116,10 +183,11 @@ In interactive mode (`--interactive`), you can issue commands directly at the co
 
 | Command | Action |
 |---|---|
-| `come` / `follow` | Enters reactive BT approach loop with balance-gated ambient head scan |
-| `fetch ball` | Reactive BT selector: scans -> approaches -> triggers `ground_pick` skill & quacks |
-| `bow` / `kick` | Stops locomotion and dispatches verified episodic ONNX skill via `robot.do` |
-| `sit` | Triggers Pollen `sit_toggle` episodic skill |
+| `come` / `follow` | Enters reactive approach loop with balance-gated head scan |
+| `kick the red ball` | Approaches ball, aligns striker foot, kicks, and verifies displacement with bounded retries |
+| `somersault` | Verifies `>= 1.15 m` ToF clearance (repositions if blocked), runs `roulade_mouth_v1`, then queues an autonomous bow |
+| `bow` / `kick` | Stops locomotion and dispatches verified episodic ONNX skill |
+| `sit` | Triggers `sit_toggle` episodic skill |
 | `quack` | Plays duck sound through speaker |
 | `stop` / `halt` | Deterministic hard emergency stop (zeros all velocities immediately) |
 | `wait` | Returns to idle balance-gated ambient head scan |
@@ -128,6 +196,7 @@ In interactive mode (`--interactive`), you can issue commands directly at the co
 
 ## Safety guardrails
 
-- **Brownout protection**: Monitored through a dual-threshold Schmitt trigger (6.5V low, 6.8V high). If bus voltage sags below 6.5V under load, locomotion is halted immediately.
-- **Fall detector**: When `safety.fallen` is reported by the IMU or roll/pitch exceeds 45 degrees, the behavior tree aborts active plans and drops to zero velocity.
-- **CPU core isolation**: On the 4-core Raspberry Pi CM4 (cores 0–3), `systemd/robotd.service` binds the motor loop to Core 3 with FIFO real-time priority (`CPUAffinity=3`, `CPUSchedulingPolicy=fifo`, `CPUSchedulingPriority=99`), OS housekeeping uses Core 0–2 (`10-cpu-affinity.conf`), and DuckBrain runs on Cores 1–2 (`CPUAffinity=1,2`, `Nice=-5`), guaranteeing inference spikes never induce servo communication jitter.
+- **Brownout protection**: Monitored through a dual-threshold Schmitt trigger (`6.5 V` low, `6.8 V` high). If bus voltage sags below `6.5 V` under load, locomotion is halted immediately.
+- **Near-fall balance arrest & fall latch**: At 50 Hz, body tilt exceeding `25°` engages balance arrest and damps velocities; sustained tilt above `58°` (or `safety.fallen`) latches fallen state and aborts active plans.
+- **XL330 slew rate clamp & 250 ms IPC watchdog**: `robotd` clamps per-tick joint deltas (`0.18 rad/tick`) and smoothly returns to the calibrated neutral stance if Duck Brain heartbeat stalls for `> 250 ms`.
+- **CPU core isolation**: On the 4-core Raspberry Pi CM4 (`cores 0-3`), `systemd/robotd.service` pins the 50 Hz motor daemon to Core 3 (`CPUAffinity=3`, `CPUSchedulingPolicy=fifo`, `CPUSchedulingPriority=99`), OS housekeeping uses Cores `0-2` (`10-cpu-affinity.conf`), and Duck Brain runs on Cores `1-2` (`CPUAffinity=1,2`, `Nice=-5`).
