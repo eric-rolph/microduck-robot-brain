@@ -5,7 +5,7 @@
 #include <cstring>
 
 #define MICRODUCK_SHM_NAME "/microduck_ipc_shm"
-constexpr int MICRODUCK_NUM_DOFS = 14;
+constexpr int MICRODUCK_NUM_DOFS = 15; // 14-DOF legs/head + 15th mouth-v1 beak actuator
 
 // Command payload: BehaviorTree -> robotd
 struct alignas(64) MotionCommand {
@@ -14,19 +14,24 @@ struct alignas(64) MotionCommand {
     float wz{0.0f};            // Yaw angular velocity (rad/s)
     float roll_cmd{0.0f};      // Lean trim roll (rad)
     float pitch_cmd{0.0f};     // Lean trim pitch (rad)
+    float mouth_cmd{0.0f};     // Actuated beak target (rad, Dec 2026 mouth-v1)
     bool emergency_stop{false};
     uint64_t timestamp_ns{0};  // Watchdog timestamp
 };
 
-// State payload: robotd -> BehaviorTree (matches 14-DOF Microduck contract)
+// State payload: robotd -> BehaviorTree (matches 15-DOF mouth-v1 contract)
 struct alignas(64) RobotFeedback {
     float projected_gravity[3]{0.0f, 0.0f, -1.0f};
     float base_lin_vel[3]{0.0f};
     float base_ang_vel[3]{0.0f};
     float joint_pos[MICRODUCK_NUM_DOFS]{0.0f};
     float joint_vel[MICRODUCK_NUM_DOFS]{0.0f};
+    float joint_target[MICRODUCK_NUM_DOFS]{0.0f};
+    float battery_volts{7.8f};
+    float inference_us{0.0f};
     uint8_t stability_state{0}; // 0 = HIGH, 1 = MEDIUM, 2 = LOW
     uint8_t roughness_state{0}; // 0 = LOW, 1 = MEDIUM, 2 = HIGH
+    uint8_t balance_arrest{0};  // 1 when tilt > 25 deg arrest is engaged
     uint64_t timestamp_ns{0};
 };
 

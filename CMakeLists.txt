@@ -26,6 +26,24 @@ if(UNIX AND NOT APPLE)
     find_library(LIBRT rt)
 endif()
 
+# Optional direct C++ ONNX Runtime discovery (set -DONNXRUNTIME_ROOT=/path/to/onnxruntime on CM4/Linux)
+set(ONNXRUNTIME_ROOT "" CACHE PATH "Optional root directory containing include/ and lib/ for ONNX Runtime C++")
+find_path(ONNXRUNTIME_INCLUDE_DIR
+    NAMES onnxruntime_cxx_api.h
+    HINTS
+        "${ONNXRUNTIME_ROOT}/include"
+        "${ONNXRUNTIME_ROOT}/include/onnxruntime/core/session"
+        /usr/local/include/onnxruntime
+        /usr/include/onnxruntime
+)
+find_library(ONNXRUNTIME_LIBRARY
+    NAMES onnxruntime
+    HINTS
+        "${ONNXRUNTIME_ROOT}/lib"
+        /usr/local/lib
+        /usr/lib
+)
+
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 # ------------------------------------------------------------------------------
@@ -39,6 +57,15 @@ target_link_libraries(robotd PRIVATE
     Threads::Threads
     $<$<BOOL:${LIBRT}>:${LIBRT}>
 )
+
+if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
+    message(STATUS "Microduck robotd: ONNX Runtime C++ enabled (${ONNXRUNTIME_LIBRARY})")
+    target_compile_definitions(robotd PRIVATE MICRODUCK_WITH_ONNXRUNTIME=1)
+    target_include_directories(robotd PRIVATE "${ONNXRUNTIME_INCLUDE_DIR}")
+    target_link_libraries(robotd PRIVATE "${ONNXRUNTIME_LIBRARY}")
+else()
+    message(STATUS "Microduck robotd: ONNX Runtime C++ not found; building with portable fallback (pass -DONNXRUNTIME_ROOT=... to enable)")
+endif()
 
 # ------------------------------------------------------------------------------
 # 2. Behavior Tree IPC Bridge Node

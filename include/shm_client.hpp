@@ -67,6 +67,9 @@ private:
 
 #else
 // Windows fallback implementation using Windows Named Shared Memory
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 class ShmClient {

@@ -27,6 +27,7 @@ import onnxruntime as ort
 from .audio.live_audio_io import LiveAudioInteractionBus, VerbalMissionProcessor, VerbalParseResult
 from .autonomous_mind import AutonomousDuckMind, BehaviorStep, MindDecision
 from .duckmotion_onnx_compiler import inspect_pollen_policy_contract
+from .hardware_calibration import HardwareCalibration
 from .production_suite import MOUTH_V1_SUITE_PATHS
 from .universal_duckmotion_player import (
     DEFAULT_HELD_OUT_5K_BANK,
@@ -132,6 +133,7 @@ class AutonomousMicroduckRuntime:
         enable_duckmotion: bool = True,
         think_every_ticks: int = 5,
         on_verbal_reply: Optional[Callable[[VerbalParseResult], None]] = None,
+        calibration: Optional[HardwareCalibration] = None,
     ) -> None:
         self.world = world if world is not None else WorldState()
         self.mind = mind if mind is not None else AutonomousDuckMind(now_s=0.0)
@@ -139,6 +141,7 @@ class AutonomousMicroduckRuntime:
         self.audio_bus = audio_bus if audio_bus is not None else LiveAudioInteractionBus(self.verbal)
         self.think_every_ticks = max(1, int(think_every_ticks))
         self.on_verbal_reply = on_verbal_reply
+        self.calibration = calibration
 
         # Load official 15-DOF mouth-v1 ONNX skills
         self._skills: dict[str, _LoadedSkillPolicy] = {
@@ -240,6 +243,16 @@ class AutonomousMicroduckRuntime:
 
     def step_tick(self, obs: RobotObservation) -> RuntimeTickResult:
         """Execute ONE deterministic 50 Hz sense -> reason -> act cycle."""
+        # 0. Apply optional physical hardware calibration (IMU alignment + servo zero offsets)
+        if self.calibration is not None:
+            obs = RobotObservation(
+                qpos_15=self.calibration.apply_to_qpos(obs.qpos_15),
+                qvel_15=obs.qvel_15,
+                gyro_3=obs.gyro_3,
+                grav_3=self.calibration.apply_to_gravity(obs.grav_3),
+                now_s=obs.now_s,
+            )
+
         # 1. Update WorldState orientation + integrate IMU yaw odometry into SpatialObjectMemory!
         gx, gy, gz = float(obs.grav_3[0]), float(obs.grav_3[1]), float(obs.grav_3[2])
         roll = math.atan2(gy, -gz) if abs(gz) > 1e-4 or abs(gy) > 1e-4 else 0.0
@@ -496,8 +509,14 @@ class AutonomousMicroduckRuntime:
             # Re-evaluate immediately next tick so there is zero dead air!
             self._last_decision = None
 
+        out_target = (
+            self.calibration.apply_to_targets(applied_tgt)
+            if self.calibration is not None
+            else applied_tgt
+        )
+
         return RuntimeTickResult(
-            ctrl_target_15=applied_tgt,
+            ctrl_target_15=out_target,
             decision=decision,
             step_completed=step_done,
             verbal_replies=verbal_replies,
@@ -525,6 +544,8 @@ class AutonomousMicroduckRuntime:
                 mental["planned_next_candidates"][0]["title"] if mental["planned_next_candidates"] else "Autonomous"
             ),
             "tier4_policy": f"{pol_name} ({pol_model})",
+            "calibration_active": self.calibration is not None,
+            "calibration_robot_id": self.calibration.robot_id if self.calibration is not None else None,
             "recent_replies": self.reply_history[-5:],
         }
 

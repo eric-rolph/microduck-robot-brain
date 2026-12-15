@@ -28,6 +28,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 CORE_FILES: tuple[str, ...] = (
     "pyproject.toml",
+    "CMakeLists.txt",
+    "include/duck_shm.hpp",
+    "include/shm_client.hpp",
+    "include/onnx_policy_runner.hpp",
+    "src/robotd_main.cpp",
+    "src/bt_bridge_node.cpp",
     "systemd/robotd.service",
     "systemd/realtime.slice",
     "systemd/10-cpu-affinity.conf",
@@ -53,6 +59,7 @@ OPTIONAL_ONNX_ASSETS: tuple[str, ...] = (
     "models/universal_duckmotion/v6_pi_fast/universal_duckmotion_v6_pi_fast.onnx",
     "models/colab_visuomotor/headcam_soccer_policy_v4.onnx",
     "models/colab_visuomotor/headcam_soccer_policy_v3.onnx",
+    "config/hardware_calibration.json",
 )
 
 

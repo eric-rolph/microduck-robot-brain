@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "microduck-brain"
 version = "1.0.0"
-description = "Decoupled four-tier brain architecture for the Microduck 14-DOF biped"
+description = "Decoupled four-tier autonomous brain and Universal DuckMotion runtime for the Pollen Microduck (15-DOF mouth-v1 / 14-DOF biped)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -45,6 +45,8 @@ microduck-run = "microduck_brain.cli:run_physical"
 microduck-sim = "microduck_brain.cli:run_sim"
 microduck-eval = "microduck_brain.cli:run_eval"
 microduck-check = "microduck_brain.cli:check_duck"
+microduck-calibrate = "microduck_brain.hardware_calibration:main"
+microduck-sandbox = "scripts.run_live_sandbox:main"
 microduck-video2duck = "microduck_brain.video2duck_cli:main"
 
 [project.entry-points."inspect_robots.embodiments"]
