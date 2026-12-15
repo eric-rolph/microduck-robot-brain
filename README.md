@@ -151,6 +151,10 @@ The Studio organizes controls into five tabs:
 5. **Research Lab**: Live Sim2Real perturbation sliders (`backlash`, `latency`, `floor friction`, `IMU bias` + calibration compensation), `gt` vs contact-gated onboard `odom` switching, a 3-channel 50 Hz oscilloscope (roll/pitch/foot GRFs), 15-DOF XL330 error/torque bars, and 50 Hz CSV / JSON telemetry export.
 
 <p align="center">
+  <img src="docs/assets/interactive_studio_showcase_strip.png" alt="Four-arena 50 Hz Interactive Studio rollout: Living Room A* SLAM, Slalom Sim-to-Real calibration, Workshop striker kick, and Soccer Pitch AI Human partner" width="760" />
+</p>
+
+<p align="center">
   <img src="docs/assets/interactive_studio_lab.png" alt="Microduck Interactive Studio Research Lab showing 50 Hz oscilloscope, 15-DOF XL330 bars, Bayesian 2D spatial map, and Eye Cam detections" width="760" />
 </p>
 

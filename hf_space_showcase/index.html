@@ -66,18 +66,18 @@
               controls
               playsinline
               preload="metadata"
-              poster="media/poster_living_cognitive.png"
+              poster="media/poster_interactive_studio.png"
             >
-              <source id="theater-source" src="media/microduck_living_cognitive_web.mp4" type="video/mp4" />
+              <source id="theater-source" src="media/microduck_interactive_studio_web.mp4" type="video/mp4" />
               Your browser does not support HTML5 video playback.
             </video>
             <div class="stage-caption">
               <div class="stage-caption-head">
-                <h2 id="theater-title">Voice, Memory &amp; Policy Switching</h2>
-                <span class="stage-score" id="theater-metric">50 Hz MuJoCo &middot; Eye Cam &amp; Policy HUD</span>
+                <h2 id="theater-title">Interactive Research Studio &amp; Sim-to-Real Lab</h2>
+                <span class="stage-score" id="theater-metric">4 MuJoCo Arenas &middot; 50 Hz Lab &amp; AI Human</span>
               </div>
               <p id="theater-desc">
-                Spoken mission handling with 3-sector 8x8 ToF clearance checks before acrobatics, an automatic bow after completing a somersault, closed-loop ball-kick retry, and live switching between locomotion, somersault, kick, and DuckMotion policies.
+                Four-arena 50 Hz rollout: Bayesian 2D occupancy mapping and A* pathing in Living Room, live Sim2Real perturbation and calibration recovery through a deep bow in Slalom, unscripted block knockdown in Workshop, and embodied AI Human play on the Soccer Pitch.
               </p>
             </div>
           </div>
@@ -91,11 +91,25 @@
             type="button"
             role="tab"
             aria-selected="true"
+            data-film="studio"
+          >
+            <img src="media/poster_interactive_studio.png" alt="Interactive Research Studio four-arena preview" loading="eager" />
+            <span class="film-tab-body">
+              <span class="film-tab-title">01. Interactive Studio</span>
+              <span class="film-tab-sub">A* SLAM, Sim2Real lab, striker kick, AI Human pitch</span>
+            </span>
+          </button>
+
+          <button
+            class="film-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
             data-film="living"
           >
-            <img src="media/poster_living_cognitive.png" alt="Voice, memory, and policy switching preview" loading="eager" />
+            <img src="media/poster_living_cognitive.png" alt="Voice, memory, and policy switching preview" loading="lazy" />
             <span class="film-tab-body">
-              <span class="film-tab-title">01. Voice &amp; Policy Switching</span>
+              <span class="film-tab-title">02. Voice &amp; Policy Switching</span>
               <span class="film-tab-sub">Speech input, ToF clearance, autonomous bow, kick retry</span>
             </span>
           </button>
@@ -109,7 +123,7 @@
           >
             <img src="media/poster_duckmotion_pip.png" alt="Human mocap retargeting side-by-side preview" loading="lazy" />
             <span class="film-tab-body">
-              <span class="film-tab-title">02. Human Mocap to Duck (PiP)</span>
+              <span class="film-tab-title">03. Human Mocap to Duck (PiP)</span>
               <span class="film-tab-sub">Reference human clips tracked zero-shot at 50 Hz</span>
             </span>
           </button>
@@ -123,7 +137,7 @@
           >
             <img src="media/poster_red_ball_physics.png" alt="Skill chaining and unscripted ball physics preview" loading="lazy" />
             <span class="film-tab-body">
-              <span class="film-tab-title">03. Skill Chaining &amp; Ball Physics</span>
+              <span class="film-tab-title">04. Skill Chaining &amp; Ball Physics</span>
               <span class="film-tab-sub">Bow, somersaults, and unscripted ball-to-tower impact</span>
             </span>
           </button>
@@ -137,7 +151,7 @@
           >
             <img src="media/poster_arena_grand_slam.png" alt="Pollen Robotics Microduck Arena benchmarks preview" loading="lazy" />
             <span class="film-tab-body">
-              <span class="film-tab-title">04. Pollen Arena Benchmarks</span>
+              <span class="film-tab-title">05. Pollen Arena Benchmarks</span>
               <span class="film-tab-sub">Tug-of-war, sock heist, hill climb, and sprint runs</span>
             </span>
           </button>

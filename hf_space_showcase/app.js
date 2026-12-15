@@ -1,6 +1,13 @@
 "use strict";
 
 const FILMS = {
+  studio: {
+    title: "Interactive Research Studio & Sim-to-Real Lab",
+    metric: "4 MuJoCo Arenas · 50 Hz Lab & AI Human",
+    src: "media/microduck_interactive_studio_web.mp4",
+    poster: "media/poster_interactive_studio.png",
+    desc: "Four-arena 50 Hz rollout: Bayesian 2D occupancy mapping and A* pathing in Living Room, live Sim2Real perturbation and calibration recovery through a deep bow in Slalom, unscripted block knockdown in Workshop, and embodied AI Human play on the Soccer Pitch.",
+  },
   living: {
     title: "Voice, Memory & Policy Switching",
     metric: "50 Hz MuJoCo · Eye Cam & Policy HUD",

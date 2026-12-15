@@ -1045,6 +1045,16 @@ class LiveMicroduckSandbox:
         if not self._enable_render:
             return
         if self._ren_arena is None:
+            self.model.vis.global_.offwidth = max(
+                int(self.model.vis.global_.offwidth),
+                int(self._arena_size[0]),
+                int(self._eyecam_size[0]),
+            )
+            self.model.vis.global_.offheight = max(
+                int(self.model.vis.global_.offheight),
+                int(self._arena_size[1]),
+                int(self._eyecam_size[1]),
+            )
             self._ren_arena = mujoco.Renderer(
                 self.model, height=self._arena_size[1], width=self._arena_size[0]
             )
