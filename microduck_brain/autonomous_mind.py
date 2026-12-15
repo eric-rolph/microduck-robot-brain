@@ -798,31 +798,31 @@ class AutonomousDuckMind:
             )
         elif (
             step.kind == "SOMERSAULT"
-            and world.forward_clearance_m < SOMERSAULT_MIN_CLEARANCE_M
             and not step.params.get("spatial_checked", False)
         ):
-            # REAL SPATIAL PRECONDITION GUARD: never somersault into a wall, obstacle, or tight ledge!
-            turn_dir = world.best_open_turn_direction()
             step.params["spatial_checked"] = True
-            reposition_step = BehaviorStep(
-                kind="REPOSITION_OPEN_SPACE",
-                duration_s=2.0,
-                voice_cue="inquire",
-                params={
-                    "turn_dir": turn_dir,
-                    "clearance_before_m": round(world.forward_clearance_m, 2),
-                    "min_clearance_m": SOMERSAULT_MIN_CLEARANCE_M,
-                },
-            )
-            self.active_objective.steps.insert(self.active_objective.step_index, reposition_step)
-            exec_step = reposition_step
-            spatial_repositioned = True
-            self._log_mind_change(
-                now_s,
-                self.active_objective.title,
-                self.active_objective.title,
-                f"Spatial guard: clearance {world.forward_clearance_m:.2f}m < {SOMERSAULT_MIN_CLEARANCE_M:.2f}m -> repositioning to open floor first",
-            )
+            if world.forward_clearance_m < SOMERSAULT_MIN_CLEARANCE_M:
+                # REAL SPATIAL PRECONDITION GUARD: never somersault into a wall, obstacle, or tight ledge!
+                turn_dir = world.best_open_turn_direction()
+                reposition_step = BehaviorStep(
+                    kind="REPOSITION_OPEN_SPACE",
+                    duration_s=2.0,
+                    voice_cue="inquire",
+                    params={
+                        "turn_dir": turn_dir,
+                        "clearance_before_m": round(world.forward_clearance_m, 2),
+                        "min_clearance_m": SOMERSAULT_MIN_CLEARANCE_M,
+                    },
+                )
+                self.active_objective.steps.insert(self.active_objective.step_index, reposition_step)
+                exec_step = reposition_step
+                spatial_repositioned = True
+                self._log_mind_change(
+                    now_s,
+                    self.active_objective.title,
+                    self.active_objective.title,
+                    f"Spatial guard: clearance {world.forward_clearance_m:.2f}m < {SOMERSAULT_MIN_CLEARANCE_M:.2f}m -> repositioning to open floor first",
+                )
 
         if (switched or spatial_repositioned) and exec_step.voice_cue:
             voice_cue = exec_step.voice_cue

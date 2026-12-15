@@ -161,6 +161,7 @@ def stitch_clips_smoothly(
     *,
     max_frames_per_clip: int = 160,
     bridge_frames: int = 18,
+    adaptive_bridge: bool = False,
     clip_id: str = "prompt2duck_medley",
 ) -> tuple[MotionClipTrajectory, list[tuple[int, int]]]:
     """Chain multiple clips into ONE continuous trajectory with yaw/XY alignment & cosine bridging."""
@@ -211,22 +212,36 @@ def stitch_clips_smoothly(
             prev_qp = qpos_chunks[-1][-1]
             prev_gr = grav_chunks[-1][-1]
             prev_fz = foot_chunks[-1][-1]
-            t_lin = np.linspace(0.0, 1.0, bridge_frames + 2, dtype=np.float64)[1:-1]
-            a = 0.5 * (1.0 - np.cos(math.pi * t_lin))  # smooth C1 cosine blend
-            b_qp = np.empty((bridge_frames, 21), dtype=np.float64)
+            prev_rv = rvel_chunks[-1][-1]
+            # Adapt bridge duration to actual joint distance so large pose changes shift weight naturally
+            pose_delta = float(np.max(np.abs(qp[0, 7:21] - prev_qp[7:21])))
+            n_bridge = (
+                max(bridge_frames, min(36, int(round(bridge_frames + 14.0 * max(0.0, pose_delta - 0.35)))))
+                if adaptive_bridge
+                else bridge_frames
+            )
+            t_lin = np.linspace(0.0, 1.0, n_bridge + 2, dtype=np.float64)[1:-1]
+            # C2 quintic minimum-jerk blend (zero velocity & zero acceleration at both ends)
+            a = t_lin * t_lin * t_lin * (10.0 + t_lin * (-15.0 + 6.0 * t_lin))
+            b_qp = np.empty((n_bridge, 21), dtype=np.float64)
             b_qp[:, :3] = (1.0 - a[:, None]) * prev_qp[:3] + a[:, None] * qp[0, :3]
             b_qp[:, 3:7] = _slerp_quats(prev_qp[3:7], qp[0, 3:7], a)
             b_qp[:, 7:21] = (1.0 - a[:, None]) * prev_qp[7:21] + a[:, None] * qp[0, 7:21]
             b_gr = ((1.0 - a[:, None]) * prev_gr + a[:, None] * gr[0]).astype(np.float32)
             b_gr /= np.linalg.norm(b_gr, axis=-1, keepdims=True) + 1e-8
+            # Smoothly shift weight through balanced double-support when bridging lifted-foot poses
             b_fz = ((1.0 - a[:, None]) * prev_fz + a[:, None] * fz[0]).astype(np.float32)
-            b_rv = np.zeros((bridge_frames, 3), dtype=np.float32)
+            if float(np.max(b_fz)) > 0.025:
+                mid_dip = (1.0 - 0.55 * np.sin(math.pi * t_lin)).astype(np.float32)
+                b_fz = b_fz * mid_dip[:, None]
+            # Carry smooth root velocity across the bridge rather than slamming to zero
+            b_rv = ((1.0 - a[:, None]) * prev_rv + a[:, None] * rv[0]).astype(np.float32) * 0.75
 
             qpos_chunks.append(b_qp)
             grav_chunks.append(b_gr)
             foot_chunks.append(b_fz)
             rvel_chunks.append(b_rv)
-            cursor += bridge_frames
+            cursor += n_bridge
 
         seg_start = cursor
         qpos_chunks.append(qp)

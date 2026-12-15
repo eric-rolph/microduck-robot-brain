@@ -109,3 +109,48 @@ def test_live_sandbox_physics_vision_and_http_cockpit(tmp_path: Path) -> None:
     finally:
         server.stop()
         sandbox.close()
+
+
+def test_live_studio_smooth_mid_move_blending_and_autonomous_somersault() -> None:
+    """Verify continuous mid-move blending (< 10 deg/tick seam jump) and real somersault -> bow execution."""
+    import numpy as np
+
+    sb = LiveMicroduckSandbox(enable_render=False, enable_vision_onnx=False, enable_gguf=False)
+    try:
+        # 1. Mid-move transitions: Brain -> Salsa -> Karate -> Bow -> Brain with zero servo snaps
+        prev_ctrl = sb._last_applied_ctrl.copy()
+        seam_jumps: list[float] = []
+        for k in range(260):
+            is_seam = k in (15, 85, 155, 225)
+            if k == 15:
+                sb.play_preset_motion("salsa", policy_key="v4_pi_fast")
+            elif k == 85:
+                sb.play_preset_motion("karate", policy_key="v4_pi_fast")
+            elif k == 155:
+                sb.play_preset_motion("bow", policy_key="v4_pi_fast")
+            elif k == 225:
+                sb.stop_motion_playback()
+            snap = sb.step_once()
+            dq_deg = float(np.degrees(np.max(np.abs(sb._last_applied_ctrl - prev_ctrl))))
+            prev_ctrl = sb._last_applied_ctrl.copy()
+            if is_seam:
+                seam_jumps.append(dq_deg)
+            assert snap["tilt_deg"] < 45.0, f"Lost balance during mid-move blend at tick {k}: {snap['tilt_deg']} deg"
+        assert max(seam_jumps) < 10.0, f"Transition seam snap too large: {seam_jumps}"
+
+        # 2. Duck Brain somersault -> upright landing -> autonomous bow (no false cliff preemption!)
+        sb.reset_arena()
+        sb.handle_command("do a somersault")
+        saw_inversion = False
+        saw_auto_bow = False
+        for _ in range(300):
+            snap = sb.step_once()
+            if snap["tilt_deg"] > 120.0:
+                saw_inversion = True
+            if saw_inversion and "Bow" in snap["active_policy"]:
+                saw_auto_bow = True
+                break
+        assert saw_inversion, "Microduck failed to execute the 360-deg somersault (check ToF cliff geometry)."
+        assert saw_auto_bow, "Microduck failed to transition into autonomous bow after somersault."
+    finally:
+        sb.close()

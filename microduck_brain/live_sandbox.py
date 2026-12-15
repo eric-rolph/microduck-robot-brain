@@ -32,7 +32,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .autonomous_runtime import AutonomousMicroduckRuntime, DT_CTRL, RobotObservation, WORLD_DOWN
-from .prompt_to_duck import plan_choreography_from_prompt
+from .prompt_to_duck import plan_choreography_from_prompt, stitch_clips_smoothly
 from .universal_duckmotion_player import (
     DEFAULT_HELD_OUT_5K_BANK,
     DEFAULT_UNIVERSAL_V4_ONNX,
@@ -54,6 +54,9 @@ DEFAULT_EXECUTIVE_GGUF = (
 )
 ROBOT_V2026_XML = ROOT / "microduck_brain" / "sim" / "mjcf" / "v2026_12" / "robot_allcollisions.xml"
 RECORDINGS_DIR = ROOT / "output" / "studio_recordings"
+EXPRESSIVE_HELD_OUT_BANK = ROOT / "models" / "universal_duckmotion" / "v5_expressive" / "expressive_bank_held_out.npz"
+TRAIN_BANK_PATH = ROOT / "data" / "universal_duckmotion" / "universal_mocap_train.npz"
+MAX_STUDIO_CTRL_SLEW_RAD = 0.24  # ~13.7 deg/tick smooth hardware-safe slew cap
 
 STUDIO_POLICIES: dict[str, tuple[str, Path]] = {
     "v4_pi_fast": ("v4_pi_fast (521 KiB · 41 kHz)", DEFAULT_UNIVERSAL_V4_PI_ONNX),
@@ -439,6 +442,8 @@ class LiveMicroduckSandbox:
         # Studio Prompt-to-Duck & .bvh/.npz/.mp4 live playback state
         self._studio_players: dict[str, UniversalDuckMotionPlayer] = {}
         self._held_out_bank: Optional[MotionBankIndex] = None
+        self._expressive_bank: Optional[MotionBankIndex] = None
+        self._train_bank: Optional[MotionBankIndex] = None
         self._active_motion: Optional[ActiveMotionPlayback] = None
         self._motion_prev_qvel = np.zeros(15, dtype=np.float32)
         self._upload_status: str = "Ready to drop .bvh, .npz, or .mp4 files."
@@ -458,10 +463,10 @@ class LiveMicroduckSandbox:
         self._cam_mode = "follow"
         self._arena_cam = mujoco.MjvCamera()
         self._arena_cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-        self._arena_cam.distance = 1.28
-        self._arena_cam.elevation = -22.0
+        self._arena_cam.distance = 0.96
+        self._arena_cam.elevation = -18.0
         self._arena_cam.azimuth = 132.0
-        self._arena_cam.lookat[:] = [0.38, 0.0, 0.14]
+        self._arena_cam.lookat[:] = [0.22, 0.0, 0.14]
 
         self._mic_active = False
         self.reset_arena()
@@ -472,6 +477,64 @@ class LiveMicroduckSandbox:
         if self._held_out_bank is None:
             self._held_out_bank = MotionBankIndex(DEFAULT_HELD_OUT_5K_BANK)
         return self._held_out_bank
+
+    def _get_expressive_bank(self) -> Optional[MotionBankIndex]:
+        if self._expressive_bank is None and EXPRESSIVE_HELD_OUT_BANK.is_file():
+            self._expressive_bank = MotionBankIndex(EXPRESSIVE_HELD_OUT_BANK)
+        return self._expressive_bank
+
+    def _get_train_bank(self) -> Optional[MotionBankIndex]:
+        if self._train_bank is None and TRAIN_BANK_PATH.is_file():
+            self._train_bank = MotionBankIndex(TRAIN_BANK_PATH)
+        return self._train_bank
+
+    def _handoff_to_brain_unlocked(self) -> None:
+        """Warm-sync Duck Brain v2 runtime state when returning from Studio Motion (zero servo snap)."""
+        rt = self.runtime
+        rt._prev_applied_tgt = self._last_applied_ctrl.copy()
+        rt._blend_from_tgt = self._last_applied_ctrl.copy()
+        rt._blend_total = 18
+        rt._blend_rem = 18
+        rt._last_action = np.clip(self._last_applied_ctrl - rt.default_q, -2.0, 2.0).astype(np.float32)
+        rt._prev_qvel = self.data.qvel[self._dadr].astype(np.float32).copy()
+
+    def _prepend_live_lead_in_unlocked(
+        self,
+        clip: MotionClipTrajectory,
+        *,
+        lead_frames: int = 16,
+    ) -> tuple[MotionClipTrajectory, int]:
+        """Prepend a C2 quintic bridge from Microduck's live pose into clip frame 0 for seamless mid-move switching."""
+        if lead_frames <= 0 or clip.num_frames < 2:
+            return clip, 0
+        q_now_14 = np.delete(self.data.qpos[self._qadr].astype(np.float64), 9)
+        rot = self.data.xmat[self._trunk_bid].reshape(3, 3)
+        grav_now = (rot.T @ WORLD_DOWN).astype(np.float32)
+        lf_z = float(self.data.site_xpos[self.model.site("left_foot").id][2])
+        rf_z = float(self.data.site_xpos[self.model.site("right_foot").id][2])
+        fz_now = np.array([max(0.0, lf_z), max(0.0, rf_z)], dtype=np.float32)
+
+        t = np.linspace(0.0, 1.0, lead_frames + 1, dtype=np.float64)[:-1]
+        a = t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+        lead_qp = np.repeat(clip.qpos[0:1].astype(np.float64), lead_frames, axis=0)
+        lead_qp[:, 7:21] = (1.0 - a[:, None]) * q_now_14[None, :] + a[:, None] * clip.qpos[0:1, 7:21].astype(np.float64)
+        lead_gr = ((1.0 - a[:, None]) * grav_now[None, :] + a[:, None] * clip.grav_ref[0:1]).astype(np.float32)
+        lead_gr /= np.linalg.norm(lead_gr, axis=-1, keepdims=True) + 1e-8
+        lead_fz = ((1.0 - a[:, None]) * fz_now[None, :] + a[:, None] * clip.foot_z_ref[0:1]).astype(np.float32)
+        lead_rv = (a[:, None] * clip.root_vel_local[0:1]).astype(np.float32) * 0.5
+
+        all_qp = np.concatenate([lead_qp.astype(np.float32), clip.qpos], axis=0)
+        all_qd = np.clip(np.gradient(all_qp[:, 7:21].astype(np.float64), DT_CTRL, axis=0), -12.0, 12.0).astype(np.float32)
+        bridged = MotionClipTrajectory(
+            clip_id=clip.clip_id,
+            category=clip.category,
+            qpos=all_qp,
+            qvel_j=all_qd,
+            grav_ref=np.concatenate([lead_gr, clip.grav_ref], axis=0),
+            foot_z_ref=np.concatenate([lead_fz, clip.foot_z_ref], axis=0),
+            root_vel_local=np.concatenate([lead_rv, clip.root_vel_local], axis=0),
+        )
+        return bridged, lead_frames
 
     def _get_studio_player(self, policy_key: str) -> tuple[str, UniversalDuckMotionPlayer]:
         key = policy_key if policy_key in STUDIO_POLICIES else "v4_pi_fast"
@@ -550,8 +613,20 @@ class LiveMicroduckSandbox:
         segments: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         resolved_key, player = self._get_studio_player(policy_key)
+        bridged_clip, lead_n = self._prepend_live_lead_in_unlocked(clip, lead_frames=16)
+        shifted_segs = [
+            {
+                **s,
+                "start_frame": int(s["start_frame"]) + lead_n,
+                "end_frame": int(s["end_frame"]) + lead_n,
+            }
+            for s in (
+                segments
+                or [{"clause": label, "clip_id": clip.clip_id, "category": clip.category, "start_frame": 0, "end_frame": clip.num_frames}]
+            )
+        ]
         q_now = self.data.qpos[self._qadr].astype(np.float32)
-        player.start(clip)
+        player.start(bridged_clip)
         player._last_action = np.clip(
             (q_now[: player.action_dim] - player.default_pose[: player.action_dim]) / max(1e-4, player.action_scale),
             -2.0,
@@ -561,27 +636,53 @@ class LiveMicroduckSandbox:
         self._active_motion = ActiveMotionPlayback(
             label=label,
             policy_key=resolved_key,
-            clip=clip,
-            segments=segments or [
-                {"clause": label, "clip_id": clip.clip_id, "category": clip.category, "start_frame": 0, "end_frame": clip.num_frames}
-            ],
+            clip=bridged_clip,
+            segments=shifted_segs,
             frame_idx=0,
             blend_from_tgt=self._last_applied_ctrl.copy(),
-            blend_rem=10,
-            blend_total=10,
+            blend_rem=16,
+            blend_total=16,
         )
         self._append_thought(
-            f"[Studio Motion] Playing '{label}' ({clip.duration_s:.1f}s) on {resolved_key}",
+            f"[Studio Motion] Playing '{label}' ({bridged_clip.duration_s:.1f}s) on {resolved_key}",
             kind="motion",
         )
         return {
             "label": label,
             "policy": resolved_key,
-            "clip_id": clip.clip_id,
-            "frames": clip.num_frames,
-            "duration_s": round(clip.duration_s, 2),
+            "clip_id": bridged_clip.clip_id,
+            "frames": bridged_clip.num_frames,
+            "duration_s": round(bridged_clip.duration_s, 2),
             "segments": self._active_motion.segments,
         }
+
+    def _pick_expressive_clip_for_clause(self, clause: str) -> Optional[MotionClipTrajectory]:
+        """Prefer high-amplitude verified clips (proud bow + v5 expressive bank) for crisp, lively motion."""
+        low = clause.lower()
+        tbank = self._get_train_bank()
+        ebank = self._get_expressive_bank()
+        if any(w in low for w in ("bow", "courtesy", "greet", "respect")) and tbank is not None:
+            if "bn_dataset-1_bow_proud_001" in tbank.clip_ids:
+                c = tbank.get_clip("bn_dataset-1_bow_proud_001")
+                return MotionClipTrajectory(
+                    clip_id=c.clip_id, category="bn_bow",
+                    qpos=c.qpos[44:176].copy(), qvel_j=c.qvel_j[44:176].copy(),
+                    grav_ref=c.grav_ref[44:176].copy(), foot_z_ref=c.foot_z_ref[44:176].copy(),
+                    root_vel_local=c.root_vel_local[44:176].copy(),
+                )
+        if ebank is not None:
+            preferred = (
+                (("karate", "kick", "martial", "fight", "kata"), "g1_M_ShortMove16"),
+                (("jazz", "dance", "salsa", "disco", "groove", "celebrate"), "g1_J_ShortDance16_JazzWalk_p2"),
+                (("sprint", "run", "dash", "charge"), "bn_dataset-2_run_youthful_037"),
+                (("parkour", "obstacle", "hop", "jump", "dodge"), "lafan_obstacles6_subject5_p02"),
+                (("walk", "stroll", "march"), "bn_dataset-2_walk_youthful_026"),
+                (("recover", "balance", "stumble"), "lafan_fallAndGetUp3_subject1_p02"),
+            )
+            for kws, cid in preferred:
+                if any(w in low for w in kws) and cid in ebank.clip_ids:
+                    return ebank.get_clip(cid)
+        return None
 
     def play_prompt_choreography(
         self,
@@ -596,20 +697,31 @@ class LiveMicroduckSandbox:
             raise ValueError("Choreography prompt cannot be empty.")
         max_frames = max(40, int(round(float(np.clip(seconds_per_move, 1.0, 5.0)) * 50.0)))
         bank = self._get_held_out_bank()
-        plan = plan_choreography_from_prompt(clean, bank=bank, max_frames_per_clip=max_frames, bridge_frames=18)
+        base_plan = plan_choreography_from_prompt(clean, bank=bank, max_frames_per_clip=max_frames, bridge_frames=20)
+
+        clips: list[MotionClipTrajectory] = []
+        meta: list[tuple[str, str, str]] = []
+        used: set[str] = set()
+        for seg in base_plan.segments:
+            cand = self._pick_expressive_clip_for_clause(seg.clause)
+            if cand is not None and cand.clip_id not in used:
+                clips.append(cand)
+                meta.append((seg.clause, cand.clip_id, cand.category))
+                used.add(cand.clip_id)
+            else:
+                c = bank.get_clip(seg.clip_id)
+                clips.append(c)
+                meta.append((seg.clause, c.clip_id, c.category))
+                used.add(c.clip_id)
+
+        traj, spans = stitch_clips_smoothly(clips, max_frames_per_clip=max_frames, bridge_frames=20, adaptive_bridge=True)
         segs = [
-            {
-                "clause": s.clause,
-                "clip_id": s.clip_id,
-                "category": s.category,
-                "start_frame": s.start_frame,
-                "end_frame": s.end_frame,
-            }
-            for s in plan.segments
+            {"clause": cl, "clip_id": cid, "category": cat, "start_frame": s, "end_frame": e}
+            for (cl, cid, cat), (s, e) in zip(meta, spans)
         ]
         with self._lock:
             return self._start_motion_clip_unlocked(
-                plan.trajectory,
+                traj,
                 label=clean,
                 policy_key=policy_key,
                 segments=segs,
@@ -678,7 +790,8 @@ class LiveMicroduckSandbox:
             if self._active_motion is not None:
                 lbl = self._active_motion.label
                 self._active_motion = None
-                self._append_thought(f"[Studio Motion] Stopped '{lbl}'; returned to Duck Brain v2.", kind="motion")
+                self._handoff_to_brain_unlocked()
+                self._append_thought(f"[Studio Motion] Stopped '{lbl}'; returned smoothly to Duck Brain v2.", kind="motion")
                 return f"Stopped motion: {lbl}"
             return "No active motion playback."
 
@@ -724,7 +837,8 @@ class LiveMicroduckSandbox:
         geomid = np.zeros(1, dtype=np.int32)
 
         for r in range(8):
-            elev = math.radians(10.0 - r * 1.8)
+            # Rows 0..6 look forward across the workshop; row 7 pitches down (-28 deg) for true tabletop cliff sensing!
+            elev = math.radians(-28.0) if r == 7 else math.radians(12.0 - r * 3.0)
             for c in range(8):
                 az = math.radians(24.0 - c * (48.0 / 7.0))
                 local_dir = np.array([
@@ -805,9 +919,14 @@ class LiveMicroduckSandbox:
             tgt15[:] = np.insert(tgt_raw[:14], 9, 0.0)
 
         if mp.blend_rem > 0 and mp.blend_from_tgt is not None:
-            alpha = 0.5 * (1.0 - math.cos(math.pi * (mp.blend_total - mp.blend_rem + 1) / mp.blend_total))
+            u = float(mp.blend_total - mp.blend_rem + 1) / float(max(1, mp.blend_total))
+            alpha = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
             tgt15 = (1.0 - alpha) * mp.blend_from_tgt + alpha * tgt15
             mp.blend_rem -= 1
+
+        # Smooth hardware-safe servo slew limiter (prevents >14 deg/tick jerks)
+        delta = np.clip(tgt15 - self._last_applied_ctrl, -MAX_STUDIO_CTRL_SLEW_RAD, MAX_STUDIO_CTRL_SLEW_RAD)
+        tgt15 = self._last_applied_ctrl + delta
 
         # Compute live 14-DOF tracking RMSE against the reference clip
         q_now_14 = np.delete(obs.qpos_15, 9)
@@ -824,6 +943,7 @@ class LiveMicroduckSandbox:
                 kind="motion",
             )
             self._active_motion = None
+            self._handoff_to_brain_unlocked()
         return tgt15
 
     def step_once(self, *, force_render: bool = False) -> dict[str, Any]:
@@ -833,9 +953,13 @@ class LiveMicroduckSandbox:
             self.step_count += 1
 
             if self.step_count % 5 == 1:
-                self._last_tof_matrix = self._compute_tof_8x8_unlocked()
-                dist_mm = (self._last_tof_matrix * 1000.0).astype(np.int32).flatten().tolist()
-                self.runtime.world.update_from_tof_frame({"rows": 8, "cols": 8, "distance_mm": dist_mm})
+                rot_tof = self.data.xmat[self._trunk_bid].reshape(3, 3)
+                gz_tof = float((rot_tof.T @ WORLD_DOWN)[2])
+                # Skip trunk-mounted ToF obstacle/cliff updates while tilted/inverted mid-somersault
+                if gz_tof < -0.82:
+                    self._last_tof_matrix = self._compute_tof_8x8_unlocked()
+                    dist_mm = (self._last_tof_matrix * 1000.0).astype(np.int32).flatten().tolist()
+                    self.runtime.world.update_from_tof_frame({"rows": 8, "cols": 8, "distance_mm": dist_mm})
                 self.runtime.world.update_battery_voltage(
                     7.85 - 0.12 * min(1.0, abs(float(self.data.qvel[self._trunk_vadr])))
                 )
@@ -899,8 +1023,9 @@ class LiveMicroduckSandbox:
         if not clean:
             return "Empty command ignored."
         with self._lock:
-            if clean.lower() in ("stop", "halt", "freeze"):
+            if self._active_motion is not None and not clean.lower().startswith("what "):
                 self._active_motion = None
+                self._handoff_to_brain_unlocked()
             routed_text, _ = self.executive.route_command(clean)
             self._append_thought(f'User: "{clean}"', kind="user")
             self.runtime.inject_verbal_text(routed_text)
@@ -959,8 +1084,8 @@ class LiveMicroduckSandbox:
                     self._arena_cam.distance = min(2.80, self._arena_cam.distance + 0.22)
                 else:
                     self._cam_mode = "follow"
-                    self._arena_cam.distance = 1.28
-                    self._arena_cam.elevation = -22.0
+                    self._arena_cam.distance = 0.96
+                    self._arena_cam.elevation = -18.0
                     self._arena_cam.azimuth = 132.0
                 return f"Camera: {preset}"
         return f"Unknown arena action: {action}"
