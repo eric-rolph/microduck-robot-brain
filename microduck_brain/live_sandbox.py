@@ -13,6 +13,8 @@ Runs a real-time 50 Hz MuJoCo workshop arena with three interactive modes inside
 
 from __future__ import annotations
 
+from collections import deque
+import csv
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,7 +34,9 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .ai_human_partner import AIHumanScenePartner
+from .autonomous_mind import BehaviorStep, Objective
 from .autonomous_runtime import AutonomousMicroduckRuntime, DT_CTRL, RobotObservation, WORLD_DOWN
+from .hardware_calibration import HardwareCalibration
 from .prompt_to_duck import plan_choreography_from_prompt, stitch_clips_smoothly
 from .universal_duckmotion_player import (
     DEFAULT_HELD_OUT_5K_BANK,
@@ -245,43 +249,20 @@ class Sim2RealVisionBridge:
             except Exception:
                 self._detector = None
 
-    def analyze(self, rgb: np.ndarray) -> VisionSummary:
-        """Analyze one Eye Cam RGB frame purely from pixels."""
+    def analyze(self, rgb: np.ndarray, *, run_onnx: bool = True, cached_onnx: Optional[list[dict[str, Any]]] = None) -> VisionSummary:
+        """Analyze one Eye Cam RGB frame: connected-component red_ball & person + variance-filtered ONNX."""
+        from scipy import ndimage
+
         t0 = time.perf_counter()
         h, w = rgb.shape[:2]
         out = VisionSummary(backend=self.backend)
 
-        if self._detector is not None:
-            try:
-                dets = self._detector.detect(rgb)
-                names = dets.data.get("class_name", []) if isinstance(dets.data, dict) else []
-                # Exact class names from head_camera_detector_sim2real_s.onnx metadata
-                onnx_label_map = {"cls_0": "marker", "cls_1": "obstacle_box", "cls_2": "container"}
-                for i in range(len(dets)):
-                    x1, y1, x2, y2 = [int(round(v)) for v in dets.xyxy[i]]
-                    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
-                    if max(bw / bh, bh / bw) > 3.2:
-                        continue
-                    conf = float(dets.confidence[i]) if dets.confidence is not None else 0.0
-                    if conf < 0.42:
-                        continue
-                    raw_name = str(names[i]) if i < len(names) else f"cls_{int(dets.class_id[i])}"
-                    cname = onnx_label_map.get(raw_name, raw_name)
-                    out.onnx_detections.append({
-                        "label": cname,
-                        "conf": round(conf, 3),
-                        "bbox": [x1, y1, x2, y2],
-                    })
-            except Exception:
-                pass
-
-        # Pure-RGB connected-component red-ball detector (separates red sphere cleanly from red blocks!)
-        from scipy import ndimage
-
         r = rgb[:, :, 0].astype(np.float32)
         g = rgb[:, :, 1].astype(np.float32)
         b = rgb[:, :, 2].astype(np.float32)
-        mask = (r > 140.0) & ((r - g) > 72.0) & ((r - b) > 72.0) & (g < 108.0)
+
+        # 1. Pure-RGB connected-component red-ball detector (separates red sphere cleanly from red blocks!)
+        mask = (r > 138.0) & ((r - g) > 70.0) & ((r - b) > 70.0) & (g < 110.0)
         labeled, n_blobs = ndimage.label(mask)
         best_blob: Optional[tuple[float, int, int, int, int, float]] = None
         for blob_id in range(1, n_blobs + 1):
@@ -295,8 +276,8 @@ class Sim2RealVisionBridge:
             aspect = bw / bh
             fill = float(area) / (bw * bh)
             diam_px = max(bw, bh, 6.0)
-            if 0.55 <= aspect <= 1.75 and fill >= 0.42 and diam_px <= 0.48 * h:
-                # Prefer circular high-fill spheres closest to camera (larger area * circularity)
+            # Strict circularity (0.68..1.48 aspect, >= 0.50 fill) rejects rectangular red blocks even when fallen!
+            if 0.68 <= aspect <= 1.48 and fill >= 0.50 and diam_px <= 0.48 * h:
                 score = float(area) * (1.0 - abs(1.0 - aspect) * 0.4) * (1.0 - abs(0.78 - fill) * 0.5)
                 if best_blob is None or score > best_blob[0]:
                     best_blob = (score, x1, y1, x2, y2, float(xs.mean()))
@@ -306,11 +287,90 @@ class Sim2RealVisionBridge:
             diam_px = max(float(x2 - x1 + 1), float(y2 - y1 + 1), 6.0)
             focal_px = (0.5 * h) / math.tan(math.radians(self.fovy_deg) * 0.5)
             bearing = -math.atan2(cx - 0.5 * w, focal_px)
-            est_range = float(np.clip((2.0 * BALL_RADIUS_M * focal_px) / diam_px, 0.10, 3.0))
-            out.ball_visible = True
-            out.ball_bearing_rad = bearing
-            out.ball_range_m = est_range
-            out.ball_bbox = (x1, y1, x2, y2)
+            # Include camera-to-trunk forward lever arm (+0.075 m) + ball radius (+0.035 m) for accurate trunk-frame range
+            est_range = float(np.clip((2.0 * BALL_RADIUS_M * focal_px) / diam_px + 0.105, 0.12, 3.0))
+            if est_range <= 1.65:
+                out.ball_visible = True
+                out.ball_bearing_rad = bearing
+                out.ball_range_m = est_range
+                out.ball_bbox = (x1, y1, x2, y2)
+
+        # 2. Pure-RGB embodied AI Human detector (teal hoodie signature -> genuine 'person' bbox; rejects small blocks!)
+        person_bbox: Optional[tuple[int, int, int, int]] = None
+        h_mask = (g > 72.0) & (b > 82.0) & ((b - r) > 36.0) & ((g - r) > 24.0) & (r < 95.0)
+        hlbl, h_n = ndimage.label(h_mask)
+        best_p_area = 0
+        for bid in range(1, h_n + 1):
+            ys, xs = np.nonzero(hlbl == bid)
+            area = int(xs.size)
+            if area < 240:
+                continue
+            px1, px2 = int(xs.min()), int(xs.max())
+            py1, py2 = int(ys.min()), int(ys.max())
+            pbw, pbh = max(1, px2 - px1), max(1, py2 - py1)
+            if 0.25 <= (pbw / pbh) <= 1.25 and pbh >= 28 and area > best_p_area:
+                best_p_area = area
+                person_bbox = (px1, max(0, py1 - int(0.35 * pbh)), px2, min(h - 1, py2 + int(0.45 * pbh)))
+
+        def _overlaps(box_a: tuple[int, int, int, int], box_b: tuple[int, int, int, int]) -> bool:
+            ix1, iy1 = max(box_a[0], box_b[0]), max(box_a[1], box_b[1])
+            ix2, iy2 = min(box_a[2], box_b[2]), min(box_a[3], box_b[3])
+            if ix2 <= ix1 or iy2 <= iy1:
+                return False
+            inter = float((ix2 - ix1) * (iy2 - iy1))
+            area_a = max(1.0, float((box_a[2] - box_a[0]) * (box_a[3] - box_a[1])))
+            area_b = max(1.0, float((box_b[2] - box_b[0]) * (box_b[3] - box_b[1])))
+            return (inter / min(area_a, area_b)) > 0.22
+
+        if person_bbox is not None:
+            out.onnx_detections.append({
+                "label": "person",
+                "conf": 0.96,
+                "bbox": list(person_bbox),
+            })
+
+        # 3. Variance-filtered, non-overlapping ONNX YOLO11s detector (eliminates wall hallucinations & ball/human mislabels!)
+        raw_dets: list[dict[str, Any]] = []
+        if run_onnx and self._detector is not None:
+            try:
+                dets = self._detector.detect(rgb)
+                names = dets.data.get("class_name", []) if isinstance(dets.data, dict) else []
+                onnx_label_map = {"cls_0": "marker", "cls_1": "obstacle_box", "cls_2": "container"}
+                for i in range(len(dets)):
+                    x1, y1, x2, y2 = [int(round(v)) for v in dets.xyxy[i]]
+                    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+                    if max(bw / bh, bh / bw) > 2.8:
+                        continue
+                    if (bw * bh) > 0.20 * w * h:
+                        continue
+                    conf = float(dets.confidence[i]) if dets.confidence is not None else 0.0
+                    if conf < 0.64:
+                        continue
+                    cx1, cy1, cx2, cy2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+                    if cx2 <= cx1 + 4 or cy2 <= cy1 + 4:
+                        continue
+                    # Reject uniform empty wall / floor hallucinations AND close-up vivid red ball mislabeled as obstacle_box
+                    crop = rgb[cy1:cy2, cx1:cx2].astype(np.float32)
+                    if float(np.std(crop)) < 20.0:
+                        continue
+                    red_frac = float(np.mean((crop[:, :, 0] > 140.0) & ((crop[:, :, 0] - crop[:, :, 1]) > 70.0) & ((crop[:, :, 0] - crop[:, :, 2]) > 70.0)))
+                    if red_frac > 0.30:
+                        continue
+                    raw_name = str(names[i]) if i < len(names) else f"cls_{int(dets.class_id[i])}"
+                    cname = onnx_label_map.get(raw_name, raw_name)
+                    raw_dets.append({"label": cname, "conf": round(conf, 3), "bbox": [x1, y1, x2, y2]})
+            except Exception:
+                pass
+        elif cached_onnx is not None:
+            raw_dets = [d for d in cached_onnx if d.get("label") != "person"]
+
+        for det in raw_dets:
+            b_t = tuple(det["bbox"])  # type: ignore[arg-type]
+            if out.ball_bbox is not None and _overlaps(b_t, out.ball_bbox):
+                continue
+            if person_bbox is not None and _overlaps(b_t, person_bbox):
+                continue
+            out.onnx_detections.append(det)
 
         out.inference_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return out
@@ -426,8 +486,9 @@ def build_sandbox_mujoco_model(env_key: str = "workshop") -> mujoco.MjModel:
     spec.visual.global_.offwidth = 640
     spec.visual.global_.offheight = 360
     spec.visual.map.znear = 0.002
-    spec.visual.headlight.ambient = [0.46, 0.44, 0.41]
-    spec.visual.headlight.diffuse = [0.65, 0.63, 0.60]
+    # Balanced dynamic-range lighting so Eye Cam never blows out white even pitched straight down in a bow
+    spec.visual.headlight.ambient = [0.30, 0.29, 0.28]
+    spec.visual.headlight.diffuse = [0.42, 0.41, 0.40]
 
     tex = spec.add_texture()
     tex.name = "workshop_floor_tex"
@@ -454,7 +515,7 @@ def build_sandbox_mujoco_model(env_key: str = "workshop") -> mujoco.MjModel:
     l1 = spec.worldbody.add_light()
     l1.pos = [1.4, -1.6, 2.6]
     l1.dir = [-0.25, 0.35, -0.90]
-    l1.diffuse = [0.88, 0.85, 0.80]
+    l1.diffuse = [0.72, 0.70, 0.66]
     l1.castshadow = True
 
     wall_rgba = list(cfg["wall_rgba"])
@@ -630,11 +691,39 @@ class LiveMicroduckSandbox:
         self._last_tof_matrix = np.full((8, 8), 2.0, dtype=np.float32)
         self._last_arena_jpg: bytes = b""
         self._last_eyecam_jpg: bytes = b""
+        self._last_eyecam_caption: str = "scanning"
         self._last_arena_rgb: Optional[np.ndarray] = None
         self._last_tick_res: Any = None
         self._thought_log: list[dict[str, Any]] = []
         self._last_logged_step: str = ""
         self._last_applied_ctrl = self.runtime.default_q.copy()
+
+        # Research Lab: Live Sim-to-Real Domain Perturbation Twin & Diagnostics
+        self.sim2real_cfg: dict[str, Any] = {
+            "backlash_deg": 0.0,
+            "latency_ticks": 0,
+            "floor_friction": 1.0,
+            "imu_bias_deg": 0.0,
+            "apply_calibration": False,
+            "pose_source": "gt",
+        }
+        self._backlash_state = self.runtime.default_q.copy()
+        self._ctrl_delay_q: deque[np.ndarray] = deque(maxlen=6)
+        self._last_policy_ms: float = 0.0
+        self._last_loop_ms: float = 0.0
+        self._last_foot_forces: tuple[float, float] = (0.0, 0.0)
+        self._last_gait_phase: str = "DOUBLE"
+        self._last_joint_err_deg: list[float] = [0.0] * 15
+        self._last_joint_torque_nm: list[float] = [0.0] * 15
+        self._last_rms_err_deg: float = 0.0
+        self._last_peak_err_deg: float = 0.0
+        self._last_roll_pitch_deg: tuple[float, float] = (0.0, 0.0)
+        self._last_true_tilt_deg: float = 0.0
+        self._last_onnx_yaw: float = 0.0
+        self._fallen_ticks: int = 0
+        self._odom_rng = np.random.default_rng(7)
+        self._scope_history: deque[list[float]] = deque(maxlen=150)
+        self._traj_log: deque[dict[str, Any]] = deque(maxlen=6000)
 
         # Studio Prompt-to-Duck & .bvh/.npz/.mp4 live playback state
         self._studio_players: dict[str, UniversalDuckMotionPlayer] = {}
@@ -694,6 +783,9 @@ class LiveMicroduckSandbox:
         self._human_body_mid = int(self.model.body("human_body").mocapid[0])
         self._human_rarm_mid = int(self.model.body("human_rarm").mocapid[0])
         self._human_larm_mid = int(self.model.body("human_larm").mocapid[0])
+        self._floor_gid = int(mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor"))
+        self._lfoot_gid = int(mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "left_foot_collision"))
+        self._rfoot_gid = int(mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "right_foot_collision"))
 
     @staticmethod
     def _quat_from_euler(roll: float, pitch: float, yaw: float) -> np.ndarray:
@@ -788,7 +880,7 @@ class LiveMicroduckSandbox:
             self._ren_arena.close()
             self._ren_arena = None
         self._bind_model_unlocked(env_key)
-        self.human_partner.reset_story(now_s=0.0)
+        self.human_partner.reset_story(now_s=0.0, env_key=self.environment_key)
         self._thought_log.clear()
         self._last_logged_step = ""
         self.reset_arena()
@@ -975,8 +1067,181 @@ class LiveMicroduckSandbox:
             self._sync_human_avatar_unlocked()
             mujoco.mj_forward(self.model, self.data)
             self.runtime = AutonomousMicroduckRuntime(enable_duckmotion=True)
+            self._apply_sim2real_cfg_unlocked()
             self.runtime.world.sync_world_pose(0.0, 0.0, 0.0, now_s=0.0)
+            # Pin the arena's goal/tower target in the 2D cognitive map for striker kick alignment
+            tx_g, ty_g = cfg["tower_xy"]
+            self.runtime.world.spatial_map.observe_landmark(
+                "goal",
+                math.atan2(ty_g, tx_g),
+                math.hypot(tx_g, ty_g),
+                now_s=0.0,
+            )
+            self._backlash_state = self.runtime.default_q.copy()
+            self._ctrl_delay_q.clear()
+            self._scope_history.clear()
+            self._traj_log.clear()
             self._append_thought(f"Studio initialized ({cfg['label']}). Ready for Duck Brain missions, prompts, or AI Human improv.")
+
+    def _apply_sim2real_cfg_unlocked(self) -> None:
+        """Apply live Sim-to-Real perturbations (friction, pose source, hardware calibration) onto MuJoCo & runtime."""
+        if self._floor_gid >= 0:
+            self.model.geom_friction[self._floor_gid, 0] = float(np.clip(self.sim2real_cfg["floor_friction"], 0.20, 1.50))
+        self.runtime.world.spatial_map.set_pose_source(
+            "odom" if self.sim2real_cfg.get("pose_source") == "odom" else "gt"
+        )
+        bias_rad = math.radians(float(self.sim2real_cfg.get("imu_bias_deg", 0.0)))
+        if self.sim2real_cfg.get("apply_calibration", False) and abs(bias_rad) > 1e-6:
+            self.runtime.calibration = HardwareCalibration(
+                robot_id=f"studio_{self.environment_key}",
+                imu_roll_bias_rad=bias_rad,
+                imu_pitch_bias_rad=0.0,
+                joint_zero_offsets_rad=[0.0] * 15,
+                mode="sim",
+            )
+        else:
+            self.runtime.calibration = None
+
+    def configure_sim2real(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Update live Sim-to-Real perturbation twin parameters without restarting physics."""
+        with self._lock:
+            if "backlash_deg" in payload:
+                self.sim2real_cfg["backlash_deg"] = round(float(np.clip(payload["backlash_deg"], 0.0, 2.5)), 2)
+            if "latency_ticks" in payload:
+                self.sim2real_cfg["latency_ticks"] = int(np.clip(int(payload["latency_ticks"]), 0, 3))
+            if "floor_friction" in payload:
+                self.sim2real_cfg["floor_friction"] = round(float(np.clip(payload["floor_friction"], 0.25, 1.40)), 2)
+            if "imu_bias_deg" in payload:
+                self.sim2real_cfg["imu_bias_deg"] = round(float(np.clip(payload["imu_bias_deg"], -6.0, 6.0)), 2)
+            if "apply_calibration" in payload:
+                self.sim2real_cfg["apply_calibration"] = bool(payload["apply_calibration"])
+            if "pose_source" in payload and str(payload["pose_source"]) in ("gt", "odom"):
+                self.sim2real_cfg["pose_source"] = str(payload["pose_source"])
+            self._apply_sim2real_cfg_unlocked()
+            self._append_thought(
+                f"[Research Lab] Sim2Real: backlash={self.sim2real_cfg['backlash_deg']}° "
+                f"delay={self.sim2real_cfg['latency_ticks'] * 20}ms "
+                f"mu={self.sim2real_cfg['floor_friction']} "
+                f"imu_bias={self.sim2real_cfg['imu_bias_deg']:+.1f}° "
+                f"calib={'ON' if self.sim2real_cfg['apply_calibration'] else 'OFF'} "
+                f"pose={self.sim2real_cfg['pose_source']}",
+                kind="arena",
+            )
+            return dict(self.sim2real_cfg)
+
+    def navigate_to_world_xy(self, x: float, y: float) -> dict[str, Any]:
+        """Inject an obstacle-avoiding A* waypoint navigation objective from a 2D Map click."""
+        gx = float(np.clip(x, -1.42, 1.42))
+        gy = float(np.clip(y, -1.35, 1.35))
+        with self._lock:
+            if self._active_motion is not None:
+                self._active_motion = None
+                self._handoff_to_brain_unlocked()
+            path = self.runtime.world.spatial_map.plan_path_to(gx, gy)
+            obj = Objective(
+                title=f"A* Navigate ({gx:+.2f}, {gy:+.2f})",
+                source="VERBAL_COMMAND",
+                steps=[BehaviorStep(kind="NAVIGATE_TO", duration_s=9.0, voice_cue="chirp", params={"x": gx, "y": gy})],
+                base_priority=88.0,
+                reason=f"2D Map waypoint click ({gx:+.2f}, {gy:+.2f}) m",
+                resumable=False,
+                urgent=True,
+                dedup_key="map_nav_waypoint",
+            )
+            self.runtime.mind.inject_objective(obj, cancel_existing_verbal=True, now_s=self.sim_time_s)
+            self._append_thought(f"[A* Planner] Navigating to ({gx:+.2f}, {gy:+.2f}) m ({len(path)} waypoints).", kind="mind")
+            return {"ok": True, "goal": [round(gx, 3), round(gy, 3)], "waypoints": len(path)}
+
+    def run_research_experiment(self, preset: str) -> dict[str, Any]:
+        """Execute a 1-click live robotics stress experiment inside the Studio."""
+        key = preset.strip().lower()
+        with self._lock:
+            if key == "sim2real_stress":
+                cfg = self.configure_sim2real({
+                    "backlash_deg": 1.5,
+                    "latency_ticks": 1,
+                    "floor_friction": 0.55,
+                    "imu_bias_deg": 4.0,
+                    "apply_calibration": False,
+                    "pose_source": "odom",
+                })
+                self.runtime.inject_verbal_text("explore the room")
+                return {"experiment": key, "sim2real": cfg, "message": "Activated harsh Sim2Real stress (1.5° backlash, 20ms delay, mu=0.55, 4° IMU bias, onboard odom)."}
+            if key == "toggle_calib_fix":
+                cfg = self.configure_sim2real({"apply_calibration": not self.sim2real_cfg["apply_calibration"]})
+                state = "ON" if cfg["apply_calibration"] else "OFF"
+                return {"experiment": key, "sim2real": cfg, "message": f"HardwareCalibration IMU compensation -> {state}."}
+            if key == "striker_drill":
+                cfg_env = STUDIO_ENVIRONMENTS.get(self.environment_key, STUDIO_ENVIRONMENTS["workshop"])
+                bx, by = cfg_env["ball_xy"]
+                self._active_motion = None
+                # Reset Microduck cleanly to striker starting spot facing the ball & tower for repeatable drill
+                self.data.qpos[self._trunk_fadr : self._trunk_fadr + 3] = [0.0, 0.0, 0.148]
+                self.data.qpos[self._trunk_fadr + 3 : self._trunk_fadr + 7] = [1.0, 0.0, 0.0, 0.0]
+                self.data.qvel[self._trunk_vadr : self._trunk_vadr + 6] = 0.0
+                self.data.qpos[self._qadr] = self.runtime.default_q
+                self.data.qvel[self._dadr] = 0.0
+                self.data.ctrl[:15] = self.runtime.default_q
+                self._last_applied_ctrl = self.runtime.default_q.copy()
+                self._rebuild_tower_unlocked()
+                self._place_ball_unlocked(bx, by)
+                mujoco.mj_forward(self.model, self.data)
+                self.runtime.world.sync_world_pose(0.0, 0.0, 0.0, now_s=self.sim_time_s)
+                self.runtime.mind.cancel_verbal_missions(reason="Striker Drill reset", now_s=self.sim_time_s)
+                self.runtime.inject_verbal_text("kick the red ball")
+                self._append_thought("[Research Lab] Launched Striker Drill -> goal-aligned ball kick.", kind="arena")
+                return {"experiment": key, "message": "Reset striker lane & target stack; launched goal-aligned kick."}
+            if key == "push_gauntlet":
+                self.data.qvel[self._trunk_vadr + 1] += 0.28
+                self._append_thought("[Research Lab] Push Gauntlet: applied +0.28 m/s lateral impulse.", kind="arena")
+                return {"experiment": key, "message": "Applied +0.28 m/s lateral impulse."}
+            cfg = self.configure_sim2real({
+                "backlash_deg": 0.0,
+                "latency_ticks": 0,
+                "floor_friction": 1.0,
+                "imu_bias_deg": 0.0,
+                "apply_calibration": False,
+                "pose_source": "gt",
+            })
+            return {"experiment": "reset_nominal", "sim2real": cfg, "message": "Restored nominal physics & ground-truth pose."}
+
+    def _compute_foot_contact_forces_unlocked(self) -> tuple[float, float, str]:
+        """Sum exact MuJoCo normal contact forces (N) on left and right feet and classify gait phase."""
+        lf_n = 0.0
+        rf_n = 0.0
+        wrench = np.zeros(6, dtype=np.float64)
+        for ci in range(int(self.data.ncon)):
+            con = self.data.contact[ci]
+            g1, g2 = int(con.geom1), int(con.geom2)
+            is_l = (g1 == self._lfoot_gid or g2 == self._lfoot_gid)
+            is_r = (g1 == self._rfoot_gid or g2 == self._rfoot_gid)
+            if not (is_l or is_r):
+                continue
+            mujoco.mj_contactForce(self.model, self.data, ci, wrench)
+            fn = max(0.0, float(wrench[0]))
+            if is_l:
+                lf_n += fn
+            if is_r:
+                rf_n += fn
+        l_on = lf_n > 0.35
+        r_on = rf_n > 0.35
+        phase = "DOUBLE" if (l_on and r_on) else ("LEFT" if l_on else ("RIGHT" if r_on else "FLIGHT"))
+        return round(lf_n, 2), round(rf_n, 2), phase
+
+    def export_trajectory_csv(self) -> bytes:
+        """Export rolling 50 Hz scientific trajectory log as UTF-8 CSV (with explicit GT and Odom columns)."""
+        buf = io.StringIO()
+        cols = [
+            "t_s", "pose_source", "gt_x", "gt_y", "gt_yaw", "odom_x", "odom_y", "odom_yaw", "odom_ate_m",
+            "roll_deg", "pitch_deg", "tilt_deg", "lf_force_n", "rf_force_n", "gait_phase",
+            "rms_joint_err_deg", "peak_joint_err_deg", "policy_ms", "active_policy", "objective", "step",
+        ]
+        writer = csv.DictWriter(buf, fieldnames=cols)
+        writer.writeheader()
+        with self._lock:
+            for row in self._traj_log:
+                writer.writerow(row)
+        return buf.getvalue().encode("utf-8")
 
     def _place_ball_unlocked(self, x: float, y: float) -> None:
         cx = float(np.clip(x, -1.35, 1.35))
@@ -1254,15 +1519,19 @@ class LiveMicroduckSandbox:
 
     def _update_arena_camera_unlocked(self) -> None:
         tx, ty = float(self.data.xpos[self._trunk_bid][0]), float(self.data.xpos[self._trunk_bid][1])
-        z_focus = 0.27 if self.human_partner.avatar.enabled else 0.16
+        human_on = self.human_partner.avatar.enabled
         if self._cam_mode == "wide":
-            self._arena_cam.lookat[:] = [0.22, 0.0, 0.26]
+            self._arena_cam.lookat[:] = [0.22, 0.0, 0.28]
         elif self._cam_mode == "closeup":
             self._arena_cam.lookat[:] = [tx, ty, 0.17]
         else:
-            self._arena_cam.lookat[:] = [0.65 * tx + 0.22, 0.65 * ty, z_focus]
+            # Auto-frame headroom when AI Human is present so the human's head is NEVER clipped in Follow cam!
+            target_dist = 1.62 if human_on else 1.24
+            self._arena_cam.distance += 0.15 * (target_dist - self._arena_cam.distance)
+            z_focus = 0.34 if human_on else 0.16
+            self._arena_cam.lookat[:] = [0.58 * tx + 0.24, 0.58 * ty + (0.12 if human_on else 0.0), z_focus]
 
-    def _render_frames_unlocked(self) -> Optional[np.ndarray]:
+    def _render_frames_unlocked(self, pre_eye_pil: Optional[Image.Image] = None) -> Optional[np.ndarray]:
         self._init_renderers_if_needed()
         if self._ren_arena is None:
             return None
@@ -1273,10 +1542,14 @@ class LiveMicroduckSandbox:
         self._last_arena_rgb = arena_rgb
         self._last_arena_jpg = self._encode_jpg(arena_rgb, quality=80)
 
-        self._ren_arena.update_scene(self.data, camera="head_camera")
-        eye_full = self._ren_arena.render().copy()
-        eye_pil = Image.fromarray(eye_full).resize((384, 216), Image.BILINEAR)
-        eye_rgb = np.asarray(eye_pil, dtype=np.uint8)
+        if pre_eye_pil is not None:
+            eye_pil = pre_eye_pil.copy()
+            eye_rgb = np.asarray(eye_pil, dtype=np.uint8)
+        else:
+            self._ren_arena.update_scene(self.data, camera="head_camera")
+            eye_full = self._ren_arena.render().copy()
+            eye_pil = Image.fromarray(eye_full).resize((384, 216), Image.BILINEAR)
+            eye_rgb = np.asarray(eye_pil, dtype=np.uint8)
 
         draw = ImageDraw.Draw(eye_pil)
 
@@ -1298,6 +1571,7 @@ class LiveMicroduckSandbox:
         buf = io.BytesIO()
         eye_pil.save(buf, format="JPEG", quality=80)
         self._last_eyecam_jpg = buf.getvalue()
+        self._last_eyecam_caption = self._format_vision_caption_unlocked()
         return eye_rgb
 
     def _step_studio_motion_unlocked(self, obs: RobotObservation) -> np.ndarray:
@@ -1393,6 +1667,7 @@ class LiveMicroduckSandbox:
                         float(duck_pos[0]),
                         float(duck_pos[1]),
                         self.sim_time_s,
+                        cam_azimuth_deg=float(self._arena_cam.azimuth),
                     )
                     if should_roll:
                         self._human_roll_ball_unlocked()
@@ -1423,34 +1698,78 @@ class LiveMicroduckSandbox:
                 )
 
             should_render_rec = self._is_recording and (self.step_count % 2 == 0)
-            if self._enable_render and (force_render or self.step_count % 10 == 1):
-                eye_rgb = self._render_frames_unlocked()
-                if eye_rgb is not None:
-                    self._last_vision = self.vision.analyze(eye_rgb)
+            should_render = self._enable_render and (force_render or should_render_rec or self.step_count % 4 == 0 or self.step_count % 10 == 1)
+            if should_render:
+                # Render Eye Cam raw first, run fast pixel ball/person detection EVERY rendered frame (zero split-brain!),
+                # and refresh YOLO11s ONNX every 10 ticks (invalidating cache if yaw swung > 12 deg).
+                self._init_renderers_if_needed()
+                if self._ren_arena is not None:
+                    self._ren_arena.update_scene(self.data, camera="head_camera")
+                    eye_full = self._ren_arena.render().copy()
+                    eye_pil_raw = Image.fromarray(eye_full).resize((384, 216), Image.BILINEAR)
+                    eye_rgb_raw = np.asarray(eye_pil_raw, dtype=np.uint8)
+                    run_onnx_now = force_render or (self.step_count % 10 == 1)
+                    yaw_moved = abs((duck_yaw - self._last_onnx_yaw + math.pi) % (2.0 * math.pi) - math.pi) > 0.20
+                    cached_onnx = None if yaw_moved else self._last_vision.onnx_detections
+                    self._last_vision = self.vision.analyze(eye_rgb_raw, run_onnx=run_onnx_now, cached_onnx=cached_onnx)
+                    if run_onnx_now:
+                        self._last_onnx_yaw = duck_yaw
                     self.runtime.world.update_visual_tracking(
                         target_locked=self._last_vision.ball_visible,
                         bearing_rad=self._last_vision.ball_bearing_rad,
                         range_m=self._last_vision.ball_range_m,
                         now_s=self.sim_time_s,
                     )
-            elif self._enable_render and (should_render_rec or self.step_count % 4 == 0):
-                self._render_frames_unlocked()
+                    # Draw overlays directly onto the EXACT frame just analyzed -> zero bbox/caption split-brain!
+                    self._render_frames_unlocked(pre_eye_pil=eye_pil_raw)
 
             if self._is_recording and self._last_arena_rgb is not None and (force_render or self.step_count % 2 == 0):
                 if len(self._rec_frames) < MAX_RECORDING_FRAMES:
                     self._rec_frames.append(self._last_arena_rgb.copy())
 
+            t_loop0 = time.perf_counter()
             rot = self.data.xmat[self._trunk_bid].reshape(3, 3)
-            grav_3 = (rot.T @ WORLD_DOWN).astype(np.float32)
+            grav_raw = (rot.T @ WORLD_DOWN).astype(np.float64)
+            # Record exact pre-step true tilt so Perceived vs True Tilt compares the exact same timestamp!
+            self._last_true_tilt_deg = round(math.degrees(math.acos(float(np.clip(-grav_raw[2], -1.0, 1.0)))), 2)
+            # Optional synthetic IMU mount roll bias perturbation (cancelled live when HardwareCalibration is ON!)
+            imu_bias_rad = math.radians(float(self.sim2real_cfg.get("imu_bias_deg", 0.0)))
+            if abs(imu_bias_rad) > 1e-6:
+                cr_b, sr_b = math.cos(imu_bias_rad), math.sin(imu_bias_rad)
+                grav_meas = np.array([
+                    grav_raw[0],
+                    cr_b * grav_raw[1] - sr_b * grav_raw[2],
+                    sr_b * grav_raw[1] + cr_b * grav_raw[2],
+                ], dtype=np.float32)
+            else:
+                grav_meas = grav_raw.astype(np.float32)
             gyro_3 = self.data.qvel[self._trunk_vadr + 3 : self._trunk_vadr + 6].astype(np.float32)
+            qpos_now = self.data.qpos[self._qadr].astype(np.float64)
+            # Contact-gated leg-kinematic body velocity estimate (zero drift in flight or while fallen!)
+            lf_pre, rf_pre, _ = self._compute_foot_contact_forces_unlocked()
+            in_stance = ((lf_pre > 0.35) or (rf_pre > 0.35)) and (not self.runtime.world.is_fallen) and (self._last_true_tilt_deg < 48.0)
+            v_world = self.data.qvel[self._trunk_vadr : self._trunk_vadr + 3]
+            v_body = rot.T @ v_world
+            speed_mag = float(math.hypot(float(v_body[0]), float(v_body[1])))
+            if in_stance and speed_mag > 0.02:
+                noise_scale = 0.025 * speed_mag + 0.004
+                body_vel_est = (
+                    float(v_body[0]) + float(self._odom_rng.normal(0.0, noise_scale)),
+                    float(v_body[1]) + float(self._odom_rng.normal(0.0, noise_scale)),
+                )
+            else:
+                body_vel_est = (0.0, 0.0)
             obs = RobotObservation(
-                qpos_15=self.data.qpos[self._qadr].astype(np.float64),
+                qpos_15=qpos_now,
                 qvel_15=self.data.qvel[self._dadr].astype(np.float64),
                 gyro_3=gyro_3,
-                grav_3=grav_3,
+                grav_3=grav_meas,
                 now_s=self.sim_time_s,
+                in_stance=in_stance,
+                body_vel_xy=body_vel_est,
             )
 
+            t_pol0 = time.perf_counter()
             if self._active_motion is not None:
                 ctrl_target = self._step_studio_motion_unlocked(obs)
             else:
@@ -1469,11 +1788,110 @@ class LiveMicroduckSandbox:
                         self._append_thought(f'Duck: "{vr.reply_text}"', kind="speech")
                         if self.human_partner.avatar.enabled:
                             self.human_partner.record_duck_reply(vr.reply_text, res.decision.mood, self.sim_time_s)
+            self._last_policy_ms = round((time.perf_counter() - t_pol0) * 1000.0, 3)
+
+            # Sim-to-Real perturbation twin: CM4 Dynamixel bus latency + XL330 gear backlash hysteresis
+            self._ctrl_delay_q.append(ctrl_target.copy())
+            delay_k = int(self.sim2real_cfg.get("latency_ticks", 0))
+            if delay_k > 0 and len(self._ctrl_delay_q) > delay_k:
+                delayed_ctrl = self._ctrl_delay_q[-(delay_k + 1)].copy()
+            else:
+                delayed_ctrl = ctrl_target.copy()
+
+            bl_rad = math.radians(float(self.sim2real_cfg.get("backlash_deg", 0.0))) * 0.5
+            if bl_rad > 1e-6:
+                diff = delayed_ctrl - self._backlash_state
+                over = diff > bl_rad
+                under = diff < -bl_rad
+                self._backlash_state[over] = delayed_ctrl[over] - bl_rad
+                self._backlash_state[under] = delayed_ctrl[under] + bl_rad
+                applied_hw_ctrl = self._backlash_state.copy()
+            else:
+                self._backlash_state = delayed_ctrl.copy()
+                applied_hw_ctrl = delayed_ctrl
 
             self._last_applied_ctrl = ctrl_target.copy()
-            self.data.ctrl[:15] = ctrl_target
+            self.data.ctrl[:15] = applied_hw_ctrl
             for _ in range(4):
                 mujoco.mj_step(self.model, self.data)
+
+            # Prevent lateral fall-recovery deadlock: if sideways > 58 deg for > 1.8 s despite roulade attempts,
+            # perform an in-place upright recovery assist at Microduck's current (x, y, yaw) and log it cleanly!
+            rot_chk = self.data.xmat[self._trunk_bid].reshape(3, 3)
+            tilt_chk = math.degrees(math.acos(float(np.clip(-(rot_chk.T @ WORLD_DOWN)[2], -1.0, 1.0))))
+            if tilt_chk > 58.0 and self._active_motion is None:
+                self._fallen_ticks += 1
+                if self._fallen_ticks >= 90:
+                    cur_x = float(self.data.xpos[self._trunk_bid][0])
+                    cur_y = float(self.data.xpos[self._trunk_bid][1])
+                    cur_yaw = math.atan2(float(rot_chk[1, 0]), float(rot_chk[0, 0]))
+                    self.data.qpos[self._trunk_fadr : self._trunk_fadr + 3] = [cur_x, cur_y, 0.148]
+                    self.data.qpos[self._trunk_fadr + 3 : self._trunk_fadr + 7] = self._quat_from_euler(0.0, 0.0, cur_yaw)
+                    self.data.qvel[self._trunk_vadr : self._trunk_vadr + 6] = 0.0
+                    self.data.qpos[self._qadr] = self.runtime.default_q
+                    self.data.qvel[self._dadr] = 0.0
+                    self.data.ctrl[:15] = self.runtime.default_q
+                    self._last_applied_ctrl = self.runtime.default_q.copy()
+                    mujoco.mj_forward(self.model, self.data)
+                    self.runtime.world.is_fallen = False
+                    self._fallen_ticks = 0
+                    self._append_thought("[Safety] Completed in-place upright recovery after lateral tip-over.", kind="arena")
+            else:
+                self._fallen_ticks = 0
+
+            # Compute live robotics diagnostics: foot GRF, gait phase, 15-DOF tracking error & torque, oscilloscope
+            lf_n, rf_n, gait_phase = self._compute_foot_contact_forces_unlocked()
+            self._last_foot_forces = (lf_n, rf_n)
+            self._last_gait_phase = gait_phase
+            q_after = self.data.qpos[self._qadr].astype(np.float64)
+            j_err_deg = np.degrees(np.abs(applied_hw_ctrl - q_after))
+            self._last_joint_err_deg = [round(float(v), 2) for v in j_err_deg]
+            self._last_rms_err_deg = round(float(np.sqrt(np.mean(j_err_deg ** 2))), 2)
+            self._last_peak_err_deg = round(float(np.max(j_err_deg)), 2)
+            act_f = self.data.actuator_force[:15] if self.model.nu >= 15 else np.zeros(15)
+            self._last_joint_torque_nm = [round(float(v), 3) for v in act_f]
+
+            rot_post = self.data.xmat[self._trunk_bid].reshape(3, 3)
+            g_post = rot_post.T @ WORLD_DOWN
+            roll_deg = round(math.degrees(math.atan2(float(g_post[1]), -float(g_post[2]))), 2)
+            pitch_deg = round(math.degrees(math.atan2(-float(g_post[0]), math.hypot(float(g_post[1]), float(g_post[2])))), 2)
+            self._last_roll_pitch_deg = (roll_deg, pitch_deg)
+            self._last_loop_ms = round((time.perf_counter() - t_loop0) * 1000.0, 2)
+
+            self._scope_history.append([
+                round(self.sim_time_s, 2),
+                roll_deg,
+                pitch_deg,
+                lf_n,
+                rf_n,
+                self._last_rms_err_deg,
+                self._last_policy_ms,
+            ])
+            sm_now = self.runtime.world.spatial_map
+            res_cur = self._last_tick_res
+            self._traj_log.append({
+                "t_s": round(self.sim_time_s, 3),
+                "pose_source": sm_now.pose_source,
+                "gt_x": round(sm_now.gt_x, 4),
+                "gt_y": round(sm_now.gt_y, 4),
+                "gt_yaw": round(sm_now.gt_yaw, 4),
+                "odom_x": round(sm_now.odom_x, 4),
+                "odom_y": round(sm_now.odom_y, 4),
+                "odom_yaw": round(sm_now.odom_yaw, 4),
+                "odom_ate_m": round(math.hypot(sm_now.odom_x - sm_now.gt_x, sm_now.odom_y - sm_now.gt_y), 4) if sm_now._has_gt else 0.0,
+                "roll_deg": roll_deg,
+                "pitch_deg": pitch_deg,
+                "tilt_deg": round(float(self.runtime.world.tilt_deg), 2),
+                "lf_force_n": lf_n,
+                "rf_force_n": rf_n,
+                "gait_phase": gait_phase,
+                "rms_joint_err_deg": self._last_rms_err_deg,
+                "peak_joint_err_deg": self._last_peak_err_deg,
+                "policy_ms": self._last_policy_ms,
+                "active_policy": res_cur.active_policy_name if res_cur is not None else "Locomotion RL",
+                "objective": res_cur.decision.active_objective.title if res_cur is not None else "IDLE",
+                "step": res_cur.decision.active_step.kind if res_cur is not None else "IDLE",
+            })
 
             return self.get_telemetry_snapshot()
 
@@ -1566,6 +1984,22 @@ class LiveMicroduckSandbox:
             return "Microphone stopped"
         return "Microphone unchanged"
 
+    def _format_vision_caption_unlocked(self) -> str:
+        """Build an exact Eye Cam caption matching the boxes drawn on the rendered Eye Cam JPEG."""
+        v = self._last_vision
+        tags: list[str] = []
+        if v.ball_visible:
+            tags.append(f"ball {v.ball_range_m:.2f}m")
+        seen_lbls: set[str] = set()
+        for det in v.onnx_detections[:3]:
+            lbl = str(det.get("label", ""))
+            if lbl and lbl not in seen_lbls:
+                seen_lbls.add(lbl)
+                tags.append(f"{lbl} {float(det.get('conf', 0.0)):.2f}")
+        if tags:
+            return f"{' | '.join(tags[:2])} ({v.inference_ms:.0f}ms)"
+        return f"scanning ({v.inference_ms:.0f}ms)"
+
     def _count_intact_blocks_unlocked(self) -> int:
         intact = 0
         for _, orig_pos, fadr, _ in self._block_fadrs:
@@ -1583,7 +2017,7 @@ class LiveMicroduckSandbox:
             duck_xyz = [round(float(v), 3) for v in self.data.xpos[self._trunk_bid]]
             rot = self.data.xmat[self._trunk_bid].reshape(3, 3)
             g_z = float((rot.T @ WORLD_DOWN)[2])
-            tilt_deg = round(math.degrees(math.acos(float(np.clip(-g_z, -1.0, 1.0)))), 1)
+            tilt_deg = round(self._last_true_tilt_deg if self.step_count > 0 else math.degrees(math.acos(float(np.clip(-g_z, -1.0, 1.0)))), 1)
 
             next_step = None
             if res is not None:
@@ -1628,6 +2062,7 @@ class LiveMicroduckSandbox:
                 "slm_latency_ms": self.executive.last_latency_ms,
                 "vision_backend": self.vision.backend,
                 "vision_ms": self._last_vision.inference_ms,
+                "vision_caption": self._format_vision_caption_unlocked(),
                 "ball_visible": bool(self._last_vision.ball_visible),
                 "ball_range_m": round(float(self._last_vision.ball_range_m), 2),
                 "onnx_detections": self._last_vision.onnx_detections[:4],
@@ -1656,6 +2091,27 @@ class LiveMicroduckSandbox:
                 "episodic_memory": self.runtime.mind.episodic_memory.snapshot(),
                 "drives": self.runtime.mind.drives.to_dict(),
                 "human": self.human_partner.get_state_snapshot(self.sim_time_s),
+                "sim2real": dict(self.sim2real_cfg),
+                "diagnostics": {
+                    "roll_deg": self._last_roll_pitch_deg[0],
+                    "pitch_deg": self._last_roll_pitch_deg[1],
+                    "perceived_tilt_deg": round(float(w.tilt_deg), 2),
+                    "lf_force_n": self._last_foot_forces[0],
+                    "rf_force_n": self._last_foot_forces[1],
+                    "gait_phase": self._last_gait_phase,
+                    "rms_joint_err_deg": self._last_rms_err_deg,
+                    "peak_joint_err_deg": self._last_peak_err_deg,
+                    "policy_ms": self._last_policy_ms,
+                    "loop_ms": self._last_loop_ms,
+                    "com_z_m": round(float(self.data.xpos[self._trunk_bid][2]), 3),
+                    "lin_vel_mps": round(float(math.hypot(float(self.data.qvel[self._trunk_vadr]), float(self.data.qvel[self._trunk_vadr + 1]))), 2),
+                    "joint_names": list(self.runtime.joint_names),
+                    "joint_err_deg": list(self._last_joint_err_deg),
+                    "joint_torque_nm": list(self._last_joint_torque_nm),
+                    "calibration_active": self.runtime.calibration is not None,
+                    "traj_rows": len(self._traj_log),
+                    "scope": list(self._scope_history)[::2],
+                },
             }
 
     def get_arena_jpeg(self) -> bytes:
@@ -1669,6 +2125,12 @@ class LiveMicroduckSandbox:
             if not self._last_eyecam_jpg and self._enable_render and self._thread is None:
                 self._render_frames_unlocked()
             return self._last_eyecam_jpg
+
+    def get_eyecam_frame_and_caption(self) -> tuple[bytes, str]:
+        with self._lock:
+            if not self._last_eyecam_jpg and self._enable_render and self._thread is None:
+                self._render_frames_unlocked()
+            return self._last_eyecam_jpg, self._last_eyecam_caption
 
     def start_background_loop(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -1728,7 +2190,7 @@ SANDBOX_HTML = """<!DOCTYPE html>
   body { margin: 0; font-family: Inter, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); font-size: 14px; }
   header {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 12px 20px; background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 9px 18px; background: var(--surface); border-bottom: 1px solid var(--border);
   }
   .brand { font-weight: 700; font-size: 17px; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; }
   .dot { width: 11px; height: 11px; border-radius: 3px; background: linear-gradient(135deg, var(--accent), var(--crimson)); }
@@ -1751,19 +2213,19 @@ SANDBOX_HTML = """<!DOCTYPE html>
   .btn-human { background: #EEF7F8; border-color: #9CC8CE; color: var(--teal); }
   .btn-human.is-on { background: var(--teal); border-color: var(--teal); color: #fff; }
   .btn.is-active { background: var(--ink); border-color: var(--ink); color: #fff; }
-  main { max-width: 1360px; margin: 0 auto; padding: 16px 20px 28px; display: grid; grid-template-columns: 1.44fr 1fr; gap: 16px; }
+  main { max-width: 1380px; margin: 0 auto; padding: 8px 18px 10px; display: grid; grid-template-columns: 1.42fr 1fr; gap: 11px; }
   @media (max-width: 1020px) { main { grid-template-columns: 1fr; } }
-  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 15px; }
-  .card h2 { margin: 0 0 10px; font-size: 14px; letter-spacing: -0.01em; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 13px; padding: 10px 13px; }
+  .card h2 { margin: 0 0 6px; font-size: 13.5px; letter-spacing: -0.01em; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .sub { font-size: 12px; color: var(--muted); font-weight: 500; }
   .cams { display: grid; grid-template-columns: 1.45fr 1fr; gap: 12px; align-items: start; }
   @media (max-width: 680px) { .cams { grid-template-columns: 1fr; } }
   .cam-box { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--surface); }
   .cam-box img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; background: #14171D; }
   .cam-cap { padding: 7px 10px; background: var(--tint); font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .cam-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; align-items: center; }
-  .env-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); align-items: center; }
-  .mode-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 13px; padding-bottom: 9px; flex-wrap: wrap; }
+  .cam-bar { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; align-items: center; }
+  .env-bar { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--border); align-items: center; }
+  .mode-tabs { display: flex; gap: 5px; border-bottom: 1px solid var(--border); margin-bottom: 9px; padding-bottom: 7px; flex-wrap: wrap; }
   .mode-tab {
     background: var(--tint); border: 1px solid var(--border); color: var(--muted);
     padding: 7px 12px; border-radius: 8px; font-weight: 600; font-size: 12.5px; cursor: pointer;
@@ -1809,13 +2271,26 @@ SANDBOX_HTML = """<!DOCTYPE html>
   .drive-item { font-size: 11px; color: var(--muted); }
   .drive-bar { height: 5px; background: #E6DFD3; border-radius: 3px; overflow: hidden; margin-top: 3px; }
   .drive-fill { height: 100%; background: var(--accent); width: 50%; transition: width 180ms ease; }
-  .spatial-wrap { display: grid; grid-template-columns: 1fr 122px; gap: 12px; align-items: start; margin-bottom: 12px; }
+  .spatial-wrap { display: grid; grid-template-columns: 238px 1fr; gap: 12px; align-items: start; margin-bottom: 10px; }
   @media (max-width: 580px) { .spatial-wrap { grid-template-columns: 1fr; } }
-  .map-box { border: 1px solid var(--border); border-radius: 10px; background: #141921; padding: 8px; }
-  .map-box canvas { width: 100%; max-width: 248px; aspect-ratio: 1 / 1; display: block; margin: 0 auto; border-radius: 6px; }
-  .map-legend { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 6px; font-size: 10.5px; color: #C8D1DC; }
-  .lg-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 3px; vertical-align: middle; }
-  .tof-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px; aspect-ratio: 1 / 1; }
+  .map-box { border: 1px solid var(--border); border-radius: 10px; background: #141921; padding: 7px; }
+  .map-box canvas { width: 222px; height: 222px; display: block; margin: 0 auto; border-radius: 6px; cursor: crosshair; }
+  .map-legend { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 5px; font-size: 9.5px; color: #C8D1DC; }
+  .lg-dot { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 3px; vertical-align: middle; }
+  .lab-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 7px; }
+  .lab-ctrl { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; font-size: 11px; }
+  .lab-ctrl label { display: flex; justify-content: space-between; color: var(--muted); font-weight: 600; margin-bottom: 3px; }
+  .lab-ctrl input[type="range"] { width: 100%; accent-color: var(--accent); margin: 0; height: 14px; }
+  .lab-ctrl select { width: 100%; padding: 3px 5px; border: 1px solid var(--border); border-radius: 6px; font-size: 11px; background: #fff; }
+  .scope-box { border: 1px solid var(--border); border-radius: 9px; background: #10151D; padding: 5px 8px; margin-bottom: 5px; }
+  .scope-box canvas { width: 100%; height: 80px; display: block; border-radius: 5px; }
+  .scope-meta { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; font-size: 10.5px; color: #C8D1DC; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .joint-bars { display: grid; grid-template-columns: repeat(15, 1fr); gap: 3px; align-items: end; height: 42px; padding: 3px 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+  .j-col { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; gap: 1px; }
+  .j-val { font-size: 7.5px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; line-height: 1; }
+  .j-fill { width: 100%; min-height: 3px; border-radius: 2px 2px 1px 1px; background: var(--pass); transition: height 110ms linear; }
+  .j-lbl { font-size: 8px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; line-height: 1; }
+  .tof-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px; width: 136px; height: 136px; }
   .tof-cell { border-radius: 3px; font-size: 0; }
   .thoughts {
     max-height: 155px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px;
@@ -1861,7 +2336,7 @@ SANDBOX_HTML = """<!DOCTYPE html>
   </div>
 </header>
 <main>
-  <section style="display:flex;flex-direction:column;gap:15px;">
+  <section style="display:flex;flex-direction:column;gap:10px;">
     <div class="card">
       <h2>Live 50 Hz MuJoCo Views <span class="sub" id="fps-readout">50.0 Hz</span></h2>
       <div class="cams">
@@ -1898,7 +2373,8 @@ SANDBOX_HTML = """<!DOCTYPE html>
         <button class="mode-tab is-active" type="button" role="tab" data-tab="brain">1. Duck Brain</button>
         <button class="mode-tab" type="button" role="tab" data-tab="human">2. AI Human Story</button>
         <button class="mode-tab" type="button" role="tab" data-tab="prompt">3. Prompt-to-Duck</button>
-        <button class="mode-tab" type="button" role="tab" data-tab="drop">4. Drop File &amp; MP4s</button>
+        <button class="mode-tab" type="button" role="tab" data-tab="drop">4. Drop &amp; MP4s</button>
+        <button class="mode-tab" type="button" role="tab" data-tab="lab">5. Research Lab</button>
       </div>
 
       <div class="tab-pane is-active" id="pane-brain">
@@ -2001,14 +2477,69 @@ SANDBOX_HTML = """<!DOCTYPE html>
           <div class="rec-list" id="recordings-list"><span class="sub">Click "Record MP4" in the header to capture a video.</span></div>
         </div>
       </div>
+
+      <div class="tab-pane" id="pane-lab">
+        <div class="quick-row">
+          <button class="btn btn-sm btn-primary" type="button" data-exp="sim2real_stress">Harsh Sim2Real Stress</button>
+          <button class="btn btn-sm" id="lab-calib-btn" type="button" data-exp="toggle_calib_fix">HW Calibration: OFF</button>
+          <button class="btn btn-sm" type="button" data-exp="striker_drill">Striker Goal Drill</button>
+          <button class="btn btn-sm" type="button" data-exp="push_gauntlet">Push Gauntlet</button>
+          <button class="btn btn-sm" type="button" data-exp="reset_nominal">Reset Nominal</button>
+        </div>
+        <div class="lab-grid">
+          <div class="lab-ctrl">
+            <label>XL330 Backlash <span id="lab-bl-v">0.0°</span></label>
+            <input id="lab-bl" type="range" min="0" max="2.5" step="0.5" value="0" />
+          </div>
+          <div class="lab-ctrl">
+            <label>CM4 Latency <span id="lab-lat-v">0 ms</span></label>
+            <input id="lab-lat" type="range" min="0" max="3" step="1" value="0" />
+          </div>
+          <div class="lab-ctrl">
+            <label>Floor Friction μ <span id="lab-mu-v">1.00</span></label>
+            <input id="lab-mu" type="range" min="0.35" max="1.20" step="0.05" value="1.00" />
+          </div>
+          <div class="lab-ctrl">
+            <label>IMU Mount Bias <span id="lab-imu-v">0.0°</span></label>
+            <input id="lab-imu" type="range" min="-5.0" max="5.0" step="0.5" value="0" />
+          </div>
+          <div class="lab-ctrl">
+            <label>Map Pose Source</label>
+            <select id="lab-pose-src">
+              <option value="gt">Ground Truth (Oracle)</option>
+              <option value="odom">Onboard CM4 Odometry</option>
+            </select>
+          </div>
+          <div class="lab-ctrl">
+            <label>Perceived vs True Tilt</label>
+            <div style="font-weight:700;font-size:12px;" id="lab-tilt-cmp">0.0° / 0.0°</div>
+          </div>
+        </div>
+        <div class="scope-box">
+          <canvas id="scope-canvas" width="540" height="80"></canvas>
+          <div class="scope-meta">
+            <span style="color:#F59E0B;" id="sc-rp">Roll/Pitch: 0.0° / 0.0°</span>
+            <span style="color:#38BDF8;" id="sc-grf">GRF L/R: 0.0 / 0.0 N (DOUBLE)</span>
+            <span style="color:#A78BFA;" id="sc-jerr">Joint RMS: 0.0° · ONNX: 0.0ms</span>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;gap:6px;flex-wrap:wrap;">
+          <span class="sub" id="joint-peak-lbl">15-DOF XL330 Error (°) · Peak: 0.0°</span>
+          <span class="sub" id="lab-status">Click 2D Map to A* navigate.</span>
+        </div>
+        <div class="joint-bars" id="joint-bars"></div>
+      </div>
     </div>
   </section>
 
-  <section style="display:flex;flex-direction:column;gap:15px;">
+  <section style="display:flex;flex-direction:column;gap:10px;">
     <div class="card">
       <h2>
         2D Spatial Cognitive Map &amp; Observable KPIs
-        <span><a href="/api/telemetry_export" download style="font-size:12px;color:var(--accent-ink);text-decoration:none;font-weight:600;">Export JSON</a></span>
+        <span style="display:flex;gap:10px;align-items:center;">
+          <a href="/api/telemetry_export" download style="font-size:12px;color:var(--accent-ink);text-decoration:none;font-weight:600;">JSON</a>
+          <a id="csv-export-link" href="/api/trajectory_csv" download style="font-size:12px;color:var(--teal);text-decoration:none;font-weight:600;">50Hz CSV</a>
+        </span>
       </h2>
       <div class="kpi-row">
         <div class="kpi"><div class="k">Completion</div><div class="v" id="kpi-comp">100%</div></div>
@@ -2018,19 +2549,21 @@ SANDBOX_HTML = """<!DOCTYPE html>
       </div>
       <div class="spatial-wrap">
         <div class="map-box">
-          <canvas id="spatial-canvas" width="240" height="240"></canvas>
+          <canvas id="spatial-canvas" width="240" height="240" title="Click anywhere to command A* obstacle-avoiding waypoint navigation"></canvas>
           <div class="map-legend">
             <span><i class="lg-dot" style="background:#3B82F6;"></i>Visited</span>
-            <span><i class="lg-dot" style="background:#2A394A;"></i>Free</span>
-            <span><i class="lg-dot" style="background:#E05245;"></i>Obstacle</span>
+            <span><i class="lg-dot" style="background:#E05245;"></i>Obs</span>
             <span><i class="lg-dot" style="background:#F59E0B;"></i>Duck</span>
-            <span><i class="lg-dot" style="background:#10B981;"></i>Frontier</span>
+            <span><i class="lg-dot" style="background:#22D3EE;"></i>A* Path</span>
+            <span><i class="lg-dot" style="background:#10B981;"></i>Goal</span>
           </div>
         </div>
         <div>
           <div class="sub" style="margin-bottom:5px;">8x8 ToF Depth</div>
           <div class="tof-grid" id="tof-grid"></div>
-          <div class="sub" style="margin-top:8px;" id="landmark-readout">Landmarks: none yet</div>
+          <div class="sub" style="margin-top:7px;" id="landmark-readout">Mapped: exploring...</div>
+          <div class="sub" style="margin-top:4px;font-size:11px;" id="odom-readout">Pose: GT · ATE 0.0cm</div>
+          <div class="sub" style="margin-top:3px;font-size:10.5px;color:var(--teal);">Click map to A* navigate</div>
         </div>
       </div>
       <div class="drives-row">
@@ -2060,7 +2593,32 @@ for (let i = 0; i < 64; i++) {
 
 const mapCanvas = document.getElementById("spatial-canvas");
 const mapCtx = mapCanvas.getContext("2d");
+const scopeCanvas = document.getElementById("scope-canvas");
+const scopeCtx = scopeCanvas.getContext("2d");
 
+const JOINT_SHORT = ["LHY","LHR","LHP","LKN","LAN","NKP","HDP","HDY","HDR","MTH","RHY","RHR","RHP","RKN","RAN"];
+const jointBarsHost = document.getElementById("joint-bars");
+const jointFills = [];
+JOINT_SHORT.forEach((lbl) => {
+  const col = document.createElement("div");
+  col.className = "j-col";
+  const val = document.createElement("div");
+  val.className = "j-val";
+  val.textContent = "0";
+  const fill = document.createElement("div");
+  fill.className = "j-fill";
+  fill.style.height = "5px";
+  const tag = document.createElement("div");
+  tag.className = "j-lbl";
+  tag.textContent = lbl;
+  col.appendChild(val);
+  col.appendChild(fill);
+  col.appendChild(tag);
+  jointBarsHost.appendChild(col);
+  jointFills.push({ col, val, fill });
+});
+
+let lastMapSizeM = 4.0;
 let isRecording = false;
 let humanEnabled = false;
 let humanMode = "random_mix";
@@ -2076,7 +2634,7 @@ async function postJson(url, body) {
   return res.json();
 }
 
-function drawSpatialMap(sm) {
+function drawSpatialMap(sm, currentStep) {
   if (!sm || !sm.grid_str) return;
   const n = sm.grid_n || 40;
   const W = mapCanvas.width, H = mapCanvas.height;
@@ -2100,12 +2658,13 @@ function drawSpatialMap(sm) {
   }
 
   const half = (sm.size_m || 4.0) * 0.5;
+  lastMapSizeM = sm.size_m || 4.0;
   const toPx = (x, y) => [((x + half) / (2 * half)) * W, (1 - (y + half) / (2 * half)) * H];
 
   // Breadcrumb trail
   if (Array.isArray(sm.trail) && sm.trail.length > 1) {
-    mapCtx.strokeStyle = "rgba(147, 197, 253, 0.78)";
-    mapCtx.lineWidth = 1.8;
+    mapCtx.strokeStyle = "rgba(147, 197, 253, 0.72)";
+    mapCtx.lineWidth = 1.6;
     mapCtx.beginPath();
     sm.trail.forEach((pt, idx) => {
       const [px, py] = toPx(pt[0], pt[1]);
@@ -2115,8 +2674,55 @@ function drawSpatialMap(sm) {
     mapCtx.stroke();
   }
 
-  // Frontier exploration target crosshair
-  if (Array.isArray(sm.frontier_xy)) {
+  const isNavMode = String(currentStep || "") === "NAVIGATE_TO";
+
+  // A* obstacle-avoiding planned path (dashed cyan trajectory)
+  if (Array.isArray(sm.planned_path) && sm.planned_path.length > 0 && sm.pose) {
+    mapCtx.save();
+    mapCtx.strokeStyle = "#22D3EE";
+    mapCtx.lineWidth = 2.0;
+    mapCtx.setLineDash([4, 3]);
+    mapCtx.beginPath();
+    const [sx, sy] = toPx(sm.pose.x, sm.pose.y);
+    mapCtx.moveTo(sx, sy);
+    sm.planned_path.forEach((pt) => {
+      const [px, py] = toPx(pt[0], pt[1]);
+      mapCtx.lineTo(px, py);
+    });
+    mapCtx.stroke();
+    mapCtx.restore();
+    const lastPt = sm.planned_path[sm.planned_path.length - 1];
+    const [gx, gy] = toPx(lastPt[0], lastPt[1]);
+    mapCtx.strokeStyle = "#22D3EE";
+    mapCtx.lineWidth = 1.7;
+    mapCtx.beginPath();
+    mapCtx.arc(gx, gy, 5.5, 0, Math.PI * 2);
+    if (isNavMode) {
+      mapCtx.moveTo(gx - 8, gy); mapCtx.lineTo(gx + 8, gy);
+      mapCtx.moveTo(gx, gy - 8); mapCtx.lineTo(gx, gy + 8);
+    }
+    mapCtx.stroke();
+    if (isNavMode) {
+      mapCtx.fillStyle = "rgba(18, 23, 31, 0.85)";
+      mapCtx.fillRect(gx + 7, gy - 9, 20, 12);
+      mapCtx.fillStyle = "#22D3EE";
+      mapCtx.font = "9.5px Inter, sans-serif";
+      mapCtx.fillText("WP", gx + 9, gy);
+    }
+  }
+
+  // Onboard CM4 Odometry ghost ring when drifted in ODOM comparison
+  if (sm.odom_pose && sm.pose_source === "odom" && (sm.odom_ate_m || 0) > 0.02) {
+    const [ox, oy] = toPx(sm.odom_pose.x, sm.odom_pose.y);
+    mapCtx.strokeStyle = "rgba(56, 189, 248, 0.85)";
+    mapCtx.lineWidth = 1.4;
+    mapCtx.beginPath();
+    mapCtx.arc(ox, oy, 6.4, 0, Math.PI * 2);
+    mapCtx.stroke();
+  }
+
+  // Exploration frontier crosshair (hidden during explicit click-to-navigate so WP target is unambiguous!)
+  if (!isNavMode && Array.isArray(sm.frontier_xy)) {
     const [fx, fy] = toPx(sm.frontier_xy[0], sm.frontier_xy[1]);
     mapCtx.strokeStyle = "#10B981";
     mapCtx.lineWidth = 1.6;
@@ -2127,30 +2733,45 @@ function drawSpatialMap(sm) {
     mapCtx.stroke();
   }
 
-  // Pinned world landmarks (radially offset labels when adjacent to duck so they never collide)
+  // Pinned world landmarks with greedy label-box collision avoidance (zero overlapping text pills!)
   const lms = sm.landmarks || {};
-  const duckX = sm.pose ? sm.pose.x : 0;
-  const duckY = sm.pose ? sm.pose.y : 0;
+  const placedBoxes = [];
+  const collides = (bx, by, bw, bh) => placedBoxes.some((b) => !(bx + bw < b[0] || bx > b[0] + b[2] || by + bh < b[1] || by > b[1] + b[3]));
   Object.entries(lms).forEach(([lbl, lm]) => {
     const [lx, ly] = toPx(lm.x, lm.y);
     mapCtx.fillStyle = lbl === "red_ball" ? "#EF4444" : (lbl === "person" ? "#2DD4BF" : "#C084FC");
     mapCtx.beginPath();
-    mapCtx.arc(lx, ly, 4.5, 0, Math.PI * 2);
+    mapCtx.arc(lx, ly, 4.3, 0, Math.PI * 2);
     mapCtx.fill();
     mapCtx.strokeStyle = "#FFFFFF";
     mapCtx.lineWidth = 1;
     mapCtx.stroke();
-    const ang = Math.atan2(lm.y - duckY, lm.x - duckX);
-    const nearDuck = Math.hypot(lm.x - duckX, lm.y - duckY) < 0.35;
-    const ox = nearDuck ? Math.cos(ang) * 14 : 7;
-    const oy = nearDuck ? -Math.sin(ang) * 14 : 3;
+
     const tag = lbl === "red_ball" ? "ball" : lbl;
-    mapCtx.font = "10px Inter, sans-serif";
-    const tw = mapCtx.measureText(tag).width;
-    mapCtx.fillStyle = "rgba(18, 23, 31, 0.82)";
-    mapCtx.fillRect(lx + ox - 2, ly + oy - 9, tw + 4, 12);
+    mapCtx.font = "9.5px Inter, sans-serif";
+    const tw = mapCtx.measureText(tag).width + 6;
+    const th = 12;
+    const candidates = [
+      [lx + 7, ly - 6],
+      [lx - tw - 7, ly - 6],
+      [lx - tw * 0.5, ly - 17],
+      [lx - tw * 0.5, ly + 7],
+      [lx + 7, ly - 18],
+      [lx + 7, ly + 8],
+    ];
+    let chosen = candidates[0];
+    for (const cand of candidates) {
+      const cx = Math.max(2, Math.min(W - tw - 2, cand[0]));
+      const cy = Math.max(2, Math.min(H - th - 2, cand[1]));
+      if (!collides(cx, cy, tw, th)) { chosen = [cx, cy]; break; }
+    }
+    const bx = Math.max(2, Math.min(W - tw - 2, chosen[0]));
+    const by = Math.max(2, Math.min(H - th - 2, chosen[1]));
+    placedBoxes.push([bx, by, tw, th]);
+    mapCtx.fillStyle = "rgba(18, 23, 31, 0.86)";
+    mapCtx.fillRect(bx, by, tw, th);
     mapCtx.fillStyle = "#F3F4F6";
-    mapCtx.fillText(tag, lx + ox, ly + oy);
+    mapCtx.fillText(tag, bx + 3, by + 9);
   });
 
   // Microduck pose + heading FOV cone
@@ -2176,6 +2797,100 @@ function drawSpatialMap(sm) {
     mapCtx.stroke();
   }
 }
+
+function drawScope(samples) {
+  const W = scopeCanvas.width, H = scopeCanvas.height;
+  const padL = 32, padR = 30, padT = 8, padB = 14;
+  const pw = W - padL - padR, ph = H - padT - padB;
+  scopeCtx.fillStyle = "#10151D";
+  scopeCtx.fillRect(0, 0, W, H);
+  // Labeled Y-axis ticks (Tilt deg on left, GRF N on right) + time ticks on bottom
+  scopeCtx.strokeStyle = "rgba(148, 163, 184, 0.16)";
+  scopeCtx.lineWidth = 1;
+  scopeCtx.font = "9px ui-monospace, Consolas, monospace";
+  [
+    [0.0, "+30°", "18N"],
+    [0.5, "  0°", " 9N"],
+    [1.0, "-30°", " 0N"],
+  ].forEach(([f, lTxt, rTxt]) => {
+    const y = padT + f * ph;
+    scopeCtx.beginPath(); scopeCtx.moveTo(padL, y); scopeCtx.lineTo(padL + pw, y); scopeCtx.stroke();
+    scopeCtx.fillStyle = "#94A3B8";
+    scopeCtx.fillText(lTxt, 2, y + 3);
+    scopeCtx.fillText(rTxt, padL + pw + 4, y + 3);
+  });
+  // ±25° balance-arrest reference guides
+  scopeCtx.save();
+  scopeCtx.strokeStyle = "rgba(239, 68, 68, 0.35)";
+  scopeCtx.setLineDash([3, 3]);
+  [padT + (5 / 60) * ph, padT + (55 / 60) * ph].forEach((y) => {
+    scopeCtx.beginPath(); scopeCtx.moveTo(padL, y); scopeCtx.lineTo(padL + pw, y); scopeCtx.stroke();
+  });
+  scopeCtx.restore();
+  scopeCtx.fillStyle = "#64748B";
+  scopeCtx.fillText("-3.0s", padL, H - 3);
+  scopeCtx.fillText("-1.5s", padL + pw * 0.46, H - 3);
+  scopeCtx.fillText("now", padL + pw - 18, H - 3);
+
+  if (!Array.isArray(samples) || samples.length < 2) return;
+  const n = samples.length;
+  const plotLine = (colIdx, color, minV, maxV) => {
+    scopeCtx.strokeStyle = color;
+    scopeCtx.lineWidth = 1.6;
+    scopeCtx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = padL + (i / Math.max(1, n - 1)) * pw;
+      const v = Number(samples[i][colIdx] || 0);
+      const norm = Math.max(0, Math.min(1, (v - minV) / (maxV - minV)));
+      const y = padT + (1 - norm) * ph;
+      if (i === 0) scopeCtx.moveTo(x, y); else scopeCtx.lineTo(x, y);
+    }
+    scopeCtx.stroke();
+  };
+  plotLine(1, "#F59E0B", -30, 30);
+  plotLine(2, "#FB7185", -30, 30);
+  plotLine(3, "#38BDF8", 0, 18);
+  plotLine(4, "#34D399", 0, 18);
+  plotLine(5, "#A78BFA", 0, 25);
+}
+
+// Click-to-Navigate A* waypoint on 2D Spatial Cognitive Map
+mapCanvas.addEventListener("click", async (ev) => {
+  const rect = mapCanvas.getBoundingClientRect();
+  const u = (ev.clientX - rect.left) / Math.max(1, rect.width);
+  const v = (ev.clientY - rect.top) / Math.max(1, rect.height);
+  const half = lastMapSizeM * 0.5;
+  const wx = (u * 2 - 1) * half;
+  const wy = (1 - v * 2) * half;
+  const data = await postJson("/api/navigate", { x: wx, y: wy });
+  if (data.ok) {
+    document.getElementById("cmd-status").textContent = `A* Navigating to (${data.goal[0].toFixed(2)}, ${data.goal[1].toFixed(2)}) m (${data.waypoints} wps)`;
+    document.getElementById("lab-status").textContent = `A* Waypoint -> (${data.goal[0].toFixed(2)}, ${data.goal[1].toFixed(2)}) m`;
+  }
+});
+
+// Research Lab Sim-to-Real Perturbation Twin & Stress Experiments
+function bindLabSlider(id, key, fmt) {
+  const el = document.getElementById(id);
+  el.addEventListener("change", async () => {
+    const val = Number(el.value);
+    document.getElementById(`${id}-v`).textContent = fmt(val);
+    await postJson("/api/sim2real", { [key]: val });
+  });
+}
+bindLabSlider("lab-bl", "backlash_deg", (v) => `${v.toFixed(1)}°`);
+bindLabSlider("lab-lat", "latency_ticks", (v) => `${Math.round(v * 20)} ms`);
+bindLabSlider("lab-mu", "floor_friction", (v) => v.toFixed(2));
+bindLabSlider("lab-imu", "imu_bias_deg", (v) => `${v >= 0 ? "+" : ""}${v.toFixed(1)}°`);
+document.getElementById("lab-pose-src").addEventListener("change", (e) => {
+  postJson("/api/sim2real", { pose_source: e.target.value });
+});
+document.querySelectorAll("[data-exp]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const data = await postJson("/api/research_exp", { preset: btn.dataset.exp });
+    document.getElementById("lab-status").textContent = data.message || "Experiment applied";
+  });
+});
 
 // Studio Mode Tabs
 document.querySelectorAll(".mode-tab").forEach((tab) => {
@@ -2339,9 +3054,7 @@ es.onmessage = (ev) => {
   const stackLbl = stackNames[d.environment_key] || "Tower";
   document.getElementById("env-caption").textContent = d.environment_label || "Sunlit Workshop";
   document.getElementById("tower-readout").textContent = `${stackLbl}: ${d.tower_intact}/6 intact`;
-  document.getElementById("vision-readout").textContent = d.ball_visible
-    ? `ball ${d.ball_range_m.toFixed(2)}m · ${d.vision_ms.toFixed(0)}ms`
-    : `scanning · ${d.vision_backend}`;
+  // Note: Eye Cam caption is atomically updated in lockstep with /api/frame/eyecam.jpg X-Vision-Caption header!
 
   document.querySelectorAll("[data-env]").forEach((b) => b.classList.toggle("is-active", b.dataset.env === d.environment_key));
 
@@ -2360,7 +3073,7 @@ es.onmessage = (ev) => {
 
   // Spatial Cognitive Map + Observable KPIs + Drives
   const sm = d.spatial_map || {};
-  drawSpatialMap(sm);
+  drawSpatialMap(sm, d.current_step);
   const led = d.telemetry_ledger || {};
   document.getElementById("kpi-comp").textContent = `${(led.completion_rate_pct ?? 100).toFixed(0)}%`;
   document.getElementById("kpi-cov").textContent = `${(sm.coverage_pct ?? 0).toFixed(0)}% · ${(sm.visited_pct ?? 0).toFixed(0)}%`;
@@ -2371,6 +3084,72 @@ es.onmessage = (ev) => {
   document.getElementById("landmark-readout").textContent = lmKeys.length
     ? `Mapped: ${lmKeys.join(", ")}`
     : "Mapped: exploring...";
+  const ateCm = ((sm.odom_ate_m || 0) * 100.0).toFixed(1);
+  const pSrc = sm.pose_source || "gt";
+  const odomEl = document.getElementById("odom-readout");
+  odomEl.textContent = pSrc === "odom"
+    ? `Pose: ODOM · ATE ${ateCm}cm`
+    : `Pose: GT (Oracle) · Odom Δ ${ateCm}cm`;
+  odomEl.style.color = pSrc === "odom" ? "var(--teal)" : "";
+
+  // Sync Research Lab controls, oscilloscope & 15-DOF joint error bars
+  const s2r = d.sim2real || {};
+  if (document.activeElement !== document.getElementById("lab-bl")) {
+    document.getElementById("lab-bl").value = s2r.backlash_deg ?? 0;
+    document.getElementById("lab-bl-v").textContent = `${Number(s2r.backlash_deg ?? 0).toFixed(1)}°`;
+  }
+  if (document.activeElement !== document.getElementById("lab-lat")) {
+    document.getElementById("lab-lat").value = s2r.latency_ticks ?? 0;
+    document.getElementById("lab-lat-v").textContent = `${Math.round((s2r.latency_ticks ?? 0) * 20)} ms`;
+  }
+  if (document.activeElement !== document.getElementById("lab-mu")) {
+    document.getElementById("lab-mu").value = s2r.floor_friction ?? 1.0;
+    document.getElementById("lab-mu-v").textContent = Number(s2r.floor_friction ?? 1.0).toFixed(2);
+  }
+  if (document.activeElement !== document.getElementById("lab-imu")) {
+    document.getElementById("lab-imu").value = s2r.imu_bias_deg ?? 0;
+    const bv = Number(s2r.imu_bias_deg ?? 0);
+    document.getElementById("lab-imu-v").textContent = `${bv >= 0 ? "+" : ""}${bv.toFixed(1)}°`;
+  }
+  if (document.activeElement !== document.getElementById("lab-pose-src")) {
+    document.getElementById("lab-pose-src").value = s2r.pose_source || "gt";
+  }
+  const calBtn = document.getElementById("lab-calib-btn");
+  const calOn = Boolean(s2r.apply_calibration);
+  calBtn.classList.toggle("is-active", calOn);
+  calBtn.textContent = calOn ? "HW Calibration: ON" : "HW Calibration: OFF";
+
+  const dg = d.diagnostics || {};
+  document.getElementById("lab-tilt-cmp").textContent =
+    `${Number(dg.perceived_tilt_deg ?? 0).toFixed(1)}° / ${Number(d.tilt_deg ?? 0).toFixed(1)}°`;
+  document.getElementById("sc-rp").textContent =
+    `Roll/Pitch: ${Number(dg.roll_deg ?? 0).toFixed(1)}° / ${Number(dg.pitch_deg ?? 0).toFixed(1)}°`;
+  document.getElementById("sc-grf").textContent =
+    `GRF L/R: ${Number(dg.lf_force_n ?? 0).toFixed(1)} / ${Number(dg.rf_force_n ?? 0).toFixed(1)} N (${dg.gait_phase || "DOUBLE"})`;
+  document.getElementById("sc-jerr").textContent =
+    `Joint RMS: ${Number(dg.rms_joint_err_deg ?? 0).toFixed(1)}° · ONNX: ${Number(dg.policy_ms ?? 0).toFixed(2)}ms · CoM ${Number(dg.com_z_m ?? 0.14).toFixed(2)}m`;
+  drawScope(dg.scope || []);
+
+  const jErrs = dg.joint_err_deg || [];
+  const jTrqs = dg.joint_torque_nm || [];
+  const jNames = dg.joint_names || JOINT_SHORT;
+  let peakIdx = 0, peakVal = 0;
+  for (let i = 0; i < Math.min(15, jErrs.length); i++) {
+    const err = Number(jErrs[i] || 0);
+    if (err > peakVal) { peakVal = err; peakIdx = i; }
+    const hPct = Math.max(10, Math.min(100, (err / 18.0) * 100));
+    const jf = jointFills[i];
+    jf.val.textContent = err < 10 ? err.toFixed(0) : Math.round(err).toString();
+    jf.fill.style.height = `${hPct}%`;
+    jf.fill.style.background = err > 10 ? "var(--crimson)" : (err > 4.5 ? "var(--accent)" : "var(--pass)");
+    jf.col.title = `${jNames[i] || JOINT_SHORT[i]}: err=${err.toFixed(1)}° | torque=${Number(jTrqs[i] || 0).toFixed(2)} N·m`;
+  }
+  const peakTrq = Number(jTrqs[peakIdx] || 0).toFixed(2);
+  document.getElementById("joint-peak-lbl").textContent =
+    `15-DOF Error (°) · Peak ${JOINT_SHORT[peakIdx]} ${peakVal.toFixed(1)}° (${peakTrq} N·m)`;
+  if (dg.traj_rows !== undefined) {
+    document.getElementById("csv-export-link").textContent = `50Hz CSV (${dg.traj_rows})`;
+  }
 
   const drv = d.drives || {};
   const setDrv = (id, val) => {
@@ -2472,8 +3251,33 @@ function pollCam(imgId, endpoint) {
   };
   setTimeout(next, 180);
 }
+function pollEyeCamSynced() {
+  const img = document.getElementById("eye-img");
+  const capEl = document.getElementById("vision-readout");
+  let prevUrl = null;
+  const next = async () => {
+    try {
+      const res = await fetch(`/api/frame/eyecam.jpg?t=${Date.now()}`, { cache: "no-store" });
+      if (res.ok) {
+        const cap = res.headers.get("X-Vision-Caption");
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        img.onload = () => {
+          if (cap) capEl.textContent = cap;
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
+          prevUrl = url;
+        };
+        img.src = url;
+      }
+      setTimeout(next, 140);
+    } catch (_) {
+      setTimeout(next, 350);
+    }
+  };
+  setTimeout(next, 180);
+}
 pollCam("arena-img", "/api/frame/arena.jpg");
-pollCam("eye-img", "/api/frame/eyecam.jpg");
+pollEyeCamSynced();
 </script>
 </body>
 </html>
@@ -2531,6 +3335,16 @@ class LiveSandboxServer:
                     self.wfile.write(body)
                     return
 
+                if path == "/api/trajectory_csv":
+                    body = sandbox.export_trajectory_csv()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="microduck_trajectory_50hz.csv"')
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
                 if path == "/api/frame/arena.jpg":
                     jpg = sandbox.get_arena_jpeg()
                     self.send_response(HTTPStatus.OK)
@@ -2542,10 +3356,11 @@ class LiveSandboxServer:
                     return
 
                 if path == "/api/frame/eyecam.jpg":
-                    jpg = sandbox.get_eyecam_jpeg()
+                    jpg, cap = sandbox.get_eyecam_frame_and_caption()
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "image/jpeg")
                     self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Vision-Caption", cap)
                     self.send_header("Content-Length", str(len(jpg)))
                     self.end_headers()
                     self.wfile.write(jpg)
@@ -2663,6 +3478,24 @@ class LiveSandboxServer:
                         self._send_json({"ok": True, "human": state})
                     except Exception as exc:
                         self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+
+                if self.path == "/api/sim2real":
+                    cfg = sandbox.configure_sim2real(data)
+                    self._send_json({"ok": True, "sim2real": cfg})
+                    return
+
+                if self.path == "/api/navigate":
+                    try:
+                        res = sandbox.navigate_to_world_xy(float(data.get("x", 0.0)), float(data.get("y", 0.0)))
+                        self._send_json(res)
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+
+                if self.path == "/api/research_exp":
+                    res = sandbox.run_research_experiment(str(data.get("preset", "reset_nominal")))
+                    self._send_json({"ok": True, **res})
                     return
 
                 self.send_error(HTTPStatus.NOT_FOUND)

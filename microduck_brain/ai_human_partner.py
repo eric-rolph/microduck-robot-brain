@@ -102,7 +102,7 @@ _STORY_PREMISES: dict[str, list[dict[str, str]]] = {
     ],
     "comedy": [
         {"title": "The Overconfident Stunt Duck", "hook": "Director Sam hired Microduck for a low-budget action movie, and the duck thinks he's an A-list star."},
-        {"title": "The Great Workshop Bake-Off (With a Soccer Ball)", "hook": "Host Sam is narrating a deadpan sports broadcast of one tiny duck vs. six cardboard blocks."},
+        {"title": "Micro-Sports Live Broadcast", "hook": "Host Sam is narrating a deadpan sports broadcast of one tiny duck vs. six stacked blocks."},
         {"title": "Tech Support For A Sassy Biped", "hook": "Engineer Sam is trying to run a serious calibration while Microduck insists on showing off."},
     ],
     "drama": [
@@ -111,10 +111,17 @@ _STORY_PREMISES: dict[str, list[dict[str, str]]] = {
         {"title": "Betrayal of the Rolling Sphere", "hook": "Elena gasps as the rogue Red Ball threatens the arena's peace — only Microduck can stop it."},
     ],
     "random_mix": [
-        {"title": "Noir Detective & The Slightly Goofy Sidekick", "hook": "A gritty detective monologue keeps colliding with Microduck's absurdly enthusiastic duck energy."},
-        {"title": "Space Opera On A Living Room Rug", "hook": "Epic sci-fi stakes meet slapstick bipedal physics in a wild dramedy improv."},
+        {"title": "Noir Detective & The Goofy Sidekick", "hook": "A gritty detective monologue keeps colliding with Microduck's absurdly enthusiastic duck energy."},
         {"title": "Rivals Turned Best Friends", "hook": "Starting with playful trash-talk, escalating into dramatic peril, ending in a triumphant bow."},
+        {"title": "Stunt Lab Improv Showdown", "hook": "Unpredictable dramedy twists driven by real 50 Hz physics outcomes in the arena."},
     ],
+}
+
+_ENV_PREMISE_OVERRIDES: dict[str, dict[str, str]] = {
+    "living_room": {"title": "Space Opera On A Living Room Rug", "hook": "Epic sci-fi stakes collide with coffee-table obstacle course physics in a wild dramedy improv."},
+    "soccer_pitch": {"title": "Cup Final At Mini Stadium", "hook": "High-drama championship commentary meets slapstick duck striker antics on the green pitch."},
+    "slalom": {"title": "Obstacle Course Auditions", "hook": "Weaving through agility pylons and arches while trading deadpan banter with the director."},
+    "workshop": {"title": "Midnight In The Robotics Workshop", "hook": "A late-night lab test turns into an improvised buddy comedy between engineer and biped."},
 }
 
 _LLM_SYSTEM_PROMPT = """You are an embodied AI Human Scene Partner inside a real-time 50 Hz MuJoCo robotics arena interacting with Microduck, an autonomous bipedal robot duck with a 2D spatial cognitive map, episodic memory, mood, and physical RL skills.
@@ -148,7 +155,10 @@ class AIHumanScenePartner:
         self.turn_interval_s: float = 8.0
         self._last_turn_s: float = -999.0
         self._turn_count: int = 0
-        self._premise: dict[str, str] = self._pick_premise(self.mode)
+        self._env_key: str = "workshop"
+        self._premise: dict[str, str] = self._pick_premise(self.mode, self._env_key)
+        self._toppled_celebrated: bool = False
+        self._last_utterance: str = ""
         self._pending_directive: Optional[HumanTurnDirective] = None
         self._thinking: bool = False
         self._last_backend_used: str = "local_improv"
@@ -156,7 +166,9 @@ class AIHumanScenePartner:
         self._lock = threading.RLock()
         self.transcript: deque[dict[str, Any]] = deque(maxlen=40)
 
-    def _pick_premise(self, mode: StoryMode) -> dict[str, str]:
+    def _pick_premise(self, mode: StoryMode, env_key: str = "workshop") -> dict[str, str]:
+        if mode == "random_mix" and env_key in _ENV_PREMISE_OVERRIDES:
+            return dict(_ENV_PREMISE_OVERRIDES[env_key])
         choices = _STORY_PREMISES.get(mode, _STORY_PREMISES["random_mix"])
         return dict(self._rng.choice(choices))
 
@@ -176,8 +188,9 @@ class AIHumanScenePartner:
             if mode in ("coach", "comedy", "drama", "random_mix"):
                 if mode != self.mode:
                     self.mode = mode  # type: ignore[assignment]
-                    self._premise = self._pick_premise(self.mode)
+                    self._premise = self._pick_premise(self.mode, self._env_key)
                     self._turn_count = 0
+                    self._toppled_celebrated = False
             if backend in ("auto", "gemini", "openai_compat", "local_improv"):
                 self.backend_pref = backend  # type: ignore[assignment]
             if api_key is not None:
@@ -192,18 +205,23 @@ class AIHumanScenePartner:
                 was_enabled = self.avatar.enabled
                 self.avatar.enabled = bool(enabled)
                 if self.avatar.enabled and not was_enabled:
-                    self.avatar.x, self.avatar.y = 0.88, 0.76
-                    self.avatar.target_x, self.avatar.target_y = 0.82, 0.68
+                    # Spawn cleanly on the far (-X, +Y) backdrop relative to default azimuth=132 deg camera (never occludes duck!)
+                    self.avatar.x, self.avatar.y = 0.22, 0.96
+                    self.avatar.target_x, self.avatar.target_y = 0.28, 0.88
                     self.avatar.gesture = "wave"
                     self.avatar.gesture_until_s = now_s + 3.0
                     self._last_turn_s = now_s - self.turn_interval_s + 1.2
-                    self._premise = self._pick_premise(self.mode)
+                    self._premise = self._pick_premise(self.mode, self._env_key)
             return self.get_state_snapshot(now_s)
 
-    def reset_story(self, *, now_s: float = 0.0) -> None:
+    def reset_story(self, *, now_s: float = 0.0, env_key: Optional[str] = None) -> None:
         with self._lock:
+            if env_key is not None:
+                self._env_key = env_key
             self._turn_count = 0
-            self._premise = self._pick_premise(self.mode)
+            self._toppled_celebrated = False
+            self._last_utterance = ""
+            self._premise = self._pick_premise(self.mode, self._env_key)
             self.transcript.clear()
             self._last_turn_s = now_s - self.turn_interval_s + 1.0
             self._pending_directive = None
@@ -278,19 +296,30 @@ class AIHumanScenePartner:
         duck_x: float,
         duck_y: float,
         now_s: float,
+        *,
+        cam_azimuth_deg: float = 132.0,
     ) -> bool:
-        """Execute physical avatar movement/gesture; returns True if human should roll the ball."""
+        """Execute physical avatar movement/gesture on the camera's far backdrop side (zero occlusion!)."""
         roll_ball = False
         self.avatar.gesture_until_s = now_s + 2.8
+        # In MuJoCo MjvCamera, camera sits in direction (-cos(az), -sin(az)) from lookat;
+        # the unoccluded backdrop opposite the camera is (+cos(az), +sin(az))!
+        az = math.radians(cam_azimuth_deg)
+        back_x, back_y = math.cos(az), math.sin(az)
+        side_x, side_y = -back_y, back_x
+
         if action == "walk_closer":
-            ang = math.atan2(self.avatar.y - duck_y, self.avatar.x - duck_x)
-            self.avatar.target_x = float(max(-1.30, min(1.30, duck_x + 0.72 * math.cos(ang))))
-            self.avatar.target_y = float(max(-1.20, min(1.20, duck_y + 0.72 * math.sin(ang))))
+            tx = duck_x + 0.72 * back_x + 0.28 * side_x
+            ty = duck_y + 0.72 * back_y + 0.28 * side_y
+            self.avatar.target_x = float(max(-1.25, min(1.25, tx)))
+            self.avatar.target_y = float(max(-1.15, min(1.18, ty)))
             self.avatar.gesture = "wave"
         elif action == "walk_flank":
-            flank_ang = self._rng.choice([-1.1, 1.1]) + math.atan2(self.avatar.y - duck_y, self.avatar.x - duck_x)
-            self.avatar.target_x = float(max(-1.28, min(1.28, duck_x + 0.92 * math.cos(flank_ang))))
-            self.avatar.target_y = float(max(-1.18, min(1.18, duck_y + 0.92 * math.sin(flank_ang))))
+            flank_sign = self._rng.choice([-1.0, 1.0])
+            tx = duck_x + 0.82 * back_x + flank_sign * 0.52 * side_x
+            ty = duck_y + 0.82 * back_y + flank_sign * 0.52 * side_y
+            self.avatar.target_x = float(max(-1.25, min(1.25, tx)))
+            self.avatar.target_y = float(max(-1.15, min(1.18, ty)))
             self.avatar.gesture = "point_ball"
         elif action == "roll_ball":
             self.avatar.gesture = "toss_ball"
@@ -464,20 +493,23 @@ class AIHumanScenePartner:
                 backend_used="local_improv",
             )
 
-        # 1. Physics-reactive overrides: respond FIRST to dramatic real events!
-        if toppled >= 4 and turn_idx > 1:
+        # 1. Physics-reactive overrides: celebrate tower smash ONCE (never duplicate back-to-back!)
+        if toppled < 2:
+            self._toppled_celebrated = False
+        if toppled >= 3 and turn_idx > 1 and not self._toppled_celebrated:
+            self._toppled_celebrated = True
             if tone == "drama":
                 return HumanTurnDirective(
-                    utterance=f"By the stars — {toppled} tower blocks shattered! Take a bow, hero of {env_name}!",
+                    utterance=f"By the stars — {toppled} blocks shattered across {env_name}! Take a bow, champion!",
                     duck_command="take a bow",
                     human_action="cheer",
                     tone_tag="drama",
-                    story_beat="Climax: Tower Fallen",
+                    story_beat="Climax: Target Smashed",
                     stage_direction="raises both fists in theatrical triumph",
                     backend_used="local_improv",
                 )
             return HumanTurnDirective(
-                utterance=f"Whoa, {toppled} blocks down! Somebody call the insurance company — and give us a proud bow!",
+                utterance=f"Whoa, {toppled} blocks down in {env_name}! Somebody call the insurance company — and give us a proud bow!",
                 duck_command="take a bow",
                 human_action="cheer",
                 tone_tag="comedy" if tone != "coach" else "coach",
@@ -617,13 +649,18 @@ class AIHumanScenePartner:
             return HumanTurnDirective(u, cmd, act, "comedy", beat, stg, "local_improv")
 
         if tone == "drama":
+            openers = [
+                f"Listen closely, Agent Duck. We've entered {env_name} — sweep the perimeter and map every obstacle!",
+                f"Quiet on set — {env_name} is live! Recon the far corner before the shadows shift!",
+                f"This is it, partner. {env_name} awaits — chart the open territory so we don't walk into a trap!",
+            ]
             scenes = [
                 (
-                    f"Listen closely, Agent Duck. We've entered {env_name} — sweep the perimeter and map every shadow!",
+                    self._rng.choice(openers),
                     "explore the room",
                     "walk_flank",
                     "Act I: Recon Mission",
-                    "scans the room intently from the corner",
+                    "scans the arena intently from the corner",
                 ),
                 (
                     f"We've mapped {cov:.0f}% of the sector, and the crimson sphere has appeared! Approach and kick the ball before time runs out!",

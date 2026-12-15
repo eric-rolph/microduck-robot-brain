@@ -76,6 +76,10 @@ class BehaviorStep:
     def describe(self) -> str:
         if self.kind == "REPOSITION_OPEN_SPACE":
             return "line up on the open floor"
+        if self.kind == "NAVIGATE_TO":
+            gx = float(self.params.get("x", 0.0))
+            gy = float(self.params.get("y", 0.0))
+            return f"navigate via A* to ({gx:+.2f}, {gy:+.2f}) m"
         if self.kind == "GREET_HUMAN":
             return "turn and greet you"
         if self.kind == "APPROACH_BALL":
@@ -228,6 +232,7 @@ class AutonomousDuckMind:
         self._last_sound_turn_ts: float = -999.0
         self._last_novel_ts: float = -999.0
         self._last_mood_express_ts: float = -999.0
+        self._last_hazard_avoid_ts: float = -999.0
 
     # ------------------------------------------------------------------
     # External Mission Injection, Cancellation, & Emergency Control
@@ -330,6 +335,8 @@ class AutonomousDuckMind:
                 self.drives.playfulness = max(0.15, self.drives.playfulness - 0.18)
             elif step and step.kind == "GREET_HUMAN":
                 self._last_human_greet_ts = t
+            elif step and step.kind == "AVOID_OBSTACLE":
+                self._last_hazard_avoid_ts = t
             elif step and step.kind == "REST_CROUCH":
                 self.drives.fatigue = max(0.05, self.drives.fatigue - 0.35)
             elif step and step.kind == "DUCKMOTION_MOOD":
@@ -560,7 +567,16 @@ class AutonomousDuckMind:
                 dedup_key="safety_fall",
             ))
 
-        if world.cliff_detected or (world.obstacle_close and world.forward_clearance_m < 0.25):
+        # Suppress obstacle avoidance when deliberately closing on the target red ball (prevents Striker Drill preemption!)
+        active_step_kind = (
+            self.active_objective.current_step.kind
+            if (self.active_objective is not None and self.active_objective.current_step is not None)
+            else ""
+        )
+        closing_on_ball = active_step_kind in ("APPROACH_BALL", "KICK_BALL", "BEAK_BOOP")
+        hazard_cooldown_ok = (now_s - self._last_hazard_avoid_ts) >= 1.8
+        close_wall = world.obstacle_close and world.forward_clearance_m < (0.10 if closing_on_ball else 0.25)
+        if world.cliff_detected or (close_wall and hazard_cooldown_ok):
             why = "Table edge/cliff detected by ToF" if world.cliff_detected else f"Obstacle {world.forward_clearance_m:.2f}m ahead"
             cands.append(Objective(
                 title="Avoid Hazard",

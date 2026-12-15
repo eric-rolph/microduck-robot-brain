@@ -246,8 +246,10 @@ class WorldState:
 
     def update_orientation(self, roll: float, pitch: float) -> StateLevel:
         """Update stability, near-fall arrest, and autonomous fall-recovery flag from IMU roll/pitch."""
-        deviation = math.sqrt(roll**2 + pitch**2)
-        self.tilt_deg = math.degrees(deviation)
+        # Exact spherical tilt angle from gravity z-component: cos(tilt) = cos(roll) * cos(pitch)
+        cos_tilt = max(-1.0, min(1.0, math.cos(roll) * math.cos(pitch)))
+        tilt_rad = math.acos(cos_tilt)
+        self.tilt_deg = math.degrees(tilt_rad)
         self.is_near_fall = (self.tilt_deg > 25.0)
         # Latch fall state above 58 deg tilt; clear cleanly once upright below 38 deg
         if self.tilt_deg > 58.0:
@@ -255,7 +257,7 @@ class WorldState:
         elif self.tilt_deg < 38.0:
             self.is_fallen = False
         # Higher deviation means lower stability metric
-        stability_score = max(0.0, 1.0 - deviation)
+        stability_score = max(0.0, 1.0 - tilt_rad)
         self.stability = self.stability_trigger.update(stability_score)
         return self.stability
 

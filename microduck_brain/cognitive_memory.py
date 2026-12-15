@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import heapq
 import math
 from typing import Any, Literal, Optional
 
@@ -60,15 +61,26 @@ class AllocentricSpatialMap:
         self.landmark_half_life_s = max(5.0, float(landmark_half_life_s))
 
         self.grid = np.zeros((self.grid_n, self.grid_n), dtype=np.int8)
+        self.log_odds = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
+        self.visited_mask = np.zeros((self.grid_n, self.grid_n), dtype=bool)
         self.obstacle_hits = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
 
-        # Dead-reckoned (or synced) 2D robot pose in arena frame
+        # Dual pose tracking: pure onboard dead-reckoning (`odom_*`) vs optional simulator ground truth (`gt_*`)
+        self.pose_source: Literal["gt", "odom"] = "gt"
         self.pose_x: float = 0.0
         self.pose_y: float = 0.0
         self.pose_yaw: float = 0.0
+        self.odom_x: float = 0.0
+        self.odom_y: float = 0.0
+        self.odom_yaw: float = 0.0
+        self.gt_x: float = 0.0
+        self.gt_y: float = 0.0
+        self.gt_yaw: float = 0.0
+        self._has_gt: bool = False
 
         self.trail: deque[tuple[float, float]] = deque(maxlen=180)
         self.landmarks: dict[str, WorldLandmark] = {}
+        self.planned_path: list[tuple[float, float]] = []
         self._last_trail_xy: tuple[float, float] = (999.0, 999.0)
         self._last_frontier_xy: Optional[tuple[float, float]] = None
 
@@ -80,16 +92,34 @@ class AllocentricSpatialMap:
     def reset(self) -> None:
         """Clear the entire mental map (e.g., when switching to a brand-new environment)."""
         self.grid.fill(CELL_UNKNOWN)
+        self.log_odds.fill(0.0)
+        self.visited_mask.fill(False)
         self.obstacle_hits.fill(0.0)
         self.pose_x = 0.0
         self.pose_y = 0.0
         self.pose_yaw = 0.0
+        self.odom_x = 0.0
+        self.odom_y = 0.0
+        self.odom_yaw = 0.0
+        self.gt_x = 0.0
+        self.gt_y = 0.0
+        self.gt_yaw = 0.0
+        self._has_gt = False
         self.trail.clear()
         self.landmarks.clear()
+        self.planned_path.clear()
         self._last_frontier_xy = None
         self._mark_visited_footprint(0.0, 0.0)
         self.trail.append((0.0, 0.0))
         self._last_trail_xy = (0.0, 0.0)
+
+    def set_pose_source(self, source: Literal["gt", "odom"]) -> None:
+        """Toggle map pose backend between onboard CM4 dead-reckoning ('odom') and ground truth ('gt')."""
+        self.pose_source = "odom" if source == "odom" else "gt"
+        if self.pose_source == "odom":
+            self.pose_x, self.pose_y, self.pose_yaw = self.odom_x, self.odom_y, self.odom_yaw
+        elif self._has_gt:
+            self.pose_x, self.pose_y, self.pose_yaw = self.gt_x, self.gt_y, self.gt_yaw
 
     def world_to_cell(self, x: float, y: float) -> Optional[tuple[int, int]]:
         cx = int(math.floor((x + self.half_m) / self.resolution_m))
@@ -114,26 +144,33 @@ class AllocentricSpatialMap:
                 nx, ny = cx0 + dx, cy0 + dy
                 if 0 <= nx < self.grid_n and 0 <= ny < self.grid_n:
                     if (dx * dx + dy * dy) * (self.resolution_m ** 2) <= radius_m * radius_m + 1e-6:
+                        self.visited_mask[ny, nx] = True
+                        self.log_odds[ny, nx] = min(float(self.log_odds[ny, nx]), -1.5)
                         self.grid[ny, nx] = CELL_VISITED
                         self.obstacle_hits[ny, nx] = 0.0
 
     def integrate_motion(self, vx_body: float, vy_body: float, dyaw_rad: float, dt_s: float) -> None:
-        """Advance 2D pose via body-frame velocity + IMU yaw delta (hardware-ready odometry)."""
-        self.pose_yaw = _wrap_angle(self.pose_yaw + float(dyaw_rad))
-        c = math.cos(self.pose_yaw)
-        s = math.sin(self.pose_yaw)
+        """Advance pure onboard dead-reckoning pose via body-frame velocity + IMU gyro yaw delta."""
+        self.odom_yaw = _wrap_angle(self.odom_yaw + float(dyaw_rad))
+        c = math.cos(self.odom_yaw)
+        s = math.sin(self.odom_yaw)
         dx_w = (float(vx_body) * c - float(vy_body) * s) * float(dt_s)
         dy_w = (float(vx_body) * s + float(vy_body) * c) * float(dt_s)
-        self.pose_x = float(np.clip(self.pose_x + dx_w, -self.half_m + 0.1, self.half_m - 0.1))
-        self.pose_y = float(np.clip(self.pose_y + dy_w, -self.half_m + 0.1, self.half_m - 0.1))
-        self._record_pose()
+        self.odom_x = float(np.clip(self.odom_x + dx_w, -self.half_m + 0.1, self.half_m - 0.1))
+        self.odom_y = float(np.clip(self.odom_y + dy_w, -self.half_m + 0.1, self.half_m - 0.1))
+        if self.pose_source == "odom" or not self._has_gt:
+            self.pose_x, self.pose_y, self.pose_yaw = self.odom_x, self.odom_y, self.odom_yaw
+            self._record_pose()
 
     def sync_pose(self, x: float, y: float, yaw: float) -> None:
-        """Optionally anchor pose to visual odometry / arena pose estimator."""
-        self.pose_x = float(np.clip(x, -self.half_m + 0.05, self.half_m - 0.05))
-        self.pose_y = float(np.clip(y, -self.half_m + 0.05, self.half_m - 0.05))
-        self.pose_yaw = _wrap_angle(float(yaw))
-        self._record_pose()
+        """Record simulator ground truth; drives map pose directly when `pose_source == 'gt'`."""
+        self.gt_x = float(np.clip(x, -self.half_m + 0.05, self.half_m - 0.05))
+        self.gt_y = float(np.clip(y, -self.half_m + 0.05, self.half_m - 0.05))
+        self.gt_yaw = _wrap_angle(float(yaw))
+        self._has_gt = True
+        if self.pose_source == "gt":
+            self.pose_x, self.pose_y, self.pose_yaw = self.gt_x, self.gt_y, self.gt_yaw
+            self._record_pose()
 
     def _record_pose(self) -> None:
         self._mark_visited_footprint(self.pose_x, self.pose_y)
@@ -162,7 +199,7 @@ class AllocentricSpatialMap:
         *,
         max_range_m: float = 1.85,
     ) -> None:
-        """Project an N-beam ToF azimuth fan `[(rel_angle_rad, dist_m), ...]` into 2D occupancy cells."""
+        """Bayesian log-odds occupancy update for an N-beam ToF azimuth fan `[(rel_angle_rad, dist_m), ...]`."""
         step = self.resolution_m * 0.65
         for rel_ang, dist_m in beams:
             if dist_m <= 0.06:
@@ -176,12 +213,13 @@ class AllocentricSpatialMap:
                 if cell is None:
                     break
                 cx, cy = cell
-                if self.grid[cy, cx] == CELL_UNKNOWN:
+                lo = max(-3.5, float(self.log_odds[cy, cx]) - 0.45)
+                self.log_odds[cy, cx] = lo
+                if self.visited_mask[cy, cx]:
+                    self.grid[cy, cx] = CELL_VISITED
+                elif lo <= -0.35:
                     self.grid[cy, cx] = CELL_FREE
-                elif self.grid[cy, cx] == CELL_OBSTACLE:
-                    self.obstacle_hits[cy, cx] = max(0.0, self.obstacle_hits[cy, cx] - 0.35)
-                    if self.obstacle_hits[cy, cx] < 0.8:
-                        self.grid[cy, cx] = CELL_FREE
+                    self.obstacle_hits[cy, cx] = 0.0
                 d += step
 
             if dist_m < max_range_m - 0.10:
@@ -192,8 +230,10 @@ class AllocentricSpatialMap:
                         (hx + 0.5) * self.resolution_m - self.half_m - self.pose_x,
                         (hy + 0.5) * self.resolution_m - self.half_m - self.pose_y,
                     ) > 0.16:
-                        self.obstacle_hits[hy, hx] = min(5.0, self.obstacle_hits[hy, hx] + 0.9)
-                        if self.obstacle_hits[hy, hx] >= 1.4:
+                        lo = min(4.5, float(self.log_odds[hy, hx]) + 1.10)
+                        self.log_odds[hy, hx] = lo
+                        self.obstacle_hits[hy, hx] = max(0.0, lo)
+                        if lo >= 0.85:
                             self.grid[hy, hx] = CELL_OBSTACLE
 
     def observe_landmark(self, label: str, bearing_rad: float, range_m: float, now_s: float) -> WorldLandmark:
@@ -238,8 +278,105 @@ class AllocentricSpatialMap:
         bearing = _wrap_angle(math.atan2(dy, dx) - self.pose_yaw)
         return bearing, dist, conf
 
+    def plan_path_to(
+        self,
+        goal_x: float,
+        goal_y: float,
+        *,
+        inflate_radius_cells: int = 1,
+    ) -> list[tuple[float, float]]:
+        """8-connected A* shortest path on the Bayesian occupancy grid with obstacle clearance inflation."""
+        start = self.world_to_cell(self.pose_x, self.pose_y)
+        goal = self.world_to_cell(goal_x, goal_y)
+        if start is None or goal is None:
+            return [(float(goal_x), float(goal_y))]
+        if start == goal:
+            self.planned_path = [(float(goal_x), float(goal_y))]
+            return list(self.planned_path)
+
+        n = self.grid_n
+        obs = self.grid == CELL_OBSTACLE
+        inflated = obs.copy()
+        if inflate_radius_cells > 0:
+            for dy in range(-inflate_radius_cells, inflate_radius_cells + 1):
+                for dx in range(-inflate_radius_cells, inflate_radius_cells + 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    y0 = max(0, dy)
+                    y1 = min(n, n + dy)
+                    x0 = max(0, dx)
+                    x1 = min(n, n + dx)
+                    inflated[y0:y1, x0:x1] |= obs[y0 - dy : y1 - dy, x0 - dx : x1 - dx]
+
+        # Always keep robot's immediate start cell and requested goal cell traversable
+        inflated[start[1], start[0]] = False
+        inflated[goal[1], goal[0]] = False
+
+        sx, sy = start
+        gx, gy = goal
+        open_heap: list[tuple[float, float, int, int]] = [(math.hypot(gx - sx, gy - sy), 0.0, sx, sy)]
+        g_cost: dict[tuple[int, int], float] = {start: 0.0}
+        came_from: dict[tuple[int, int], tuple[int, int]] = {}
+        neighbors = (
+            (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+            (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414),
+        )
+        found = False
+        expanded = 0
+        while open_heap and expanded < 1400:
+            _, cg, cx, cy = heapq.heappop(open_heap)
+            if (cx, cy) == goal:
+                found = True
+                break
+            if cg > g_cost.get((cx, cy), 1e9) + 1e-6:
+                continue
+            expanded += 1
+            for dx, dy, step_c in neighbors:
+                nx, ny = cx + dx, cy + dy
+                if not (1 <= nx < n - 1 and 1 <= ny < n - 1):
+                    continue
+                if inflated[ny, nx]:
+                    continue
+                # Gentle penalty for unknown cells (prefer verified free space, but allow frontier transit)
+                cell_pen = 0.25 if self.grid[ny, nx] == CELL_UNKNOWN else 0.0
+                ng = cg + step_c + cell_pen
+                if ng < g_cost.get((nx, ny), 1e9):
+                    g_cost[(nx, ny)] = ng
+                    came_from[(nx, ny)] = (cx, cy)
+                    heapq.heappush(open_heap, (ng + math.hypot(gx - nx, gy - ny), ng, nx, ny))
+
+        if not found:
+            self.planned_path = [(float(goal_x), float(goal_y))]
+            return list(self.planned_path)
+
+        cells: list[tuple[int, int]] = []
+        cur = goal
+        while cur != start:
+            cells.append(cur)
+            cur = came_from[cur]
+        cells.reverse()
+        # Subsample every 2nd cell for smooth waypoint steering, always keeping the exact goal
+        world_pts = [self.cell_to_world(c[0], c[1]) for c in cells[::2]]
+        if not world_pts or math.hypot(world_pts[-1][0] - goal_x, world_pts[-1][1] - goal_y) > 0.05:
+            world_pts.append((float(goal_x), float(goal_y)))
+        self.planned_path = [(round(p[0], 3), round(p[1], 3)) for p in world_pts]
+        return list(self.planned_path)
+
+    def next_waypoint_bearing(self, goal_x: float, goal_y: float) -> tuple[float, float, tuple[float, float]]:
+        """Plan A* path around obstacles to `(goal_x, goal_y)` and return `(bearing_rad, goal_dist_m, lookahead_xy)`."""
+        goal_dist = math.hypot(goal_x - self.pose_x, goal_y - self.pose_y)
+        path = self.plan_path_to(goal_x, goal_y)
+        # Pure-pursuit lookahead: pick first waypoint >= 0.22 m ahead along the A* path
+        look = path[-1]
+        for pt in path:
+            if math.hypot(pt[0] - self.pose_x, pt[1] - self.pose_y) >= 0.22:
+                look = pt
+                break
+        bearing = _wrap_angle(math.atan2(look[1] - self.pose_y, look[0] - self.pose_x) - self.pose_yaw)
+        return bearing, goal_dist, look
+
     def suggest_frontier_bearing(self) -> tuple[float, float, tuple[float, float]]:
-        """Pick an unexplored reachable frontier cell to guide intelligent curiosity-driven exploration.
+        """Pick an unexplored reachable frontier cell and route around obstacles via A*.
 
         Returns `(bearing_rad, dist_m, (frontier_x, frontier_y))`.
         """
@@ -257,7 +394,6 @@ class AllocentricSpatialMap:
                 val = int(g[cy, cx])
                 if val in (CELL_VISITED, CELL_OBSTACLE):
                     continue
-                # Avoid cells directly adjacent to known obstacles
                 patch = g[max(0, cy - 1) : min(n, cy + 2), max(0, cx - 1) : min(n, cx + 2)]
                 if np.any(patch == CELL_OBSTACLE):
                     continue
@@ -266,7 +402,6 @@ class AllocentricSpatialMap:
                 if dist < 0.35 or dist > 2.2:
                     continue
                 bearing = _wrap_angle(math.atan2(wy - self.pose_y, wx - self.pose_x) - self.pose_yaw)
-                # Prefer unexplored cells at medium distance with gentle forward bias (avoids thrashing)
                 unknown_bonus = 1.4 if val == CELL_UNKNOWN else 0.7
                 forward_bonus = 0.45 * math.cos(bearing)
                 dist_score = -0.35 * abs(dist - 0.85)
@@ -277,7 +412,7 @@ class AllocentricSpatialMap:
                     best_dist = dist
 
         self._last_frontier_xy = best_xy
-        bearing = _wrap_angle(math.atan2(best_xy[1] - self.pose_y, best_xy[0] - self.pose_x) - self.pose_yaw)
+        bearing, _, _ = self.next_waypoint_bearing(best_xy[0], best_xy[1])
         return bearing, best_dist, best_xy
 
     @property
@@ -314,22 +449,39 @@ class AllocentricSpatialMap:
                 "age_s": round(max(0.0, float(now_s) - lm.last_seen_ts), 1),
             }
 
+        ate_m = math.hypot(self.odom_x - self.gt_x, self.odom_y - self.gt_y) if self._has_gt else 0.0
+        yaw_err_deg = abs(math.degrees(_wrap_angle(self.odom_yaw - self.gt_yaw))) if self._has_gt else 0.0
+
         # Compact flat list of ints (40x40 = 1600 single digits -> ~3 KB JSON)
         return {
             "grid_n": self.grid_n,
             "size_m": self.size_m,
             "resolution_m": self.resolution_m,
+            "pose_source": self.pose_source,
             "pose": {
                 "x": round(self.pose_x, 3),
                 "y": round(self.pose_y, 3),
                 "yaw": round(self.pose_yaw, 3),
             },
+            "odom_pose": {
+                "x": round(self.odom_x, 3),
+                "y": round(self.odom_y, 3),
+                "yaw": round(self.odom_yaw, 3),
+            },
+            "gt_pose": {
+                "x": round(self.gt_x, 3),
+                "y": round(self.gt_y, 3),
+                "yaw": round(self.gt_yaw, 3),
+            } if self._has_gt else None,
+            "odom_ate_m": round(ate_m, 3),
+            "odom_yaw_err_deg": round(yaw_err_deg, 1),
             "coverage_pct": self.coverage_pct,
             "visited_pct": self.visited_pct,
             "obstacle_cells": int(np.count_nonzero(self.grid == CELL_OBSTACLE)),
             "frontier_xy": [round(self._last_frontier_xy[0], 3), round(self._last_frontier_xy[1], 3)]
             if self._last_frontier_xy is not None
             else None,
+            "planned_path": [[p[0], p[1]] for p in self.planned_path[:40]],
             "trail": [[p[0], p[1]] for p in list(self.trail)[-90:]],
             "landmarks": lms,
             "grid_str": "".join(str(int(v)) for v in self.grid.reshape(-1)),

@@ -66,6 +66,8 @@ class RobotObservation:
     gyro_3: np.ndarray  # body-frame angular velocity (rad/s)
     grav_3: np.ndarray  # body-frame gravity unit vector (upright ~ [0, 0, -1])
     now_s: float
+    in_stance: bool = True  # Foot contact gating for onboard kinematic odometry
+    body_vel_xy: Optional[tuple[float, float]] = None  # Optional leg-kinematic body velocity (vx, vy) m/s
 
 
 @dataclass
@@ -188,6 +190,7 @@ class AutonomousMicroduckRuntime:
         self._last_cmd_vel = (0.0, 0.0)
         self._step_min_ball_range_m: Optional[float] = None
         self._approach_grace_ticks: int = 0
+        self._kick_settle_ticks: int = 0
 
         # Smooth cosine cross-fade state across every skill / DuckMotion transition
         self._prev_applied_tgt = self.default_q.copy()
@@ -212,6 +215,7 @@ class AutonomousMicroduckRuntime:
         self._step_start_ball_range_m = float(self.world.visual_range_m) if self.world.ball_visible else None
         self._step_min_ball_range_m = self._step_start_ball_range_m
         self._approach_grace_ticks = 0
+        self._kick_settle_ticks = 0
         self._step_ever_saw_ball = bool(self.world.ball_visible)
         self._blend_from_tgt = self._prev_applied_tgt.copy()
         self._blend_total = max(1, blend_ticks)
@@ -265,9 +269,17 @@ class AutonomousMicroduckRuntime:
         norm_yz = math.sqrt(gy * gy + gz * gz)
         pitch = math.atan2(-gx, norm_yz) if norm_yz > 1e-4 or abs(gx) > 1e-4 else 0.0
         self.world.update_orientation(roll, pitch)
+        # Contact-gated onboard odometry: zero phantom translation drift during flight or idle stand!
+        if obs.in_stance:
+            if obs.body_vel_xy is not None:
+                vx_odom, vy_odom = float(obs.body_vel_xy[0]), float(obs.body_vel_xy[1])
+            else:
+                vx_odom, vy_odom = self._last_cmd_vel[0] * 0.68, self._last_cmd_vel[1] * 0.68
+        else:
+            vx_odom, vy_odom = 0.0, 0.0
         self.world.integrate_motion(
-            self._last_cmd_vel[0] * 0.72,
-            self._last_cmd_vel[1] * 0.72,
+            vx_odom,
+            vy_odom,
             float(obs.gyro_3[2]) * DT_CTRL,
             DT_CTRL,
             now_s=obs.now_s,
@@ -409,36 +421,112 @@ class AutonomousMicroduckRuntime:
             tgt[8] = 0.22 * math.sin(self._step_ticks * 0.16)  # friendly head tilt
             tgt[9] = 0.24 * max(0.0, math.sin(self._step_ticks * 0.25))  # happy beak chirp
             step_done = self._step_ticks >= max_step_ticks
-        elif step.kind == "APPROACH_BALL":
-            if self.world.ball_visible:
-                self._step_ever_saw_ball = True
-                cur_r = float(self.world.visual_range_m)
-                if self._step_min_ball_range_m is None or cur_r < self._step_min_ball_range_m:
-                    self._step_min_ball_range_m = cur_r
-                dist = max(0.0, cur_r - 0.174)
-                bearing = self.world.visual_bearing_rad
-                vx = float(np.clip(2.0 * dist * max(0.0, math.cos(bearing)), 0.0, 0.50))
-                if dist > 0.035 and abs(bearing) < 0.45 and vx < 0.34:
-                    vx = 0.34
-                vyaw = float(np.clip(2.8 * bearing, -2.2, 2.2))
+        elif step.kind == "NAVIGATE_TO":
+            # A* obstacle-avoiding waypoint navigation on the 2D Bayesian Cognitive Map!
+            gx = float(step.params.get("x", 0.0))
+            gy = float(step.params.get("y", 0.0))
+            wp_bearing, goal_dist, _ = self.world.spatial_map.next_waypoint_bearing(gx, gy)
+            if goal_dist <= 0.22:
+                act, tgt = _safe_vel(0.0, 0.0, 0.0)
+                step_done = True
+                step_outcome = "SUCCESS"
+            elif self.world.obstacle_close and self.world.forward_clearance_m < 0.28 and abs(wp_bearing) < 0.7:
+                turn_dir = self.world.best_open_turn_direction()
+                act, tgt = _safe_vel(-0.10, 0.0, 1.35 * turn_dir)
+            else:
+                vyaw = float(np.clip(1.9 * wp_bearing, -1.55, 1.55))
+                vx = float(np.clip(0.42 * max(0.0, math.cos(wp_bearing)), 0.0, 0.44))
+                if goal_dist > 0.26 and abs(wp_bearing) < 0.55 and vx < 0.26:
+                    vx = 0.26
                 act, tgt = _safe_vel(vx, 0.0, vyaw)
-                # Look eagerly down toward the red ball while approaching
-                tgt[5] = 0.34
-                tgt[6] = 0.62
-                tgt[7] = float(np.clip(0.8 * bearing, -0.45, 0.45))
-                if cur_r <= 0.225 and abs(bearing) < 0.22 and self._step_ticks > 12:
+                tgt[7] = float(np.clip(0.55 * wp_bearing, -0.45, 0.45))
+            if (not step_done) and self._step_ticks >= max_step_ticks:
+                step_done = True
+                if goal_dist > 0.42:
+                    step_outcome = "FAILURE"
+                    outcome_detail = f"nav_timeout_dist_{goal_dist:.2f}m"
+        elif step.kind == "APPROACH_BALL":
+            upcoming_kick = any(s.kind == "KICK_BALL" for s in decision.active_objective.remaining_steps[:1])
+            goal_lm = self.world.spatial_map.landmarks.get("goal") if upcoming_kick else None
+            ball_lm = self.world.spatial_map.landmarks.get("red_ball")
+
+            # Double-support stabilization phase right before firing high-momentum left-foot kick!
+            if self._kick_settle_ticks > 0:
+                act, tgt = _safe_vel(0.0, 0.0, 0.0)
+                self._kick_settle_ticks += 1
+                if self._kick_settle_ticks >= 16:
                     step_done = True
                     step_outcome = "SUCCESS"
             else:
-                # Use 2D Allocentric Cognitive Map landmark coordinates to turn directly back toward the ball!
-                mem_b = self.world.remembered_bearing("red_ball", obs.now_s)
-                if mem_b is not None:
-                    b_rad, b_dist, _ = mem_b
-                    vyaw = float(np.clip(1.9 * b_rad, -1.6, 1.6))
-                    vx = 0.24 if (abs(b_rad) < 0.40 and b_dist > 0.45 and not self.world.obstacle_close) else 0.0
-                    act, tgt = _safe_vel(vx, 0.0, vyaw)
-                else:
-                    act, tgt = _safe_vel(0.0, 0.0, 1.15)
+                use_kick_pose = False
+                if upcoming_kick and goal_lm is not None and ball_lm is not None:
+                    dx_bg = goal_lm.x - ball_lm.x
+                    dy_bg = goal_lm.y - ball_lm.y
+                    if math.hypot(dx_bg, dy_bg) > 0.22:
+                        # Verified ball_kick_left_mouth_v1 strike envelope:
+                        # local (0.105, 0.050) launches ball +10 deg left -> aim kick_yaw = ang_to_goal - 0.175 rad!
+                        ang_to_goal = math.atan2(dy_bg, dx_bg)
+                        kick_yaw = (ang_to_goal - 0.14 + math.pi) % (2.0 * math.pi) - math.pi
+                        cs, sn = math.cos(kick_yaw), math.sin(kick_yaw)
+                        spot_x = float(np.clip(ball_lm.x - (cs * 0.092 - sn * 0.052), -1.38, 1.38))
+                        spot_y = float(np.clip(ball_lm.y - (sn * 0.092 + cs * 0.052), -1.32, 1.32))
+                        sm = self.world.spatial_map
+                        dx_s = spot_x - sm.pose_x
+                        dy_s = spot_y - sm.pose_y
+                        spot_d = math.hypot(dx_s, dy_s)
+                        yaw_err = (kick_yaw - sm.pose_yaw + math.pi) % (2.0 * math.pi) - math.pi
+                        use_kick_pose = True
+                        if self.world.ball_visible:
+                            self._step_ever_saw_ball = True
+                        if spot_d <= 0.075 and abs(yaw_err) <= 0.16:
+                            act, tgt = _safe_vel(0.0, 0.0, 0.0)
+                            self._kick_settle_ticks = 1
+                        elif spot_d <= 0.095:
+                            # Pivot in place to exact striker kick_yaw
+                            vyaw = float(np.clip(2.2 * yaw_err, -1.6, 1.6))
+                            act, tgt = _safe_vel(0.0, 0.0, vyaw)
+                        else:
+                            # Walk smoothly toward the strike setup spot behind the ball
+                            spot_b = (math.atan2(dy_s, dx_s) - sm.pose_yaw + math.pi) % (2.0 * math.pi) - math.pi
+                            vyaw = float(np.clip(2.2 * spot_b, -1.7, 1.7))
+                            vx = float(np.clip(1.6 * spot_d * max(0.0, math.cos(spot_b)), 0.0, 0.42))
+                            if spot_d > 0.08 and abs(spot_b) < 0.55 and vx < 0.24:
+                                vx = 0.24
+                            act, tgt = _safe_vel(vx, 0.0, vyaw)
+                            tgt[5] = 0.30
+                            tgt[6] = 0.58
+
+                if not use_kick_pose:
+                    if self.world.ball_visible:
+                        self._step_ever_saw_ball = True
+                        cur_r = float(self.world.visual_range_m)
+                        if self._step_min_ball_range_m is None or cur_r < self._step_min_ball_range_m:
+                            self._step_min_ball_range_m = cur_r
+                        dist = max(0.0, cur_r - 0.170)
+                        bearing = self.world.visual_bearing_rad
+                        vx = float(np.clip(2.0 * dist * max(0.0, math.cos(bearing)), 0.0, 0.50))
+                        if dist > 0.035 and abs(bearing) < 0.45 and vx < 0.34:
+                            vx = 0.34
+                        vyaw = float(np.clip(2.8 * bearing, -2.2, 2.2))
+                        act, tgt = _safe_vel(vx, 0.0, vyaw)
+                        tgt[5] = 0.34
+                        tgt[6] = 0.62
+                        tgt[7] = float(np.clip(0.8 * bearing, -0.45, 0.45))
+                        if cur_r <= 0.215 and abs(bearing) < 0.20 and self._step_ticks > 12:
+                            if upcoming_kick:
+                                self._kick_settle_ticks = 1
+                            else:
+                                step_done = True
+                                step_outcome = "SUCCESS"
+                    else:
+                        mem_b = self.world.remembered_bearing("red_ball", obs.now_s)
+                        if mem_b is not None:
+                            b_rad, b_dist, _ = mem_b
+                            vyaw = float(np.clip(1.9 * b_rad, -1.6, 1.6))
+                            vx = 0.24 if (abs(b_rad) < 0.40 and b_dist > 0.45 and not self.world.obstacle_close) else 0.0
+                            act, tgt = _safe_vel(vx, 0.0, vyaw)
+                        else:
+                            act, tgt = _safe_vel(0.0, 0.0, 1.15)
             # Progress-aware grace: if Microduck actively closed significant distance and is nearly in strike range,
             # extend budget smoothly instead of aborting right at the finish line!
             effective_max_ticks = max_step_ticks + self._approach_grace_ticks
@@ -455,7 +543,6 @@ class AutonomousMicroduckRuntime:
                 effective_max_ticks = max_step_ticks + self._approach_grace_ticks
             if (not step_done) and self._step_ticks >= effective_max_ticks:
                 step_done = True
-                # Closed-loop check: if we never saw or never got within strike range, report FAILURE so mind can retry/replan!
                 if not self.world.ball_visible and not self._step_ever_saw_ball:
                     step_outcome = "FAILURE"
                     outcome_detail = "ball_not_visible"

@@ -180,3 +180,83 @@ def test_studio_four_environments_and_human_toggle_lifecycle() -> None:
         assert "person" not in snap_off["spatial_map"]["landmarks"]
     finally:
         sb.close()
+
+
+def test_bayesian_log_odds_astar_routes_around_obstacle_and_dual_odom() -> None:
+    """A* path planner routes around Bayesian log-odds obstacles, and dual odom tracks ATE accurately."""
+    sm = AllocentricSpatialMap(size_m=4.0, resolution_m=0.10)
+    # Place a solid obstacle wall at x = 0.50 m, y in [-0.30, +0.30]
+    for wy in (-0.30, -0.20, -0.10, 0.0, 0.10, 0.20, 0.30):
+        cell = sm.world_to_cell(0.50, wy)
+        assert cell is not None
+        cx, cy = cell
+        sm.log_odds[cy, cx] = 3.0
+        sm.grid[cy, cx] = CELL_OBSTACLE
+
+    path = sm.plan_path_to(1.0, 0.0)
+    assert len(path) >= 3
+    # Every planned waypoint must steer around the wall (none inside obstacle cells)
+    for px, py in path:
+        c = sm.world_to_cell(px, py)
+        assert c is not None
+        assert sm.grid[c[1], c[0]] != CELL_OBSTACLE
+
+    # Verify dual pose tracking without aliasing
+    sm.sync_pose(0.40, 0.10, 0.2)
+    sm.set_pose_source("odom")
+    sm.integrate_motion(0.20, 0.0, 0.0, 0.5)  # odom moves to ~(0.10, 0.0)
+    snap = sm.to_snapshot(now_s=1.0)
+    assert snap["pose_source"] == "odom"
+    assert snap["gt_pose"]["x"] == 0.4
+    assert snap["odom_pose"]["x"] != snap["gt_pose"]["x"]
+    expected_ate = math.hypot(snap["gt_pose"]["x"] - snap["odom_pose"]["x"], snap["gt_pose"]["y"] - snap["odom_pose"]["y"])
+    assert abs(snap["odom_ate_m"] - expected_ate) < 1e-2
+
+
+def test_studio_research_lab_sim2real_diagnostics_and_csv_export() -> None:
+    """Research Lab perturbations, HW calibration recovery, foot GRF, A* click-nav, and unaliased CSV export."""
+    import csv
+    import io
+
+    sb = LiveMicroduckSandbox(enable_render=False, enable_vision_onnx=False, enable_gguf=False, environment_key="workshop")
+    try:
+        sb.configure_sim2real({
+            "backlash_deg": 1.5,
+            "latency_ticks": 1,
+            "floor_friction": 0.55,
+            "imu_bias_deg": 4.5,
+            "apply_calibration": False,
+            "pose_source": "odom",
+        })
+        sb.handle_command("stop")
+        for _ in range(25):
+            sb.step_once()
+        uncal = sb.get_telemetry_snapshot()
+        uncal_err = abs(uncal["diagnostics"]["perceived_tilt_deg"] - uncal["tilt_deg"])
+
+        sb.configure_sim2real({"apply_calibration": True})
+        for _ in range(15):
+            sb.step_once()
+        cal = sb.get_telemetry_snapshot()
+        cal_err = abs(cal["diagnostics"]["perceived_tilt_deg"] - cal["tilt_deg"])
+        assert uncal_err > 1.0
+        assert cal_err < 0.5
+
+        dg = cal["diagnostics"]
+        assert dg["lf_force_n"] + dg["rf_force_n"] > 2.0
+        assert len(dg["joint_err_deg"]) == 15
+        assert len(dg["joint_torque_nm"]) == 15
+        assert len(dg["scope"]) >= 10
+
+        nav = sb.navigate_to_world_xy(0.55, -0.40)
+        assert nav["ok"] is True and nav["waypoints"] >= 1
+
+        rows = list(csv.DictReader(io.StringIO(sb.export_trajectory_csv().decode("utf-8"))))
+        assert len(rows) >= 35
+        last = rows[-1]
+        for col in ("pose_source", "gt_x", "gt_y", "gt_yaw", "odom_x", "odom_y", "odom_yaw", "odom_ate_m"):
+            assert col in last
+        ate_calc = math.hypot(float(last["gt_x"]) - float(last["odom_x"]), float(last["gt_y"]) - float(last["odom_y"]))
+        assert abs(ate_calc - float(last["odom_ate_m"])) < 1e-3
+    finally:
+        sb.close()
