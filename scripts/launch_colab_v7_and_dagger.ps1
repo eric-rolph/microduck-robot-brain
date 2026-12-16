@@ -258,6 +258,9 @@ if chunk:
 
 Write-Host "Checking Google Colab GPU compute balance..." -ForegroundColor Cyan
 & $ColabBin usage
+if ($LASTEXITCODE -ne 0) {
+    throw "colab CLI failed (exit=$LASTEXITCODE). If you see 'Access is denied' on settings.json.lock, remove stale Admin-owned lock files once from an elevated PowerShell: Remove-Item -Force `"`$env:USERPROFILE\.config\colab-cli\*.lock`""
+}
 
 New-Item -ItemType Directory -Force -Path "output" | Out-Null
 $HfTokPath = Join-Path $env:TEMP "microduck_hf_tok.txt"
