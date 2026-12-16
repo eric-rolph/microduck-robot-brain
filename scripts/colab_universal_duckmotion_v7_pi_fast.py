@@ -352,7 +352,7 @@ def run_colab_training(*, max_iterations: int = 3000, distill_steps: int = 1200,
     audit_path = work_dir / "v7_honest_motion_audit.json"
     audit_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
     print(
-        f"[v7 honest audit] loco_travel={audit['locomotion'].get('mean_travel_ratio')} "
+        f"[v7 honest audit] loco_travel={audit['locomotion'].get('mean_net_disp_ratio')} "
         f"swing_f1={audit['locomotion'].get('mean_swing_phase_f1')} gate={audit['honest_gate_passed']}",
         flush=True,
     )

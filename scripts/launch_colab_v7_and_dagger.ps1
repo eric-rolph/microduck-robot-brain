@@ -1,10 +1,20 @@
 <#
 .SYNOPSIS
-Turnkey Google Colab GPU launcher for BOTH heavy training upgrades (leaves local RTX 5090 100% free):
+Resilient Google Colab GPU launcher for BOTH heavy training upgrades (leaves local RTX 5090 100% free):
   Track 1: Universal DuckMotion v7 (Root-Anchor + Root-Drift Termination + 5-Tick Proprio History -> 330-D -> 15-D Pi-Fast)
   Track 2: DAgger + ACT Visuomotor Soccer v4 (Causal Pre-Step Online DAgger + Temporal Action Ensembling)
 
+Resilience features:
+  - Automatic GPU fallback chain (preferred -> A100 -> L4 -> G4 -> T4)
+  - 5x retry with backoff on cold-boot Jupyter WebSocket drops ("Connection was lost.")
+  - Uploads track script via HTTP (`colab upload`) and launches DETACHED (`start_new_session=True`),
+    then polls `/content/run_track.log` incrementally every 15 s so transient WebSocket drops
+    NEVER abort training or lose GPU progress!
+  - Optional `-Detach` mode starts training on Colab and returns immediately (checkpoints + final ONNX
+    auto-upload to `SilentMrE/microduck-v4-checkpoints`).
+
 Run in your PowerShell terminal (where `colab` can write to ~/.config/colab-cli):
+    .\scripts\launch_colab_v7_and_dagger.ps1 -Track both -Gpu T4
     .\scripts\launch_colab_v7_and_dagger.ps1 -Track both -Gpu L4
 #>
 param(
@@ -12,15 +22,22 @@ param(
     [string]$Track = "both",
     [ValidateSet("L4", "A100", "T4", "G4", "H100")]
     [string]$Gpu = "L4",
-    [string[]]$FallbackGpus = @("A100", "G4", "T4"),
+    [string[]]$FallbackGpus = @("A100", "L4", "G4", "T4"),
     [int]$V7Iters = 3000,
-    [int]$DaggerRounds = 5
+    [int]$DaggerRounds = 5,
+    [int]$PollSeconds = 15,
+    [switch]$Detach
 )
 
 $ErrorActionPreference = "Stop"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $ColabBin = "$env:USERPROFILE\.local\bin\colab.exe"
 if (-not (Test-Path $ColabBin)) { $ColabBin = "colab" }
+
+function Write-Utf8NoBom {
+    param([string]$Path, [string]$Text)
+    [System.IO.File]::WriteAllText($Path, ($Text -replace "`r`n", "`n"), $Utf8NoBom)
+}
 
 function Invoke-Checked {
     param([string]$Label, [scriptblock]$Block)
@@ -32,6 +49,8 @@ function Invoke-Checked {
 
 function New-ColabSessionWithFallback {
     param([string]$SessionName, [string]$PreferredGpu, [string[]]$Fallbacks)
+    # Clean up any stale stopped/orphaned session with the same name first
+    try { & $ColabBin stop -s $SessionName 2>$null | Out-Null } catch {}
     $order = @($PreferredGpu) + ($Fallbacks | Where-Object { $_ -ne $PreferredGpu })
     foreach ($g in $order) {
         Write-Host "[launcher] Requesting Colab session '$SessionName' on GPU $g..." -ForegroundColor Cyan
@@ -45,23 +64,195 @@ function New-ColabSessionWithFallback {
     throw "Could not allocate Colab session '$SessionName' on any GPU in: $($order -join ', ')"
 }
 
-function Invoke-ColabPythonFile {
-    param([string]$SessionName, [string]$PyCode, [string[]]$EnvPairs = @())
-    $tmpPy = Join-Path $env:TEMP ("colab_boot_" + [guid]::NewGuid().ToString("N") + ".py")
-    # Write strict BOM-less UTF-8 (PowerShell 5.1 Set-Content -Encoding UTF8 prepends EF BB BF BOM, breaking ipykernel!)
-    [System.IO.File]::WriteAllText($tmpPy, ($PyCode -replace "`r`n", "`n"), $Utf8NoBom)
+function Invoke-ColabExecWithRetry {
+    param(
+        [string]$SessionName,
+        [string]$PyCode,
+        [string[]]$EnvPairs = @(),
+        [int]$MaxAttempts = 5,
+        [int]$TimeoutSec = 120,
+        [switch]$CaptureOutput
+    )
+    $tmpPy = Join-Path $env:TEMP ("colab_exec_" + [guid]::NewGuid().ToString("N") + ".py")
+    Write-Utf8NoBom -Path $tmpPy -Text $PyCode
     try {
-        $argsList = @("exec", "-s", $SessionName, "--timeout", "0")
-        foreach ($ep in $EnvPairs) {
-            $argsList += @("--env", $ep)
+        for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+            $argsList = @("exec", "-s", $SessionName, "--timeout", "$TimeoutSec")
+            foreach ($ep in $EnvPairs) {
+                $argsList += @("--env", $ep)
+            }
+            $argsList += @("-f", $tmpPy)
+            if ($CaptureOutput) {
+                $out = & $ColabBin @argsList 2>&1
+                if ($LASTEXITCODE -eq 0) {
+                    return ($out -join "`n")
+                }
+                $errTail = ($out | Select-Object -Last 6) -join " | "
+            } else {
+                & $ColabBin @argsList
+                if ($LASTEXITCODE -eq 0) {
+                    return ""
+                }
+                $errTail = "exit=$LASTEXITCODE"
+            }
+            if ($attempt -lt $MaxAttempts) {
+                $waitS = 5 * $attempt
+                Write-Host "[launcher] Transient Colab WebSocket/kernel drop (attempt $attempt/${MaxAttempts}: $errTail); retrying in ${waitS}s..." -ForegroundColor DarkYellow
+                Start-Sleep -Seconds $waitS
+            }
         }
-        $argsList += @("-f", $tmpPy)
-        & $ColabBin @argsList
-        if ($LASTEXITCODE -ne 0) {
-            throw "Remote Colab execution failed on '$SessionName' (exit=$LASTEXITCODE)"
-        }
+        throw "Colab exec failed after $MaxAttempts attempts on '$SessionName'"
     } finally {
         if (Test-Path $tmpPy) { Remove-Item -Force $tmpPy }
+    }
+}
+
+function Invoke-ColabDetachedTrack {
+    param(
+        [string]$SessionName,
+        [string]$TrackScriptPy,
+        [string[]]$EnvPairs = @()
+    )
+    $localTrackPy = Join-Path $env:TEMP ("colab_track_" + [guid]::NewGuid().ToString("N") + ".py")
+    Write-Utf8NoBom -Path $localTrackPy -Text $TrackScriptPy
+    try {
+        # Upload the full training script via HTTP Contents API (immune to WebSocket drops!)
+        Invoke-Checked "upload /content/run_track.py" {
+            & $ColabBin upload -s $SessionName $localTrackPy /content/run_track.py
+        }
+    } finally {
+        if (Test-Path $localTrackPy) { Remove-Item -Force $localTrackPy }
+    }
+
+    # Give fresh Colab runtime a brief moment for ipykernel startup before first WebSocket call
+    Write-Host "[launcher] Waiting 6s for remote Jupyter kernel warmup..." -ForegroundColor Cyan
+    Start-Sleep -Seconds 6
+
+    # Tiny 2-second launcher that detaches `run_track.py` into its own session with log + exit file
+    $spawnPy = @'
+import os, subprocess, sys
+from pathlib import Path
+
+for p in ("/content/run_track.log", "/content/run_track.exit", "/content/run_track.pid"):
+    if Path(p).exists():
+        Path(p).unlink()
+
+env = os.environ.copy()
+env["PYTHONUNBUFFERED"] = "1"
+wrapper = (
+    "import os, subprocess, sys; "
+    "from pathlib import Path; "
+    "rc = subprocess.call([sys.executable, '-u', '/content/run_track.py']); "
+    "Path('/content/run_track.exit').write_text(str(rc), encoding='utf-8')"
+)
+log_f = open("/content/run_track.log", "wb")
+proc = subprocess.Popen(
+    [sys.executable, "-u", "-c", wrapper],
+    stdin=subprocess.DEVNULL,
+    stdout=log_f,
+    stderr=subprocess.STDOUT,
+    env=env,
+    start_new_session=True,
+    close_fds=True,
+)
+Path("/content/run_track.pid").write_text(str(proc.pid), encoding="utf-8")
+print(f"DETACHED_PID={proc.pid}", flush=True)
+'@
+    Invoke-ColabExecWithRetry -SessionName $SessionName -PyCode $spawnPy -EnvPairs $EnvPairs -MaxAttempts 6 -TimeoutSec 90 | Out-Null
+    Write-Host "[launcher] Remote GPU training started detached on '$SessionName'!" -ForegroundColor Green
+
+    if ($Detach) {
+        Write-Host "[launcher] -Detach set: leaving '$SessionName' running autonomously on Colab." -ForegroundColor Yellow
+        Write-Host "           Check progress anytime: colab exec -s $SessionName -- 'tail -n 40 /content/run_track.log'" -ForegroundColor Yellow
+        return 0
+    }
+
+    # Resilient incremental log polling loop: WebSocket drops NEVER interrupt remote GPU training!
+    $offset = 0
+    $consecutivePollErrors = 0
+    $pollPy = @'
+import os
+from pathlib import Path
+
+off = int(os.environ.get("LOG_OFFSET", "0"))
+log_p = Path("/content/run_track.log")
+exit_p = Path("/content/run_track.exit")
+pid_p = Path("/content/run_track.pid")
+
+chunk = ""
+new_off = off
+if log_p.is_file():
+    data = log_p.read_bytes()
+    new_off = len(data)
+    if new_off > off:
+        # Cap each poll print to 32 KiB to keep WebSocket frames tiny
+        slice_bytes = data[off:min(new_off, off + 32768)]
+        new_off = off + len(slice_bytes)
+        chunk = slice_bytes.decode("utf-8", errors="replace")
+
+alive = False
+if pid_p.is_file():
+    try:
+        os.kill(int(pid_p.read_text().strip()), 0)
+        alive = True
+    except Exception:
+        alive = False
+
+rc_str = exit_p.read_text().strip() if exit_p.is_file() else ""
+print(f"__META__|{new_off}|{1 if alive else 0}|{rc_str}", flush=True)
+if chunk:
+    print(chunk, end="", flush=True)
+'@
+
+    while ($true) {
+        Start-Sleep -Seconds $PollSeconds
+        try {
+            $raw = Invoke-ColabExecWithRetry -SessionName $SessionName -PyCode $pollPy -EnvPairs @("LOG_OFFSET=$offset") -MaxAttempts 3 -TimeoutSec 45 -CaptureOutput
+            $consecutivePollErrors = 0
+        } catch {
+            $consecutivePollErrors += 1
+            Write-Host "[launcher] Poll blip ($consecutivePollErrors/12) -- remote GPU training is still running; retrying in ${PollSeconds}s..." -ForegroundColor DarkYellow
+            if ($consecutivePollErrors -ge 12) {
+                throw "Lost contact with Colab session '$SessionName' after 12 consecutive poll retries."
+            }
+            continue
+        }
+
+        $lines = $raw -split "`r?`n"
+        $metaIdx = -1
+        for ($i = 0; $i -lt $lines.Length; $i++) {
+            if ($lines[$i].StartsWith("__META__|")) {
+                $metaIdx = $i
+                break
+            }
+        }
+        if ($metaIdx -lt 0) { continue }
+
+        $parts = $lines[$metaIdx].Split("|")
+        if ($parts.Length -ge 4) {
+            $offset = [int]$parts[1]
+            $alive = ($parts[2] -eq "1")
+            $rcStr = $parts[3].Trim()
+
+            if ($metaIdx + 1 -lt $lines.Length) {
+                $body = ($lines[($metaIdx + 1)..($lines.Length - 1)] -join "`n").TrimEnd()
+                if ($body.Length -gt 0) {
+                    Write-Host $body
+                }
+            }
+
+            if ($rcStr -ne "") {
+                $rc = [int]$rcStr
+                if ($rc -ne 0) {
+                    throw "Remote training on '$SessionName' exited with code $rc"
+                }
+                Write-Host "[launcher] Remote training on '$SessionName' completed with exit=0!" -ForegroundColor Green
+                return 0
+            }
+            if (-not $alive) {
+                throw "Remote training process on '$SessionName' disappeared without writing exit status."
+            }
+        }
     }
 }
 
@@ -71,7 +262,7 @@ Write-Host "Checking Google Colab GPU compute balance..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path "output" | Out-Null
 $HfTokPath = Join-Path $env:TEMP "microduck_hf_tok.txt"
 $HfTok = python -c "from huggingface_hub import get_token; print(get_token() or '')"
-if ($HfTok) { [System.IO.File]::WriteAllText($HfTokPath, $HfTok.Trim(), $Utf8NoBom) }
+if ($HfTok) { Write-Utf8NoBom -Path $HfTokPath -Text $HfTok.Trim() }
 
 # Pack a compact source overlay archive (~790 KiB) so EVERY local sibling module in microduck_brain/
 # and duckmotion_factory/ is synced identically to Colab (zero unpushed-module skew!).
@@ -81,7 +272,7 @@ Invoke-Checked "pack overlay tar" {
     tar --exclude="__pycache__" --exclude="*.pyc" --exclude="*.stl" -czf $OverlayTar microduck_brain duckmotion_factory scripts/colab_universal_duckmotion_v7_pi_fast.py scripts/colab_dagger_act_soccer_v4.py assets/emotions assets/worlds
 }
 
-$V7BootstrapPy = @'
+$V7TrackPy = @'
 import os, subprocess, sys
 from pathlib import Path
 
@@ -98,12 +289,7 @@ def run(cmd: str, cwd: str | None = None) -> None:
     env = os.environ.copy()
     env["PATH"] = f"{Path.home() / '.local/bin'}:/usr/local/bin:{env.get('PATH', '')}"
     print(f"\n>>> $ {cmd}", flush=True)
-    p = subprocess.Popen(cmd, shell=True, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    assert p.stdout is not None
-    for line in p.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-    rc = p.wait()
+    rc = subprocess.call(cmd, shell=True, cwd=cwd, env=env)
     if rc != 0:
         raise SystemExit(rc)
 
@@ -120,7 +306,7 @@ iters = os.environ.get("V7_ITERS", "3000")
 run(f"PYTHONPATH=/content/repo:/content/microduck_rl .venv/bin/python /content/repo/scripts/colab_universal_duckmotion_v7_pi_fast.py --iters {iters}", cwd="/content/microduck_rl")
 '@
 
-$DaggerBootstrapPy = @'
+$DaggerTrackPy = @'
 import os, subprocess, sys
 from pathlib import Path
 
@@ -133,12 +319,7 @@ if tok_p.is_file():
 
 def run(cmd: str, cwd: str | None = None) -> None:
     print(f"\n>>> $ {cmd}", flush=True)
-    p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    assert p.stdout is not None
-    for line in p.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-    rc = p.wait()
+    rc = subprocess.call(cmd, shell=True, cwd=cwd, env=os.environ.copy())
     if rc != 0:
         raise SystemExit(rc)
 
@@ -158,11 +339,15 @@ try {
         try {
             if (Test-Path $HfTokPath) { Invoke-Checked "upload hf_tok" { & $ColabBin upload -s duckmotion-v7 $HfTokPath /content/.hf_tok } }
             Invoke-Checked "upload overlay" { & $ColabBin upload -s duckmotion-v7 $OverlayTar /content/microduck_colab_overlay.tar.gz }
-            Invoke-ColabPythonFile -SessionName "duckmotion-v7" -PyCode $V7BootstrapPy -EnvPairs @("V7_ITERS=$V7Iters")
-            Invoke-Checked "download v7 onnx" { & $ColabBin download -s duckmotion-v7 /content/universal_duckmotion_v7_work/universal_duckmotion_v7_pi_fast.onnx output/universal_duckmotion_v7_pi_fast.onnx }
-            Invoke-Checked "download v7 audit" { & $ColabBin download -s duckmotion-v7 /content/universal_duckmotion_v7_work/v7_honest_motion_audit.json output/v7_honest_motion_audit.json }
+            Invoke-ColabDetachedTrack -SessionName "duckmotion-v7" -TrackScriptPy $V7TrackPy -EnvPairs @("V7_ITERS=$V7Iters") | Out-Null
+            if (-not $Detach) {
+                Invoke-Checked "download v7 onnx" { & $ColabBin download -s duckmotion-v7 /content/universal_duckmotion_v7_work/universal_duckmotion_v7_pi_fast.onnx output/universal_duckmotion_v7_pi_fast.onnx }
+                Invoke-Checked "download v7 audit" { & $ColabBin download -s duckmotion-v7 /content/universal_duckmotion_v7_work/v7_honest_motion_audit.json output/v7_honest_motion_audit.json }
+            }
         } finally {
-            & $ColabBin stop -s duckmotion-v7
+            if (-not $Detach) {
+                & $ColabBin stop -s duckmotion-v7
+            }
         }
     }
 
@@ -172,11 +357,15 @@ try {
         try {
             if (Test-Path $HfTokPath) { Invoke-Checked "upload hf_tok" { & $ColabBin upload -s dagger-soccer-v4 $HfTokPath /content/.hf_tok } }
             Invoke-Checked "upload overlay" { & $ColabBin upload -s dagger-soccer-v4 $OverlayTar /content/microduck_colab_overlay.tar.gz }
-            Invoke-ColabPythonFile -SessionName "dagger-soccer-v4" -PyCode $DaggerBootstrapPy -EnvPairs @("DAGGER_ROUNDS=$DaggerRounds")
-            Invoke-Checked "download dagger onnx" { & $ColabBin download -s dagger-soccer-v4 /content/repo/output/dagger_soccer_v4/headcam_act_soccer_policy_v4.onnx output/headcam_act_soccer_policy_v4.onnx }
-            Invoke-Checked "download dagger summary" { & $ColabBin download -s dagger-soccer-v4 /content/repo/output/dagger_soccer_v4/dagger_act_soccer_v4_summary.json output/dagger_act_soccer_v4_summary.json }
+            Invoke-ColabDetachedTrack -SessionName "dagger-soccer-v4" -TrackScriptPy $DaggerTrackPy -EnvPairs @("DAGGER_ROUNDS=$DaggerRounds") | Out-Null
+            if (-not $Detach) {
+                Invoke-Checked "download dagger onnx" { & $ColabBin download -s dagger-soccer-v4 /content/repo/output/dagger_soccer_v4/headcam_act_soccer_policy_v4.onnx output/headcam_act_soccer_policy_v4.onnx }
+                Invoke-Checked "download dagger summary" { & $ColabBin download -s dagger-soccer-v4 /content/repo/output/dagger_soccer_v4/dagger_act_soccer_v4_summary.json output/dagger_act_soccer_v4_summary.json }
+            }
         } finally {
-            & $ColabBin stop -s dagger-soccer-v4
+            if (-not $Detach) {
+                & $ColabBin stop -s dagger-soccer-v4
+            }
         }
     }
 } finally {
@@ -184,4 +373,6 @@ try {
     if (Test-Path $HfTokPath) { Remove-Item -Force $HfTokPath }
 }
 
-Write-Host "`nAll Colab GPU runs complete! Evaluate locally with: microduck-bench --motion-audit --onnx output/universal_duckmotion_v7_pi_fast.onnx" -ForegroundColor Green
+if (-not $Detach) {
+    Write-Host "`nAll Colab GPU runs complete! Evaluate locally with: microduck-bench --motion-audit --onnx output/universal_duckmotion_v7_pi_fast.onnx" -ForegroundColor Green
+}
