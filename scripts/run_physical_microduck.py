@@ -30,6 +30,7 @@ from microduck_brain.behavior_tree import (
 )
 from microduck_brain.intent_parser import IntentParser
 from microduck_brain.pollen_bridge import PollenRobotdClient, PollenTofClient
+from microduck_brain.rk3566_support import PollenJsonRpcClient, RK3566HardwareProfile
 from microduck_brain.skill_latch import SkillStatus
 from microduck_brain.vision.visual_servoing import VisualServoingController
 from microduck_brain.world_state import WorldState
@@ -495,6 +496,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="DuckBrain Physical Microduck Runner")
     parser.add_argument("--endpoint", "--socket", default="/run/robotd.sock", help="robotd socket path or host:port")
     parser.add_argument("--tof-endpoint", "--tof-socket", default="/run/tofd/tof.sock", help="tofd socket or host:port")
+    parser.add_argument("--target", choices=("cm4", "cm5", "rk3566"), default="cm4", help="Target hardware platform")
     parser.add_argument("--mode", default="walk", choices=["walk", "roller"], help="Drive mode")
     parser.add_argument("--interactive", action="store_true", help="Launch interactive text REPL")
     parser.add_argument("--dry-run", action="store_true", help="Simulate physical connection for verification")
@@ -502,6 +504,12 @@ def main() -> None:
     parser.add_argument("--dashboard-host", default="127.0.0.1", help="Dashboard bind host (default: 127.0.0.1)")
     parser.add_argument("--dashboard-port", type=int, default=8765, help="Dashboard HTTP port (default: 8765)")
     args = parser.parse_args()
+
+    if args.target == "rk3566":
+        prof = RK3566HardwareProfile()
+        print(f"[DuckBrain] RK3566 target active ({prof.soc}, NPU={prof.npu_tops_int8} TOPS)")
+        if not args.dry_run:
+            PollenJsonRpcClient(args.endpoint).status()
 
     controller = PhysicalMicroduckController(
         robot_endpoint=args.endpoint,

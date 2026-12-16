@@ -133,6 +133,23 @@ class AllocentricSpatialMap:
         wy = (cy + 0.5) * self.resolution_m - self.half_m
         return wx, wy
 
+    def mark_static_obstacle_aabb(self, x0: float, x1: float, y0: float, y1: float) -> int:
+        """Seed a known static obstacle AABB (e.g. custom `.obj` mesh) into the Bayesian occupancy grid."""
+        lo_x, hi_x = min(x0, x1), max(x0, x1)
+        lo_y, hi_y = min(y0, y1), max(y0, y1)
+        marked = 0
+        for cy in range(self.grid_n):
+            for cx in range(self.grid_n):
+                wx, wy = self.cell_to_world(cx, cy)
+                if (lo_x - 0.5 * self.resolution_m) <= wx <= (hi_x + 0.5 * self.resolution_m) and (
+                    lo_y - 0.5 * self.resolution_m
+                ) <= wy <= (hi_y + 0.5 * self.resolution_m):
+                    self.log_odds[cy, cx] = max(float(self.log_odds[cy, cx]), 3.5)
+                    self.obstacle_hits[cy, cx] = max(float(self.obstacle_hits[cy, cx]), 5.0)
+                    self.grid[cy, cx] = CELL_OBSTACLE
+                    marked += 1
+        return marked
+
     def _mark_visited_footprint(self, x: float, y: float, radius_m: float = 0.22) -> None:
         rc = max(1, int(math.ceil(radius_m / self.resolution_m)))
         center = self.world_to_cell(x, y)

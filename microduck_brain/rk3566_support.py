@@ -1,0 +1,320 @@
+"""Official Pollen Robotics Microduck Rockchip RK3566 hardware target & contract adapter.
+
+Supports factory Pollen Microduck hardware (Rockchip RK3566 quad-core Cortex-A55 @ 1.8 GHz,
+0.8 TOPS INT8 NPU, Yocto/RAUC Linux, Rust `robotd` & `mediad` JSON-RPC daemons) alongside
+custom Raspberry Pi CM4/CM5 carrier builds.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+from pathlib import Path
+import socket
+import time
+from typing import Any, Callable
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class RK3566HardwareProfile:
+    soc: str = "Rockchip RK3566 (quad-core ARM Cortex-A55 @ 1.8 GHz)"
+    npu_tops_int8: float = 0.8
+    rt_core_id: int = 3
+    brain_cores: tuple[int, int] = (1, 2)
+    os_cores: tuple[int, int, int] = (0, 1, 2)
+    cmake_arch_flags: str = "-march=armv8.2-a+fp16+dotprod -mtune=cortex-a55"
+    robotd_socket: str = "/run/robotd.sock"
+    tofd_socket: str = "/run/tofd/tof.sock"
+    mediad_socket: str = "/run/mediad.sock"
+    ram_budget_mb_1gb: dict[str, int] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.ram_budget_mb_1gb is None:
+            object.__setattr__(
+                self,
+                "ram_budget_mb_1gb",
+                {
+                    "os_and_daemons": 220,
+                    "robotd_onnx_50hz": 65,
+                    "rknn_npu_vision_int8": 48,
+                    "duck_brain_deterministic": 95,
+                    "headroom_mb": 596,
+                },
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class PollenRobotdContract:
+    """Validates and adapts payloads between Duck Brain v2 and official Pollen `robotd`/`mediad` JSON-RPC."""
+
+    CANONICAL_JOINT_ORDER_15: tuple[str, ...] = (
+        "left_hip_yaw", "left_hip_roll", "left_hip_pitch", "left_knee", "left_ankle",
+        "neck_pitch", "head_pitch", "head_yaw", "head_roll", "mouth",
+        "right_hip_yaw", "right_hip_roll", "right_hip_pitch", "right_knee", "right_ankle",
+    )
+
+    REQUIRED_ROBOTD_METHODS: tuple[str, ...] = (
+        "robot.status",
+        "robot.set_velocity",
+        "robot.do",
+        "robot.stop",
+        "robot.play_sound",
+    )
+
+    @classmethod
+    def build_jsonrpc_request(cls, method: str, params: dict[str, Any] | None = None, *, req_id: int = 1) -> dict[str, Any]:
+        if not method or "." not in method:
+            raise ValueError(f"Invalid Pollen JSON-RPC method name: {method!r}")
+        return {
+            "jsonrpc": "2.0",
+            "id": int(req_id),
+            "method": method,
+            "params": dict(params or {}),
+        }
+
+    @classmethod
+    def validate_status_payload(cls, payload: dict[str, Any]) -> tuple[bool, list[str]]:
+        """Verify an incoming `robot.status` payload satisfies safety and 15-DOF/14-DOF invariants."""
+        errors: list[str] = []
+        if not isinstance(payload, dict):
+            return False, ["payload must be a JSON object"]
+        bv = payload.get("battery_volts")
+        if bv is None or isinstance(bv, bool) or not isinstance(bv, (int, float)) or not np.isfinite(bv):
+            errors.append("missing or non-finite battery_volts")
+        elif bv < 4.5 or bv > 12.6:
+            errors.append(f"battery_volts out of plausible 2S/3S LiPo range: {bv}")
+
+        safety = payload.get("safety")
+        if not isinstance(safety, dict) or "fallen" not in safety or "limp" not in safety:
+            errors.append("missing safety.{fallen,limp} flags")
+
+        joints = payload.get("joint_positions")
+        if joints is not None:
+            if not isinstance(joints, list) or len(joints) not in (14, 15):
+                errors.append(f"joint_positions must have length 14 or 15, got {type(joints).__name__}")
+            elif not all(isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in joints):
+                errors.append("joint_positions contains non-finite or boolean values")
+        return len(errors) == 0, errors
+
+    @classmethod
+    def adapt_14_to_15(cls, q14: np.ndarray, *, mouth_rad: float = 0.0) -> np.ndarray:
+        arr = np.asarray(q14, dtype=np.float32).reshape(-1)
+        if arr.size == 15:
+            return arr.copy()
+        if arr.size != 14:
+            raise ValueError(f"Expected 14 or 15 joints, got {arr.size}")
+        return np.insert(arr, 9, float(mouth_rad)).astype(np.float32)
+
+
+class PollenJsonRpcClient:
+    """Line-delimited JSON-RPC 2.0 client for Pollen RK3566 `robotd` (AF_UNIX / TCP / mock transport)."""
+
+    def __init__(
+        self,
+        endpoint: str = "/run/robotd.sock",
+        *,
+        timeout_s: float = 2.0,
+        transport: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> None:
+        self.endpoint = endpoint
+        self.timeout_s = float(timeout_s)
+        self._transport = transport
+        self._req_id = 0
+
+    def _call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        self._req_id += 1
+        req = PollenRobotdContract.build_jsonrpc_request(method, params, req_id=self._req_id)
+        if self._transport is not None:
+            resp = self._transport(req)
+        else:
+            raw_req = (json.dumps(req) + "\n").encode("utf-8")
+            if ":" in self.endpoint and not self.endpoint.startswith("/"):
+                host, port_s = self.endpoint.rsplit(":", 1)
+                sock = socket.create_connection((host, int(port_s)), timeout=self.timeout_s)
+            else:
+                if not hasattr(socket, "AF_UNIX"):
+                    raise OSError(f"AF_UNIX sockets unavailable on this OS for '{self.endpoint}'")
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(self.timeout_s)
+                sock.connect(self.endpoint)
+            try:
+                sock.sendall(raw_req)
+                buf = bytearray()
+                while b"\n" not in buf:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                raw_text = buf.decode("utf-8").strip()
+                if not raw_text:
+                    raise ConnectionError(f"Empty EOF response from Pollen JSON-RPC endpoint '{self.endpoint}'")
+                resp = json.loads(raw_text.splitlines()[0])
+            finally:
+                sock.close()
+
+        if "error" in resp and resp["error"] is not None:
+            raise RuntimeError(f"Pollen JSON-RPC error on {method}: {resp['error']}")
+        if "result" in resp:
+            res = resp["result"]
+            return dict(res) if isinstance(res, dict) else {"value": res}
+        return dict(resp)
+
+    def status(self) -> dict[str, Any]:
+        res = self._call("robot.status")
+        ok, errs = PollenRobotdContract.validate_status_payload(res)
+        if not ok:
+            raise ValueError(f"Invalid robot.status payload from {self.endpoint}: {errs}")
+        return res
+
+    def set_velocity(self, vx: float, vy: float, wz: float) -> dict[str, Any]:
+        return self._call("robot.set_velocity", {"vx": float(vx), "vy": float(vy), "wz": float(wz)})
+
+    def do(self, skill: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._call("robot.do", {"skill": str(skill), **(params or {})})
+
+    def stop(self) -> dict[str, Any]:
+        return self._call("robot.stop")
+
+    def play_sound(self, name: str) -> dict[str, Any]:
+        return self._call("robot.play_sound", {"name": str(name)})
+
+
+def generate_rknn_conversion_script(
+    onnx_filename: str,
+    rknn_filename: str,
+    *,
+    input_size: tuple[int, int] = (480, 480),
+    target_platform: str = "rk3566",
+) -> str:
+    """Emit a self-contained `rknn-toolkit2` conversion script for RK3566 INT8 NPU deployment."""
+    return f'''#!/usr/bin/env python3
+"""Auto-generated RKNN-Toolkit2 INT8 conversion script for Rockchip {target_platform.upper()} NPU."""
+from pathlib import Path
+from rknn.api import RKNN
+
+HERE = Path(__file__).resolve().parent
+ONNX_MODEL = HERE / "{onnx_filename}"
+RKNN_MODEL = HERE / "{rknn_filename}"
+DATASET_TXT = HERE / "calib_images.txt"
+
+def main() -> None:
+    if not ONNX_MODEL.is_file():
+        raise FileNotFoundError(f"Missing staged FP32 ONNX model: {{ONNX_MODEL}}")
+    if not DATASET_TXT.is_file():
+        raise FileNotFoundError(f"Missing INT8 calibration image list: {{DATASET_TXT}}")
+    rknn = RKNN(verbose=False)
+    rknn.config(
+        mean_values=[[0, 0, 0]],
+        std_values=[[255, 255, 255]],
+        target_platform="{target_platform}",
+        quantized_dtype="asymmetric_quantized-8",
+        optimization_level=3,
+    )
+    assert rknn.load_onnx(model=str(ONNX_MODEL), input_size_list=[[1, 3, {input_size[1]}, {input_size[0]}]]) == 0
+    assert rknn.build(do_quantization=True, dataset=str(DATASET_TXT)) == 0
+    assert rknn.export_rknn(str(RKNN_MODEL)) == 0
+    rknn.release()
+    print(f"Exported {{RKNN_MODEL}} for {target_platform.upper()} INT8 NPU.")
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def quantize_detector_onnx_int8(
+    src_onnx: Path | str,
+    dst_onnx: Path | str,
+    *,
+    eval_frames_chw: list[np.ndarray] | None = None,
+    num_verify_frames: int = 4,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Export an INT8 quantized ONNX detector and measure REAL-frame box/class parity + CPU latency."""
+    import onnxruntime as ort
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    src = Path(src_onnx)
+    dst = Path(dst_onnx)
+    if not src.is_file():
+        raise FileNotFoundError(f"Detector ONNX not found: {src}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    quantize_dynamic(
+        model_input=str(src),
+        model_output=str(dst),
+        weight_type=QuantType.QUInt8,
+    )
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    s_fp32 = ort.InferenceSession(str(src), opts, providers=["CPUExecutionProvider"])
+    s_int8 = ort.InferenceSession(str(dst), opts, providers=["CPUExecutionProvider"])
+
+    inp = s_fp32.get_inputs()[0]
+    shape = [d if isinstance(d, int) and d > 0 else 1 for d in inp.shape]
+    rng = np.random.default_rng(seed)
+
+    if eval_frames_chw:
+        frames = [np.asarray(f, dtype=np.float32).reshape(shape) for f in eval_frames_chw]
+        eval_source = "real_mujoco_eyecam"
+    else:
+        frames = [rng.uniform(0.0, 1.0, size=shape).astype(np.float32) for _ in range(num_verify_frames)]
+        eval_source = "synthetic_uniform"
+
+    box_l1s: list[float] = []
+    cls_maes: list[float] = []
+    top1_fp_list: list[float] = []
+    top1_q_list: list[float] = []
+    fp_ms_list: list[float] = []
+    q_ms_list: list[float] = []
+
+    for x in frames:
+        t0 = time.perf_counter()
+        y_fp = np.asarray(s_fp32.run(None, {inp.name: x})[0], dtype=np.float64)
+        fp_ms_list.append((time.perf_counter() - t0) * 1000.0)
+        t1 = time.perf_counter()
+        y_q = np.asarray(s_int8.run(None, {inp.name: x})[0], dtype=np.float64)
+        q_ms_list.append((time.perf_counter() - t1) * 1000.0)
+
+        # YOLO head layout (1, 4+C, N): separate bbox coords [0:4] from class scores [4:]
+        if y_fp.ndim == 3 and y_fp.shape[1] >= 5:
+            box_l1s.append(float(np.mean(np.abs(y_fp[:, :4, :] - y_q[:, :4, :]))))
+            cls_fp = y_fp[:, 4:, :]
+            cls_q = y_q[:, 4:, :]
+            cls_maes.append(float(np.mean(np.abs(cls_fp - cls_q))))
+            top1_fp_list.append(float(np.max(cls_fp)))
+            top1_q_list.append(float(np.max(cls_q)))
+        else:
+            box_l1s.append(float(np.mean(np.abs(y_fp - y_q))))
+            cls_maes.append(float(np.mean(np.abs(y_fp - y_q))))
+            top1_fp_list.append(float(np.max(y_fp)))
+            top1_q_list.append(float(np.max(y_q)))
+
+    fp_bytes = src.stat().st_size
+    q_bytes = dst.stat().st_size
+    sha = hashlib.sha256(dst.read_bytes()).hexdigest()[:16]
+    return {
+        "source_onnx": str(src),
+        "quantized_onnx": str(dst),
+        "quantized_sha256_16": sha,
+        "fp32_mib": round(fp_bytes / (1024 * 1024), 2),
+        "int8_mib": round(q_bytes / (1024 * 1024), 2),
+        "compression_ratio": round(fp_bytes / max(1, q_bytes), 2),
+        "eval_source": eval_source,
+        "eval_frames": len(frames),
+        "bbox_l1_px": round(float(np.mean(box_l1s)), 4),
+        "class_score_mae": round(float(np.mean(cls_maes)), 6),
+        "mean_top1_conf_fp32": round(float(np.mean(top1_fp_list)), 4),
+        "mean_top1_conf_int8": round(float(np.mean(top1_q_list)), 4),
+        "top1_conf_drift": round(float(np.mean(np.abs(np.asarray(top1_fp_list) - np.asarray(top1_q_list)))), 4),
+        "cpu_1thread_fp32_ms": round(float(np.mean(fp_ms_list)), 2),
+        "cpu_1thread_int8_ms": round(float(np.mean(q_ms_list)), 2),
+        "input_shape": shape,
+        "target_platform": "rk3566",
+    }

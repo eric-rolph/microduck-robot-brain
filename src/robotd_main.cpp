@@ -33,16 +33,14 @@ uint64_t get_time_ns() {
     auto now = std::chrono::steady_clock::now().time_since_epoch();
     return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
 }
-
-float compute_tilt_deg(const float grav[3]) {
-    const float gz = std::clamp(-grav[2], -1.0f, 1.0f);
-    return std::acos(gz) * 57.2957795f;
-}
 } // namespace
 
 int main(int argc, char** argv) {
     std::string onnx_path;
     std::string calib_path;
+    std::string verify_golden_path;
+    std::string ort_lib_path;
+    bool require_onnx = false;
     std::string transport_mode = "shm"; // "shm" | "dynamixel" | "synthetic"
     std::string dxl_port = "/dev/ttyAMA0";
     float max_slew_rad = 0.24f; // ~13.7 deg/tick hardware-safe XL330 slew limit
@@ -62,10 +60,17 @@ int main(int argc, char** argv) {
             max_slew_rad = std::max(0.05f, std::stof(argv[++i]));
         } else if (arg == "--benchmark" && i + 1 < argc) {
             benchmark_iters = std::max(1, std::stoi(argv[++i]));
+        } else if (arg == "--verify-golden" && i + 1 < argc) {
+            verify_golden_path = argv[++i];
+        } else if (arg == "--ort-lib" && i + 1 < argc) {
+            ort_lib_path = argv[++i];
+        } else if (arg == "--require-onnx") {
+            require_onnx = true;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: robotd [--onnx <policy.onnx>] [--calib <hardware_calibration.json>] "
                          "[--transport shm|dynamixel|synthetic] [--dxl-port /dev/ttyAMA0] "
-                         "[--max-slew <rad>] [--benchmark <iters>]\n";
+                         "[--max-slew <rad>] [--benchmark <iters>] [--verify-golden <golden.json>] "
+                         "[--ort-lib <onnxruntime.dll|libonnxruntime.so>] [--require-onnx]\n";
             return 0;
         }
     }
@@ -79,9 +84,13 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    if (!verify_golden_path.empty()) {
+        return microduck::OnnxPolicyRunner::verify_golden_json(verify_golden_path, require_onnx, ort_lib_path) ? 0 : 1;
+    }
+
     microduck::OnnxPolicyRunner policy;
     if (!onnx_path.empty()) {
-        policy.load(onnx_path);
+        policy.load(onnx_path, ort_lib_path);
     }
 
     if (benchmark_iters > 0) {
@@ -191,7 +200,7 @@ int main(int argc, char** argv) {
         float gyro[3] = {sf.gyro[0], sf.gyro[1], sf.gyro[2]};
         calib.apply_imu_bias(grav);
         calib.apply_gyro_bias(gyro);
-        const float tilt_deg = sensor_ok ? compute_tilt_deg(grav) : 0.0f;
+        const float tilt_deg = sensor_ok ? microduck::compute_tilt_deg_from_grav(grav) : 0.0f;
         const bool arrest = (!sensor_ok) || (tilt_deg > BALANCE_ARREST_DEG) || (sf.battery_volts < calib.brownout_cutoff_v);
         if (arrest) {
             cmd.vx = 0.0f;
@@ -199,48 +208,38 @@ int main(int argc, char** argv) {
             cmd.wz = 0.0f;
         }
 
-        // 4. Assemble 65-D+ mouth-v1 proprioceptive observation vector:
-        //    [gyro(3), grav(3), qpos_rel(15), qvel(15), last_action(15),
-        //     twist(3: 51..53), head_pose(4: 54..57), body_pose(6: 58..63), mouth(1: 64)]
+        // 4. Assemble canonical 65-D mouth-v1 observation vector using the golden-verified helper
         std::fill(obs_vec.begin(), obs_vec.end(), 0.0f);
-        obs_vec[0] = gyro[0];
-        obs_vec[1] = gyro[1];
-        obs_vec[2] = gyro[2];
-        obs_vec[3] = grav[0];
-        obs_vec[4] = grav[1];
-        obs_vec[5] = grav[2];
+        const float cmd_vel[3] = {cmd.vx, cmd.vy, cmd.wz};
+        microduck::assemble_velocity_obs_65(
+            gyro, grav, sf.joint_pos.data(), sf.joint_vel.data(),
+            last_action.data(), cmd_vel, calib, obs_vec.data(), cmd.mouth_cmd
+        );
         for (int j = 0; j < MICRODUCK_NUM_DOFS; ++j) {
-            obs_vec[6 + j] = (sf.joint_pos[j] - calib.joint_zero_offsets_rad[j]) - microduck::MOUTH_V1_DEFAULT_QPOS[j];
-            obs_vec[21 + j] = sf.joint_vel[j];
-            obs_vec[36 + j] = last_action[j];
             feedback.joint_pos[j] = sf.joint_pos[j];
             feedback.joint_vel[j] = sf.joint_vel[j];
         }
-        if (obs_vec.size() >= 65) {
-            obs_vec[51] = cmd.vx;
-            obs_vec[52] = cmd.vy;
-            obs_vec[53] = cmd.wz;
-            obs_vec[64] = cmd.mouth_cmd;
-        }
 
-        const uint64_t t_inf0 = get_time_ns();
-        policy.infer(obs_vec.data(), obs_vec.size(), raw_action.data(), raw_action.size());
-        feedback.inference_us = static_cast<float>(get_time_ns() - t_inf0) / 1000.0f;
-
-        // 5. Add canonical mouth-v1 default_qpos + XL330 slew clamp + servo zero-offset compensation -> write via HAL
-        std::array<float, MICRODUCK_NUM_DOFS> target_out{};
-        for (int j = 0; j < MICRODUCK_NUM_DOFS; ++j) {
-            const float desired = sensor_ok
-                ? (microduck::MOUTH_V1_DEFAULT_QPOS[j] + ACTION_SCALE * raw_action[j] + calib.joint_zero_offsets_rad[j])
-                : prev_target[j];
-            const float delta = std::clamp(desired - prev_target[j], -max_slew_rad, max_slew_rad);
-            prev_target[j] += delta;
-            last_action[j] = raw_action[j];
-            target_out[j] = prev_target[j];
-            feedback.joint_target[j] = prev_target[j];
-        }
+        // 5. Infer & compute calibrated, slew-clamped 15-DOF servo targets only when sensor_ok is true
+        std::array<float, MICRODUCK_NUM_DOFS> target_out = prev_target;
         if (sensor_ok) {
+            const uint64_t t_inf0 = get_time_ns();
+            policy.infer(obs_vec.data(), obs_vec.size(), raw_action.data(), raw_action.size());
+            feedback.inference_us = static_cast<float>(get_time_ns() - t_inf0) / 1000.0f;
+            microduck::compute_calibrated_targets_15(
+                raw_action.data(), prev_target.data(), calib, ACTION_SCALE, max_slew_rad, target_out.data()
+            );
+            for (int j = 0; j < MICRODUCK_NUM_DOFS; ++j) {
+                prev_target[j] = target_out[j];
+                last_action[j] = raw_action[j];
+                feedback.joint_target[j] = prev_target[j];
+            }
             transport->write_targets(target_out);
+        } else {
+            feedback.inference_us = 0.0f;
+            for (int j = 0; j < MICRODUCK_NUM_DOFS; ++j) {
+                feedback.joint_target[j] = prev_target[j];
+            }
         }
 
         feedback.projected_gravity[0] = grav[0];

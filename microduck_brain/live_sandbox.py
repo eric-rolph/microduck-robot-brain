@@ -36,7 +36,9 @@ from PIL import Image, ImageDraw
 from .ai_human_partner import AIHumanScenePartner
 from .autonomous_mind import BehaviorStep, Objective
 from .autonomous_runtime import AutonomousMicroduckRuntime, DT_CTRL, RobotObservation, WORLD_DOWN
+from .emotions import ClosedLoopEmotionOverlay, EmotionLibrary
 from .estimators.kinematic_ekf import ContactGatedKinematicEKF
+from .world_loader import DEFAULT_WORLDS_DIR, discover_custom_worlds, load_custom_world, resolve_safe_world_dir
 from .hardware_calibration import HardwareCalibration
 from .interfaces import SensorPacket
 from .metrics.locomotion import LocomotionMetricsComputer
@@ -134,6 +136,29 @@ STUDIO_ENVIRONMENTS: dict[str, dict[str, Any]] = {
         "tower_xy": (1.12, 0.0),
     },
 }
+
+
+def register_custom_worlds_into_studio() -> list[str]:
+    """Load custom `.obj` / `world.json` arenas (microduck-duck-worlds compatible) into STUDIO_ENVIRONMENTS."""
+    added: list[str] = []
+    for k, wcfg in discover_custom_worlds().items():
+        fr = wcfg.get("floor_rgba", [0.42, 0.48, 0.44, 1.0])
+        STUDIO_ENVIRONMENTS[k] = {
+            "label": wcfg["label"],
+            "subtitle": wcfg["description"][:48],
+            "floor_rgb1": [float(fr[0]), float(fr[1]), float(fr[2])],
+            "floor_rgb2": [max(0.0, float(fr[0]) - 0.06), max(0.0, float(fr[1]) - 0.06), max(0.0, float(fr[2]) - 0.06)],
+            "wall_rgba": list(wcfg.get("wall_rgba", [0.82, 0.84, 0.86, 1.0])),
+            "ball_xy": tuple(wcfg.get("ball_xy", (0.38, 0.0))),
+            "tower_xy": tuple(wcfg.get("tower_xy", (0.95, 0.0))),
+            "custom_obstacles": list(wcfg.get("obstacles", [])),
+            "source_dir": wcfg.get("source_dir", ""),
+        }
+        added.append(k)
+    return added
+
+
+register_custom_worlds_into_studio()
 
 MAX_RECORDING_FRAMES = 1500  # 60 s @ 25 FPS
 
@@ -571,6 +596,15 @@ def build_sandbox_mujoco_model(env_key: str = "workshop") -> mujoco.MjModel:
         # Defender training cones
         _add_static_cyl(spec, "cone_def_1", [0.76, 0.42, 0.09], 0.055, 0.09, [0.96, 0.78, 0.14, 1.0])
         _add_static_cyl(spec, "cone_def_2", [0.76, -0.42, 0.09], 0.055, 0.09, [0.96, 0.78, 0.14, 1.0])
+    elif cfg.get("custom_obstacles"):
+        for oi, obs in enumerate(cfg["custom_obstacles"]):
+            _add_static_box(
+                spec,
+                str(obs.get("name", f"custom_obs_{oi}")),
+                list(obs["pos"]),
+                list(obs["size"]),
+                list(obs.get("rgba", [0.58, 0.44, 0.34, 1.0])),
+            )
 
     bx, by = cfg["ball_xy"]
     b_body = spec.worldbody.add_body()
@@ -764,6 +798,9 @@ class LiveMicroduckSandbox:
         self._arena_cam.lookat[:] = [0.24, 0.02, 0.25]
 
         self._mic_active = False
+        self.emotions = ClosedLoopEmotionOverlay()
+        self.last_expert_ctrl_15 = self.runtime.default_q.copy()
+        self.last_cmd_ctrl_15 = self.runtime.default_q.copy()
         self.reset_arena()
         if enable_mic:
             self.toggle_microphone(True)
@@ -1074,6 +1111,38 @@ class LiveMicroduckSandbox:
                 self.model, height=self._arena_size[1], width=self._arena_size[0]
             )
 
+    def trigger_emotion(self, name: str, *, gain: float = 1.0) -> dict[str, Any]:
+        """Trigger a closed-loop Pollen-compatible emotional micro-expression + audio cue."""
+        with self._lock:
+            clip = self.emotions.trigger(name, gain=gain)
+            self._append_thought(f"[Emotion] {clip.name} ({clip.duration_s:.1f}s)", kind="speech")
+            return {
+                "emotion": clip.name,
+                "duration_s": round(clip.duration_s, 2),
+                "audio_path": str(clip.audio_path) if clip.audio_path else None,
+            }
+
+    def load_custom_world_dir(self, world_dir: str | Path, *, enforce_safe_root: bool = False) -> dict[str, Any]:
+        """Dynamically import a custom `.obj`/`world.json` world directory and switch into it."""
+        target_dir = resolve_safe_world_dir(world_dir) if enforce_safe_root else Path(world_dir)
+        wcfg = load_custom_world(target_dir)
+        fr = wcfg.get("floor_rgba", [0.42, 0.48, 0.44, 1.0])
+        key = wcfg["key"]
+        STUDIO_ENVIRONMENTS[key] = {
+            "label": wcfg["label"],
+            "subtitle": wcfg["description"][:48],
+            "floor_rgb1": [float(fr[0]), float(fr[1]), float(fr[2])],
+            "floor_rgb2": [max(0.0, float(fr[0]) - 0.06), max(0.0, float(fr[1]) - 0.06), max(0.0, float(fr[2]) - 0.06)],
+            "wall_rgba": list(wcfg.get("wall_rgba", [0.82, 0.84, 0.86, 1.0])),
+            "ball_xy": tuple(wcfg.get("ball_xy", (0.38, 0.0))),
+            "tower_xy": tuple(wcfg.get("tower_xy", (0.95, 0.0))),
+            "custom_obstacles": list(wcfg.get("obstacles", [])),
+            "obstacle_footprints_2d": list(wcfg.get("obstacle_footprints_2d", [])),
+            "source_dir": wcfg.get("source_dir", ""),
+        }
+        sw = self.switch_environment(key)
+        return {**sw, "obstacles": len(wcfg.get("obstacles", [])), "mesh_count": wcfg.get("mesh_count", 0)}
+
     def reset_arena(self) -> None:
         with self._lock:
             self._active_motion = None
@@ -1102,6 +1171,16 @@ class LiveMicroduckSandbox:
                 math.hypot(tx_g, ty_g),
                 now_s=0.0,
             )
+            # Seed custom `.obj` obstacle footprints directly into the Bayesian 2D occupancy map for A* planning
+            for obs in cfg.get("custom_obstacles", []):
+                pos = obs.get("pos", [0.0, 0.0, 0.0])
+                sz = obs.get("size", [0.1, 0.1, 0.1])
+                self.runtime.world.spatial_map.mark_static_obstacle_aabb(
+                    float(pos[0]) - float(sz[0]),
+                    float(pos[0]) + float(sz[0]),
+                    float(pos[1]) - float(sz[1]),
+                    float(pos[1]) + float(sz[1]),
+                )
             self._backlash_state = self.runtime.default_q.copy()
             self._ctrl_delay_q.clear()
             self._scope_history.clear()
@@ -1710,8 +1789,13 @@ class LiveMicroduckSandbox:
             self._handoff_to_brain_unlocked()
         return tgt15
 
-    def step_once(self, *, force_render: bool = False) -> dict[str, Any]:
-        """Run one deterministic 50 Hz physics + perception + Brain/Studio + AI Human tick."""
+    def step_once(self, *, force_render: bool = False, override_ctrl_15: Optional[np.ndarray] = None) -> dict[str, Any]:
+        """Run one deterministic 50 Hz physics + perception + Brain/Studio + AI Human tick.
+
+        When `override_ctrl_15` is provided (e.g., DAgger student rollout), the privileged
+        expert action is still computed and recorded on `self.last_expert_ctrl_15`, while
+        `override_ctrl_15` is applied directly inside `mj_step`.
+        """
         with self._lock:
             if self._pending_env_switch is not None:
                 target_env = self._pending_env_switch
@@ -1893,8 +1977,26 @@ class LiveMicroduckSandbox:
                 for vr in res.verbal_replies:
                     if vr.reply_text:
                         self._append_thought(f'Duck: "{vr.reply_text}"', kind="speech")
+                        inferred_emo = EmotionLibrary.infer_emotion_from_text(vr.reply_text)
+                        if inferred_emo and self.emotions.active_name is None:
+                            self.emotions.trigger(inferred_emo)
                         if self.human_partner.avatar.enabled:
                             self.human_partner.record_duck_reply(vr.reply_text, res.decision.mood, self.sim_time_s)
+            # Apply balance-guarded closed-loop emotion micro-expressions using CURRENT tick's causal tilt.
+            # Save clean expert motor target BEFORE emotion micro-expressions so DAgger labels are never contaminated!
+            self.last_expert_ctrl_15 = ctrl_target.copy()
+            live_arrest = (meas_tilt_deg >= 25.0) or bool(
+                self._active_motion is None and self._last_tick_res is not None and self._last_tick_res.balance_arrest_active
+            )
+            ctrl_target = self.emotions.apply(
+                ctrl_target,
+                dt_s=DT_CTRL,
+                tilt_deg=float(meas_tilt_deg),
+                balance_arrest=live_arrest,
+            )
+            self.last_cmd_ctrl_15 = ctrl_target.copy()
+            if override_ctrl_15 is not None:
+                ctrl_target = np.asarray(override_ctrl_15, dtype=np.float64).reshape(15).copy()
             self._last_policy_ms = round((time.perf_counter() - t_pol0) * 1000.0, 3)
 
             # Sim-to-Real perturbation twin: CM4 Dynamixel bus latency + XL330 gear backlash hysteresis
@@ -2204,6 +2306,8 @@ class LiveMicroduckSandbox:
                 "episodic_memory": self.runtime.mind.episodic_memory.snapshot(),
                 "drives": self.runtime.mind.drives.to_dict(),
                 "human": self.human_partner.get_state_snapshot(self.sim_time_s),
+                "active_emotion": self.emotions.active_name,
+                "available_emotions": self.emotions.library.list_emotions(),
                 "sim2real": dict(self.sim2real_cfg),
                 "diagnostics": {
                     "roll_deg": self._last_roll_pitch_deg[0],
@@ -2472,12 +2576,28 @@ SANDBOX_HTML = """<!DOCTYPE html>
         <button class="btn btn-sm" type="button" data-cam="zoom_in">Zoom +</button>
         <button class="btn btn-sm" type="button" data-cam="zoom_out">Zoom -</button>
       </div>
-      <div class="env-bar">
+      <div class="env-bar" id="env-bar">
         <span class="sub" style="margin-right:2px;">Environment:</span>
         <button class="btn btn-sm is-active" type="button" data-env="workshop">Sunlit Workshop</button>
         <button class="btn btn-sm" type="button" data-env="slalom">Slalom &amp; Ramp</button>
         <button class="btn btn-sm" type="button" data-env="living_room">Living Room</button>
         <button class="btn btn-sm" type="button" data-env="soccer_pitch">Soccer Pitch</button>
+        <button class="btn btn-sm" type="button" data-env="candy_factory">Candy Factory (.obj)</button>
+        <button class="btn btn-sm" type="button" data-env="zen_courtyard">Zen Courtyard (.obj)</button>
+        <input id="custom-world-input" type="text" placeholder="assets/worlds/..." style="width:128px;font-size:11px;padding:3px 6px;border:1px solid var(--border);border-radius:6px;" />
+        <button class="btn btn-sm" id="load-world-btn" type="button">Load World</button>
+      </div>
+      <div class="env-bar" id="emo-bar" style="margin-top:6px;">
+        <span class="sub" style="margin-right:2px;">Emotions (Audio+Motion):</span>
+        <button class="btn btn-sm" type="button" data-emo="curious">Curious</button>
+        <button class="btn btn-sm" type="button" data-emo="happy">Happy</button>
+        <button class="btn btn-sm" type="button" data-emo="proud">Proud</button>
+        <button class="btn btn-sm" type="button" data-emo="startled">Startled</button>
+        <button class="btn btn-sm" type="button" data-emo="angry">Angry</button>
+        <button class="btn btn-sm" type="button" data-emo="defiant">Defiant</button>
+        <button class="btn btn-sm" type="button" data-emo="devastated">Devastated</button>
+        <button class="btn btn-sm" type="button" data-emo="shy">Shy</button>
+        <span class="sub" id="active-emo-pill" style="margin-left:auto;">Emotion: idle</span>
       </div>
     </div>
 
@@ -3018,12 +3138,50 @@ document.querySelectorAll(".mode-tab").forEach((tab) => {
 document.querySelectorAll("[data-cam]").forEach((btn) => {
   btn.addEventListener("click", () => postJson("/api/arena", { action: "cam_preset", preset: btn.dataset.cam }));
 });
-document.querySelectorAll("[data-env]").forEach((btn) => {
+function bindEnvBtn(btn) {
   btn.addEventListener("click", async () => {
     const data = await postJson("/api/environment", { environment: btn.dataset.env });
     document.getElementById("cmd-status").textContent = data.message || "Environment switched";
   });
-});
+}
+document.querySelectorAll("[data-env]").forEach(bindEnvBtn);
+const loadWorldBtn = document.getElementById("load-world-btn");
+if (loadWorldBtn) {
+  loadWorldBtn.addEventListener("click", async () => {
+    const inp = document.getElementById("custom-world-input");
+    const wdir = (inp && inp.value || "").trim();
+    if (!wdir) return;
+    const data = await postJson("/api/worlds/load", { world_dir: wdir });
+    const envKey = data.environment || data.environment_key;
+    const envLabel = data.label || data.environment_label || envKey;
+    document.getElementById("cmd-status").textContent = data.ok && envKey ? `Loaded custom world: ${envLabel}` : (data.error || "World load failed");
+    if (data.ok && envKey) {
+      let btn = Array.from(document.querySelectorAll("[data-env]")).find((b) => b.dataset.env === envKey);
+      if (!btn) {
+        btn = document.createElement("button");
+        btn.className = "btn btn-sm";
+        btn.type = "button";
+        btn.dataset.env = envKey;
+        btn.textContent = envLabel;
+        bindEnvBtn(btn);
+        document.getElementById("env-bar").insertBefore(btn, inp);
+      }
+      document.querySelectorAll("[data-env]").forEach((b) => b.classList.toggle("is-active", b === btn));
+    }
+  });
+}
+function bindEmoBtn(btn) {
+  btn.addEventListener("click", async () => {
+    const emo = btn.dataset.emo;
+    const data = await postJson("/api/emotion", { emotion: emo });
+    document.getElementById("cmd-status").textContent = data.ok ? `Emotion triggered: ${emo}` : (data.error || "Emotion error");
+    try {
+      const wav = new Audio(`/api/emotion/audio/${encodeURIComponent(emo)}?t=${Date.now()}`);
+      wav.play().catch(() => {});
+    } catch {}
+  });
+}
+document.querySelectorAll("[data-emo]").forEach(bindEmoBtn);
 
 // AI Human Scene Partner controls
 async function toggleHuman() {
@@ -3315,6 +3473,24 @@ es.onmessage = (ev) => {
       : `<span class="sub">Turn AI Human ON to spawn the scene partner in MuJoCo and start an improv / training conversation.</span>`;
   }
 
+  const activeEmoPill = document.getElementById("active-emo-pill");
+  if (activeEmoPill) {
+    activeEmoPill.textContent = `Emotion: ${d.active_emotion || "idle"}`;
+    const emoBar = document.getElementById("emo-bar");
+    if (emoBar && Array.isArray(d.available_emotions)) {
+      d.available_emotions.forEach((em) => {
+        if (!emoBar.querySelector(`[data-emo="${em}"]`)) {
+          const nb = document.createElement("button");
+          nb.className = "btn btn-sm";
+          nb.type = "button";
+          nb.dataset.emo = em;
+          nb.textContent = em.charAt(0).toUpperCase() + em.slice(1);
+          bindEmoBtn(nb);
+          emoBar.insertBefore(nb, activeEmoPill);
+        }
+      });
+    }
+  }
   const mpBox = document.getElementById("motion-progress");
   if (d.motion && d.motion.active) {
     mpBox.hidden = false;
@@ -3456,6 +3632,25 @@ class LiveSandboxServer:
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
+                    return
+
+                if path.startswith("/api/emotion/audio/"):
+                    from urllib.parse import unquote
+                    emo_name = unquote(path.split("/api/emotion/audio/", 1)[1]).strip().lower()
+                    if emo_name not in sandbox.emotions.library.list_emotions():
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    clip = sandbox.emotions.library.get(emo_name)
+                    if clip.audio_path is None or not clip.audio_path.is_file():
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    wav_bytes = clip.audio_path.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(wav_bytes)))
+                    self.end_headers()
+                    self.wfile.write(wav_bytes)
                     return
 
                 if path == "/api/frame/arena.jpg":
@@ -3609,6 +3804,29 @@ class LiveSandboxServer:
                 if self.path == "/api/research_exp":
                     res = sandbox.run_research_experiment(str(data.get("preset", "reset_nominal")))
                     self._send_json({"ok": True, **res})
+                    return
+
+                if self.path == "/api/emotion":
+                    try:
+                        res = sandbox.trigger_emotion(
+                            str(data.get("emotion", "curious")),
+                            gain=float(data.get("gain", 1.0)),
+                        )
+                        self._send_json({"ok": True, **res})
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+
+                if self.path == "/api/worlds/load":
+                    try:
+                        res = sandbox.load_custom_world_dir(
+                            str(data.get("world_dir", "")), enforce_safe_root=True
+                        )
+                        self._send_json({"ok": True, **res})
+                    except PermissionError as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                     return
 
                 self.send_error(HTTPStatus.NOT_FOUND)

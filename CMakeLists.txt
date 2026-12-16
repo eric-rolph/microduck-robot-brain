@@ -5,34 +5,40 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Optimization and warning flags
+# Explicit target architecture selector (prevents -march=native from overriding cross/RK3566 flags)
+set(MICRODUCK_TARGET_ARCH "native" CACHE STRING "Target CPU arch: native | rk3566 | cm4 | cm5 | generic")
+
 if(MSVC)
     add_compile_options(/O2 /W4 /permissive-)
 else()
-    add_compile_options(
-        -O3
-        -march=native
-        -Wall
-        -Wextra
-        -Wpedantic
-        -fno-omit-frame-pointer
-    )
+    add_compile_options(-O3 -Wall -Wextra -Wpedantic -fno-omit-frame-pointer)
+    string(FIND "${CMAKE_CXX_FLAGS}" "-march=" _HAS_USER_MARCH)
+    if(_HAS_USER_MARCH EQUAL -1)
+        if(MICRODUCK_TARGET_ARCH STREQUAL "rk3566")
+            add_compile_options(-march=armv8.2-a+fp16+dotprod -mtune=cortex-a55)
+        elseif(MICRODUCK_TARGET_ARCH STREQUAL "cm4")
+            add_compile_options(-march=armv8-a+crc -mtune=cortex-a72)
+        elseif(MICRODUCK_TARGET_ARCH STREQUAL "cm5")
+            add_compile_options(-march=armv8.2-a+crypto+dotprod -mtune=cortex-a76)
+        elseif(MICRODUCK_TARGET_ARCH STREQUAL "native")
+            add_compile_options(-march=native)
+        endif()
+    endif()
 endif()
 
 find_package(Threads REQUIRED)
-
-# Link librt on Linux if present
 if(UNIX AND NOT APPLE)
     find_library(LIBRT rt)
 endif()
 
-# Optional direct C++ ONNX Runtime discovery (set -DONNXRUNTIME_ROOT=/path/to/onnxruntime on CM4/Linux)
+# ONNX Runtime C++ discovery (supports static/shared link OR dynamic ORT_API_MANUAL_INIT via bundled headers)
 set(ONNXRUNTIME_ROOT "" CACHE PATH "Optional root directory containing include/ and lib/ for ONNX Runtime C++")
 find_path(ONNXRUNTIME_INCLUDE_DIR
     NAMES onnxruntime_cxx_api.h
     HINTS
         "${ONNXRUNTIME_ROOT}/include"
         "${ONNXRUNTIME_ROOT}/include/onnxruntime/core/session"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime/include"
         /usr/local/include/onnxruntime
         /usr/include/onnxruntime
 )
@@ -46,42 +52,30 @@ find_library(ONNXRUNTIME_LIBRARY
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-# ------------------------------------------------------------------------------
-# 1. Real-Time Motor Daemon (robotd)
-# ------------------------------------------------------------------------------
-add_executable(robotd
-    src/robotd_main.cpp
-)
-
+add_executable(robotd src/robotd_main.cpp)
 target_link_libraries(robotd PRIVATE
     Threads::Threads
     $<$<BOOL:${LIBRT}>:${LIBRT}>
+    $<$<BOOL:${UNIX}>:${CMAKE_DL_LIBS}>
 )
 
 if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
-    message(STATUS "Microduck robotd: ONNX Runtime C++ enabled (${ONNXRUNTIME_LIBRARY})")
+    message(STATUS "Microduck robotd: ONNX Runtime C++ linked (${ONNXRUNTIME_LIBRARY})")
     target_compile_definitions(robotd PRIVATE MICRODUCK_WITH_ONNXRUNTIME=1)
     target_include_directories(robotd PRIVATE "${ONNXRUNTIME_INCLUDE_DIR}")
     target_link_libraries(robotd PRIVATE "${ONNXRUNTIME_LIBRARY}")
+elseif(ONNXRUNTIME_INCLUDE_DIR)
+    message(STATUS "Microduck robotd: ONNX Runtime C++ dynamic-load mode enabled (${ONNXRUNTIME_INCLUDE_DIR})")
+    target_compile_definitions(robotd PRIVATE MICRODUCK_WITH_ONNXRUNTIME=1 ORT_API_MANUAL_INIT=1)
+    target_include_directories(robotd PRIVATE "${ONNXRUNTIME_INCLUDE_DIR}")
 else()
-    message(STATUS "Microduck robotd: ONNX Runtime C++ not found; building with portable fallback (pass -DONNXRUNTIME_ROOT=... to enable)")
+    message(STATUS "Microduck robotd: ONNX Runtime headers not found; portable fallback only")
 endif()
 
-# ------------------------------------------------------------------------------
-# 2. Behavior Tree IPC Bridge Node
-# ------------------------------------------------------------------------------
-add_executable(bt_bridge_node
-    src/bt_bridge_node.cpp
-)
-
+add_executable(bt_bridge_node src/bt_bridge_node.cpp)
 target_link_libraries(bt_bridge_node PRIVATE
     Threads::Threads
     $<$<BOOL:${LIBRT}>:${LIBRT}>
 )
 
-# ------------------------------------------------------------------------------
-# Install Rules
-# ------------------------------------------------------------------------------
-install(TARGETS robotd bt_bridge_node
-    RUNTIME DESTINATION bin
-)
+install(TARGETS robotd bt_bridge_node RUNTIME DESTINATION bin)

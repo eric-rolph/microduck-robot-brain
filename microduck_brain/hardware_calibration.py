@@ -96,6 +96,12 @@ class HardwareCalibration:
         z2 = -sp * float(g[0]) + cp * z1
         return np.array([x2, y1, z2], dtype=np.float64)
 
+    def apply_to_gyro(self, gyro_3: np.ndarray) -> np.ndarray:
+        """Subtract static gyroscope resting bias. Matches C++ `apply_gyro_bias` bit-for-bit."""
+        w = np.asarray(gyro_3, dtype=np.float64).reshape(3)
+        b = np.asarray(self.imu_gyro_bias_rad_s, dtype=np.float64).reshape(3)
+        return w - b
+
     def apply_to_qpos(self, qpos: np.ndarray) -> np.ndarray:
         """Subtract per-servo zero offsets from raw encoder angles before policy inference."""
         q = np.asarray(qpos, dtype=np.float64).copy()

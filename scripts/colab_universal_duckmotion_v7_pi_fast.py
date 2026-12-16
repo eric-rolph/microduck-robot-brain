@@ -1,0 +1,327 @@
+"""100%-Colab Turnkey GPU Runner: Universal DuckMotion v7_pi_fast (330-D -> 15-D, ~730 KiB).
+
+Fixes every weakness exposed by our physics audit:
+  1. Runs `bank_physics_filter.py` to strip physically infeasible human clips and apply
+     Froude-bounded linear velocity scaling (0.52 m/s Microduck stride ceiling).
+  2. Trains the v7 Teacher (1024-768-512, default 25,000 PPO iters on Colab L4/A100)
+     with hard root-drift early termination (> 0.22 m), anchor-frame root tracking,
+     stance-foot slip penalty, and 5-tick proprioception history (330-D obs).
+  3. Distills with on-policy DAgger rollouts into a compact 256-256-128 Pi-Fast student
+     (~730 KiB ONNX, > 20 kHz single-thread CPU).
+  4. Evaluates with honest split Locomotion vs Expressive metrics (survival, root travel %,
+     foot-lift ratio, contact F1, stance slip, joint RMSE) and uploads to Hugging Face.
+
+Local zero-GPU smoke test (verifies student ONNX export + UniversalDuckMotionPlayer 330-D contract):
+    python scripts/colab_universal_duckmotion_v7_pi_fast.py --smoke-test
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+
+import numpy as np
+
+_THIS = Path(__file__).resolve()
+ROOT = _THIS.parents[1] if (_THIS.parents[1] / "duckmotion_factory").is_dir() else _THIS.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from duckmotion_factory.universal_duckmotion_v7_task import (
+    ACT_DIM_V7,
+    HISTORY_LEN_V7,
+    LOOKAHEAD_STEPS_V7,
+    OBS_DIM_V7,
+)
+
+MOUTH_V1_DEFAULT_15 = (
+    0.0, -0.087, -0.458, -0.005, 0.453,
+    0.349, 0.349, 0.0, 0.0, 0.0,
+    0.0, 0.087, 0.458, 0.005, -0.453,
+)
+
+
+def build_v7_pi_fast_student(obs_dim: int = OBS_DIM_V7, act_dim: int = ACT_DIM_V7) -> Any:
+    """Construct the compact 330-D -> 256 -> 256 -> 128 -> 15 Pi-Fast student module."""
+    import torch
+    import torch.nn as nn
+
+    class PiFastStudentV7(nn.Module):
+        def __init__(self, in_dim: int, out_dim: int) -> None:
+            super().__init__()
+            self.register_buffer("obs_mean", torch.zeros(in_dim, dtype=torch.float32))
+            self.register_buffer("obs_std", torch.ones(in_dim, dtype=torch.float32))
+            self.net = nn.Sequential(
+                nn.Linear(in_dim, 256),
+                nn.ELU(),
+                nn.Linear(256, 256),
+                nn.ELU(),
+                nn.Linear(256, 128),
+                nn.ELU(),
+                nn.Linear(128, out_dim),
+            )
+
+        def forward(self, obs: torch.Tensor) -> torch.Tensor:
+            x = (obs - self.obs_mean) / torch.clamp(self.obs_std, min=1e-4)
+            return self.net(x)
+
+    return PiFastStudentV7(obs_dim, act_dim)
+
+
+def export_v7_student_onnx(student: Any, out_path: Path, *, extra_meta: dict[str, str] | None = None) -> int:
+    """Export v7 330-D student ONNX with complete UniversalDuckMotionPlayer metadata."""
+    import onnx
+    import torch
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    mod_cpu = student.eval().cpu()
+    torch.onnx.export(
+        mod_cpu,
+        torch.zeros((1, OBS_DIM_V7), dtype=torch.float32),
+        str(out_path),
+        input_names=["obs"],
+        output_names=["actions"],
+        opset_version=17,
+        dynamo=False,
+    )
+    m = onnx.load(str(out_path))
+    if m.ir_version > 8:
+        m.ir_version = 8
+    meta = {
+        "schema": "universal-duckmotion-v7-pi-fast",
+        "obs_dim": str(OBS_DIM_V7),
+        "action_dim": str(ACT_DIM_V7),
+        "history_len": str(HISTORY_LEN_V7),
+        "has_contact_target": "1",
+        "action_scale": "1.0",
+        "lookahead_steps": ",".join(str(x) for x in LOOKAHEAD_STEPS_V7),
+        "far_horizon_step": "10",
+        "default_joint_pos": ",".join(f"{x:.6f}" for x in MOUTH_V1_DEFAULT_15),
+    }
+    if extra_meta:
+        meta.update(extra_meta)
+    for k, v in meta.items():
+        prop = m.metadata_props.add()
+        prop.key = k
+        prop.value = str(v)
+    onnx.save(m, str(out_path))
+    return int(out_path.stat().st_size)
+
+
+def run_smoke_test(out_dir: Path) -> dict[str, Any]:
+    """Fast CPU-only contract verification (zero local GPU load)."""
+    import onnxruntime as ort
+    from duckmotion_factory.bank_physics_filter import filter_motion_bank
+    from microduck_brain.universal_duckmotion_player import (
+        DEFAULT_HELD_OUT_5K_BANK,
+        MotionBankIndex,
+        UniversalDuckMotionPlayer,
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    filtered_npz = out_dir / "held_out_v7_filtered.npz"
+    filt_summary = filter_motion_bank(
+        DEFAULT_HELD_OUT_5K_BANK,
+        filtered_npz,
+        report_json=out_dir / "held_out_v7_filter_report.json",
+    )
+
+    student = build_v7_pi_fast_student()
+    onnx_path = out_dir / "universal_duckmotion_v7_pi_fast_smoke.onnx"
+    n_bytes = export_v7_student_onnx(student, onnx_path, extra_meta={"smoke_test": "1"})
+
+    player = UniversalDuckMotionPlayer(onnx_path)
+    assert player.obs_dim == OBS_DIM_V7, f"Expected {OBS_DIM_V7}, got {player.obs_dim}"
+    assert player.action_dim == ACT_DIM_V7, f"Expected {ACT_DIM_V7}, got {player.action_dim}"
+    assert player.history_len == HISTORY_LEN_V7, f"Expected history_len={HISTORY_LEN_V7}, got {player.history_len}"
+
+    bank = MotionBankIndex(filtered_npz)
+    clip = bank.get_clip(0)
+    player.start(clip)
+    for _ in range(10):
+        done, tgt, act = player.step(
+            gyro=np.zeros(3, dtype=np.float32),
+            grav=np.array([0.0, 0.0, -1.0], dtype=np.float32),
+            qpos=player.default_pose[:15],
+            prev_qvel=np.zeros(15, dtype=np.float32),
+        )
+        assert tgt.shape == (15,) and act.shape == (15,)
+        assert np.all(np.isfinite(tgt))
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    sess = ort.InferenceSession(str(onnx_path), opts, providers=["CPUExecutionProvider"])
+    in_name = sess.get_inputs()[0].name
+    x = np.zeros((1, OBS_DIM_V7), dtype=np.float32)
+    t0 = time.perf_counter()
+    for _ in range(500):
+        sess.run(None, {in_name: x})
+    mean_ms = (time.perf_counter() - t0) * 1000.0 / 500.0
+
+    result = {
+        "smoke_passed": True,
+        "onnx_bytes": n_bytes,
+        "onnx_kib": round(n_bytes / 1024.0, 1),
+        "obs_dim": player.obs_dim,
+        "action_dim": player.action_dim,
+        "history_len": player.history_len,
+        "cpu_1thread_ms": round(mean_ms, 4),
+        "cpu_1thread_hz": round(1000.0 / max(1e-6, mean_ms), 1),
+        "filtered_held_out": {
+            "input_clips": filt_summary["input_clips"],
+            "retained_clips": filt_summary["retained_clips"],
+            "locomotion_clips": filt_summary["locomotion_clips"],
+            "expressive_clips": filt_summary["expressive_clips"],
+            "rejected_clips": filt_summary["rejected_clips"],
+        },
+    }
+    (out_dir / "v7_smoke_summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return result
+
+
+def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000) -> None:
+    """Full Google Colab L4/A100 GPU pipeline (invoked inside Colab runtime)."""
+    import torch
+    import torch.nn.functional as F
+    from huggingface_hub import HfApi, hf_hub_download
+
+    work_dir = Path("/content/universal_duckmotion_v7_work")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    hf_tok = Path("/content/.hf_tok").read_text().strip() if Path("/content/.hf_tok").is_file() else os.environ.get("HF_TOKEN")
+
+    print(f"[v7] Downloading 5K banks and physics-filtering on {torch.cuda.get_device_name(0)}...", flush=True)
+    train_raw = Path(hf_hub_download("SilentMrE/microduck-v4-checkpoints", "banks/universal_mocap_5k_train.npz", token=hf_tok))
+    ho_raw = Path(hf_hub_download("SilentMrE/microduck-universal-duckmotion", "v3_5k/universal_mocap_5k_held_out.npz", token=hf_tok))
+
+    from duckmotion_factory.bank_physics_filter import filter_motion_bank
+
+    train_v7 = work_dir / "universal_mocap_5k_train_v7_filtered.npz"
+    ho_v7 = work_dir / "universal_mocap_5k_held_out_v7_filtered.npz"
+    filter_motion_bank(train_raw, train_v7, report_json=work_dir / "train_filter_report.json")
+    filter_motion_bank(ho_raw, ho_v7, report_json=work_dir / "held_out_filter_report.json")
+
+    from mjlab.envs import ManagerBasedRlEnv
+    from mjlab.rl import RslRlVecEnvWrapper
+    from rsl_rl.runners import OnPolicyRunner
+    from duckmotion_factory.universal_duckmotion_v7_task import (
+        make_universal_duckmotion_v7_env_cfg,
+        make_universal_duckmotion_v7_rl_cfg,
+    )
+
+    cfg = make_universal_duckmotion_v7_env_cfg(str(train_v7), play=False)
+    cfg.scene.num_envs = 4096
+    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cuda:0"))
+    rl_cfg = make_universal_duckmotion_v7_rl_cfg(max_iterations=max_iterations)
+    runner = OnPolicyRunner(env, rl_cfg.to_dict(), log_dir=str(work_dir / "logs"), device="cuda:0")
+    runner.learn(num_learning_iterations=max_iterations, init_at_random_ep_len=True)
+
+    # On-policy DAgger distillation into compact 330-D -> 15-D v7_pi_fast student
+    teacher = runner.get_inference_policy(device="cuda:0")
+    student = build_v7_pi_fast_student().to("cuda:0")
+
+    def _extract_actor_obs(raw_obs: Any) -> torch.Tensor:
+        if isinstance(raw_obs, tuple):
+            raw_obs = raw_obs[0]
+        if hasattr(raw_obs, "keys") and "actor" in raw_obs:
+            return raw_obs["actor"]
+        return raw_obs
+
+    # Copy teacher obs normalizer stats if available, otherwise compute running stats from rollouts
+    actor_mod = getattr(getattr(runner, "alg", None), "policy", None)
+    obs_norm = getattr(actor_mod, "actor_obs_normalizer", None) or getattr(actor_mod, "obs_normalizer", None)
+    if obs_norm is not None and hasattr(obs_norm, "_mean") and hasattr(obs_norm, "_std"):
+        raw_std = obs_norm._std.detach().reshape(-1)[:OBS_DIM_V7].to("cuda:0")
+        student.obs_mean.copy_(obs_norm._mean.detach().reshape(-1)[:OBS_DIM_V7].to("cuda:0"))
+        student.obs_std.copy_(torch.where(raw_std < 1e-2, torch.ones_like(raw_std), raw_std))
+    else:
+        obs_init = _extract_actor_obs(env.get_observations())
+        raw_std = obs_init.std(dim=0)
+        student.obs_mean.copy_(obs_init.mean(dim=0))
+        student.obs_std.copy_(torch.where(raw_std < 1e-2, torch.ones_like(raw_std), raw_std))
+
+    opt = torch.optim.AdamW(student.parameters(), lr=1e-3, weight_decay=1e-4)
+    raw_obs = env.get_observations()
+    obs = _extract_actor_obs(raw_obs)
+    for step_i in range(distill_steps):
+        with torch.no_grad():
+            try:
+                t_act = teacher(raw_obs)
+            except (TypeError, KeyError, AttributeError):
+                t_act = teacher(obs)
+        s_act = student(obs)
+        loss = F.mse_loss(s_act, t_act)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        beta = max(0.05, 1.0 - step_i / max(1, distill_steps))
+        act_exec = t_act if (np.random.rand() < beta) else s_act.detach()
+        step_out = env.step(act_exec)
+        raw_obs = step_out[0]
+        obs = _extract_actor_obs(raw_obs)
+        if step_i % 1000 == 0:
+            print(f"[v7 distill] step={step_i}/{distill_steps} mse={loss.item():.5f}", flush=True)
+
+    onnx_out = work_dir / "universal_duckmotion_v7_pi_fast.onnx"
+    n_bytes = export_v7_student_onnx(student, onnx_out, extra_meta={"trained_iterations": str(max_iterations)})
+    print(f"[v7] Exported {onnx_out} ({n_bytes / 1024.0:.1f} KiB)", flush=True)
+
+    # Mandatory honest multi-seed split evaluation post-export (Locomotion vs Expressive)
+    from microduck_brain.benchmark.motion_audit import run_honest_motion_audit
+
+    audit = run_honest_motion_audit(
+        onnx_path=onnx_out,
+        bank_path=ho_v7,
+        seeds=[101, 202, 303],
+        max_clips=24,
+        proof_takes_dir=work_dir / "proof_takes",
+    )
+    audit_path = work_dir / "v7_honest_motion_audit.json"
+    audit_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"[v7 honest audit] loco_travel={audit['locomotion'].get('mean_travel_ratio')} "
+        f"swing_f1={audit['locomotion'].get('mean_swing_phase_f1')} gate={audit['honest_gate_passed']}",
+        flush=True,
+    )
+
+    if hf_tok:
+        api = HfApi(token=hf_tok)
+        api.upload_file(
+            path_or_fileobj=str(onnx_out),
+            path_in_repo="v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx",
+            repo_id="SilentMrE/microduck-v4-checkpoints",
+            repo_type="model",
+            commit_message=f"Upload Universal DuckMotion v7_pi_fast ({max_iterations} iters)",
+        )
+        api.upload_file(
+            path_or_fileobj=str(audit_path),
+            path_in_repo="v7_pi_fast/v7_honest_motion_audit.json",
+            repo_id="SilentMrE/microduck-v4-checkpoints",
+            repo_type="model",
+            commit_message="Upload honest multi-seed audit for Universal DuckMotion v7_pi_fast",
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Universal DuckMotion v7 Colab GPU trainer & smoke verifier")
+    parser.add_argument("--smoke-test", action="store_true", help="Run fast local CPU contract & filter smoke test")
+    parser.add_argument("--iters", type=int, default=25000, help="PPO iterations on Colab GPU")
+    parser.add_argument("--distill-steps", type=int, default=6000, help="On-policy DAgger distillation steps")
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "output" / "v7_smoke", help="Smoke test output dir")
+    args = parser.parse_args(argv)
+    if args.smoke_test:
+        res = run_smoke_test(args.out_dir)
+        print(json.dumps(res, indent=2))
+        return 0
+    run_colab_training(max_iterations=args.iters, distill_steps=args.distill_steps)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

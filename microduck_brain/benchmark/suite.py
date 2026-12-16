@@ -426,12 +426,64 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--seeds", type=int, default=5, help="Number of deterministic seeds per test condition")
     parser.add_argument("--steps", type=int, default=120, help="50 Hz steps per velocity trial")
     parser.add_argument("--onnx", type=Path, default=None, help="Optional extra ONNX policy to compare")
+    parser.add_argument("--bank", type=Path, default=None, help="Optional motion bank .npz for --motion-audit")
+    parser.add_argument("--backlash-deg", type=float, default=1.0, help="Gear backlash (deg) for --motion-audit")
+    parser.add_argument("--push-mps", type=float, default=0.15, help="Mid-clip impulse push (m/s) for --motion-audit")
+    parser.add_argument("--strict-gate", action="store_true", help="Exit with code 2 when --motion-audit fails honest gate")
     parser.add_argument("--no-dr", action="store_true", help="Skip 8-condition domain-randomization sweep")
+    parser.add_argument("--motion-audit", action="store_true", help="Run honest multi-seed gear-play Universal DuckMotion audit")
+    parser.add_argument("--motion-clips", type=int, default=10, help="Number of clips (stratified loco/expr) in --motion-audit")
+    parser.add_argument("--max-frames", type=int, default=200, help="Max 50 Hz frames per clip in --motion-audit")
+    parser.add_argument("--proof-takes-dir", type=Path, default=None, help="Directory to save per-seed proof-take JSON logs")
     parser.add_argument("--output-json", type=Path, default=ROOT / "output" / "microduck_bench_report.json")
     parser.add_argument("--format", choices=["markdown", "latex", "json"], default="markdown")
     args = parser.parse_args(argv)
 
+    if args.onnx is not None and not args.onnx.is_file():
+        raise FileNotFoundError(f"Requested --onnx policy does not exist: {args.onnx}")
+    if args.bank is not None and not args.bank.is_file():
+        raise FileNotFoundError(f"Requested --bank motion bank does not exist: {args.bank}")
+
     seed_list = list(range(max(1, args.seeds)))
+    if args.motion_audit:
+        from microduck_brain.benchmark.motion_audit import (
+            format_motion_audit_latex,
+            format_motion_audit_markdown,
+            run_honest_motion_audit,
+        )
+        from microduck_brain.universal_duckmotion_player import (
+            DEFAULT_HELD_OUT_5K_BANK,
+            DEFAULT_UNIVERSAL_V4_PI_ONNX,
+        )
+
+        audit = run_honest_motion_audit(
+            onnx_path=args.onnx if args.onnx is not None else DEFAULT_UNIVERSAL_V4_PI_ONNX,
+            bank_path=args.bank if args.bank is not None else DEFAULT_HELD_OUT_5K_BANK,
+            seeds=seed_list,
+            max_clips=args.motion_clips,
+            max_frames_per_clip=args.max_frames,
+            backlash_deg=args.backlash_deg,
+            push_mps=args.push_mps,
+            proof_takes_dir=args.proof_takes_dir,
+        )
+        args.output_json.parent.mkdir(parents=True, exist_ok=True)
+        args.output_json.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
+        if args.format == "markdown":
+            print(format_motion_audit_markdown(audit))
+        elif args.format == "latex":
+            print(format_motion_audit_latex(audit))
+        else:
+            print(json.dumps({
+                "onnx_path": audit["onnx_path"],
+                "seeds": audit["seeds"],
+                "locomotion": audit["locomotion"],
+                "expressive": audit["expressive"],
+                "running_in_place_detected": audit["running_in_place_detected"],
+                "honest_gate_passed": audit["honest_gate_passed"],
+            }, indent=2))
+        if args.strict_gate and not audit["honest_gate_passed"]:
+            return 2
+        return 0
     reports: list[dict[str, Any]] = []
 
     vel_onnx = MOUTH_V1_SUITE_PATHS["velocity"]

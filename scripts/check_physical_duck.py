@@ -15,6 +15,7 @@ from typing import Any, Dict
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from microduck_brain.pollen_bridge import PollenRobotdClient, PollenTofClient
+from microduck_brain.rk3566_support import PollenJsonRpcClient, PollenRobotdContract, RK3566HardwareProfile
 
 
 def run_checks(
@@ -169,13 +170,49 @@ def run_checks(
     return all_passed
 
 
+def run_rk3566_contract_check(
+    robot_endpoint: str,
+    *,
+    dry_run: bool = False,
+) -> bool:
+    """Verify official Pollen RK3566 `robotd` JSON-RPC contract & safety flags."""
+    prof = RK3566HardwareProfile()
+    print(f"[RK3566] Profile: {prof.soc} | NPU={prof.npu_tops_int8} TOPS INT8 | RT Core={prof.rt_core_id}")
+    if dry_run:
+        mock_status = {"battery_volts": 7.45, "safety": {"fallen": False, "limp": False}, "joint_positions": [0.0] * 15}
+        client = PollenJsonRpcClient(robot_endpoint, transport=lambda req: {"jsonrpc": "2.0", "id": req["id"], "result": mock_status if req["method"] == "robot.status" else {"ok": True}})
+        st = client.status()
+        client.stop()
+        print(f"[RK3566] Contract dry-run PASS (battery={st['battery_volts']}V, dof={len(st['joint_positions'])})")
+        return True
+    try:
+        client = PollenJsonRpcClient(robot_endpoint)
+        st = client.status()
+        ok, errs = PollenRobotdContract.validate_status_payload(st)
+        if not ok:
+            print(f"[RK3566] FAIL status validation: {errs}")
+            return False
+        client.stop()
+        print(f"[RK3566] Live contract PASS (battery={st['battery_volts']}V)")
+        return True
+    except Exception as exc:
+        print(f"[RK3566] FAIL connecting to {robot_endpoint}: {exc}")
+        return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Microduck hardware pre-flight check")
     parser.add_argument("--endpoint", "--socket", default="/run/robotd.sock", help="robotd socket or host:port")
     parser.add_argument("--tof-endpoint", "--tof-socket", default="/run/tofd/tof.sock", help="tofd socket or host:port")
+    parser.add_argument("--target", choices=("cm4", "cm5", "rk3566"), default="cm4", help="Target hardware platform")
     parser.add_argument("--dry-run", action="store_true", help="Simulate check for CI or offline testing")
     parser.add_argument("--no-actuate", action="store_true", help="Skip physical motion checks")
     args = parser.parse_args()
+
+    if args.target == "rk3566":
+        ok_rk = run_rk3566_contract_check(args.endpoint, dry_run=args.dry_run)
+        if not ok_rk:
+            sys.exit(1)
 
     success = run_checks(
         robot_endpoint=args.endpoint,
