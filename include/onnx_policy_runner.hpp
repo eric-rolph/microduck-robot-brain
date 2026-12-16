@@ -19,9 +19,17 @@
 
 namespace microduck {
 
+// Canonical Pollen Dec 2026 mouth-v1 15-DOF neutral standing joint angles (rad)
+inline constexpr std::array<float, 15> MOUTH_V1_DEFAULT_QPOS = {
+    0.000f, -0.087f, -0.458f, -0.005f, 0.453f,
+    0.349f,  0.349f,  0.000f,  0.000f, 0.000f,
+    0.000f,  0.087f,  0.458f,  0.005f, -0.453f,
+};
+
 struct HardwareCalibrationData {
     float imu_roll_bias_rad{0.0f};
     float imu_pitch_bias_rad{0.0f};
+    std::array<float, 3> imu_gyro_bias_rad_s{0.0f, 0.0f, 0.0f};
     std::array<float, 15> joint_zero_offsets_rad{};
     float brownout_cutoff_v{6.5f};
 
@@ -55,29 +63,37 @@ struct HardwareCalibrationData {
         parse_scalar_after_key(text, "imu_pitch_bias_rad", imu_pitch_bias_rad);
         parse_scalar_after_key(text, "brownout_cutoff_v", brownout_cutoff_v);
 
-        const std::string arr_key = "\"joint_zero_offsets_rad\"";
-        const size_t kpos = text.find(arr_key);
-        if (kpos != std::string::npos) {
+        auto parse_array = [&](const std::string& key, float* dst, size_t max_n) {
+            const std::string arr_key = "\"" + key + "\"";
+            const size_t kpos = text.find(arr_key);
+            if (kpos == std::string::npos) return;
             const size_t lb = text.find('[', kpos + arr_key.size());
             const size_t rb = (lb != std::string::npos) ? text.find(']', lb + 1) : std::string::npos;
-            if (lb != std::string::npos && rb != std::string::npos && rb > lb) {
-                const char* cur = text.c_str() + lb + 1;
-                const char* end = text.c_str() + rb;
-                size_t idx = 0;
-                while (cur < end && idx < joint_zero_offsets_rad.size()) {
-                    while (cur < end && (std::isspace(static_cast<unsigned char>(*cur)) || *cur == ',')) {
-                        ++cur;
-                    }
-                    if (cur >= end) break;
-                    char* next = nullptr;
-                    const float val = std::strtof(cur, &next);
-                    if (next == cur) break;
-                    joint_zero_offsets_rad[idx++] = val;
-                    cur = next;
+            if (lb == std::string::npos || rb == std::string::npos || rb <= lb) return;
+            const char* cur = text.c_str() + lb + 1;
+            const char* end = text.c_str() + rb;
+            size_t idx = 0;
+            while (cur < end && idx < max_n) {
+                while (cur < end && (std::isspace(static_cast<unsigned char>(*cur)) || *cur == ',')) {
+                    ++cur;
                 }
+                if (cur >= end) break;
+                char* next = nullptr;
+                const float val = std::strtof(cur, &next);
+                if (next == cur) break;
+                dst[idx++] = val;
+                cur = next;
             }
-        }
+        };
+        parse_array("joint_zero_offsets_rad", joint_zero_offsets_rad.data(), joint_zero_offsets_rad.size());
+        parse_array("imu_gyro_bias_rad_s", imu_gyro_bias_rad_s.data(), imu_gyro_bias_rad_s.size());
         return true;
+    }
+
+    void apply_gyro_bias(float gyro[3]) const {
+        gyro[0] -= imu_gyro_bias_rad_s[0];
+        gyro[1] -= imu_gyro_bias_rad_s[1];
+        gyro[2] -= imu_gyro_bias_rad_s[2];
     }
 
     void apply_imu_bias(float grav[3]) const {

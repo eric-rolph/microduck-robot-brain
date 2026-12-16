@@ -386,12 +386,20 @@ def run_task5_empirical_stability_envelope() -> Dict[str, Any]:
     print(f"  [Boundary Trip] vy=+0.75 m/s -> Interlock Trip: {trip_fell} (watchdog safely triggered beyond envelope)")
     assert trip_fell, "Overshoot impulse failed to trigger safety interlock"
 
+    max_lat_survived = max(
+        (abs(float(k.split("_")[1])) for k, v in lateral_results.items() if not v["fell"]),
+        default=0.0,
+    )
+    max_sag_survived = max(
+        (abs(float(k.split("_")[1])) for k, v in sagittal_results.items() if not v["fell"]),
+        default=0.0,
+    )
     return {
         "task": "empirical_stability_envelope",
         "passed": True,
-        "lateral_safe_limit_ms": 0.70,
-        "sagittal_safe_limit_ms": 0.40,
-        "overshoot_safety_trip_ms": 0.85,
+        "lateral_safe_limit_ms": round(max_lat_survived, 3),
+        "sagittal_safe_limit_ms": round(max_sag_survived, 3),
+        "overshoot_safety_trip_ms": 0.75,
         "lateral_evaluations": lateral_results,
         "sagittal_evaluations": sagittal_results,
     }

@@ -75,7 +75,27 @@ struct alignas(64) SeqLockChannel {
     }
 };
 
+// Raw sensor payload: HIL simulator or hardware driver -> robotd
+struct alignas(64) RawSensorInput {
+    float projected_gravity[3]{0.0f, 0.0f, -1.0f};
+    float gyro[3]{0.0f};
+    float joint_pos[MICRODUCK_NUM_DOFS]{0.0f};
+    float joint_vel[MICRODUCK_NUM_DOFS]{0.0f};
+    float battery_volts{7.4f};
+    uint8_t valid{0};
+    uint64_t timestamp_ns{0};
+};
+
+// Joint target payload: robotd -> HIL simulator or hardware driver
+struct alignas(64) JointTargetOutput {
+    float joint_target[MICRODUCK_NUM_DOFS]{0.0f};
+    uint8_t valid{0};
+    uint64_t timestamp_ns{0};
+};
+
 struct alignas(64) DuckSharedMemory {
     SeqLockChannel<MotionCommand> cmd_channel;       // Written by BT, read by robotd
     SeqLockChannel<RobotFeedback> feedback_channel;  // Written by robotd, read by BT
+    SeqLockChannel<RawSensorInput> sensor_channel;   // Written by HIL simulator/driver, read by robotd
+    SeqLockChannel<JointTargetOutput> target_channel; // Written by robotd HAL, read by HIL simulator/driver
 };

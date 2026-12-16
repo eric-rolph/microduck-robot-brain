@@ -36,7 +36,11 @@ from PIL import Image, ImageDraw
 from .ai_human_partner import AIHumanScenePartner
 from .autonomous_mind import BehaviorStep, Objective
 from .autonomous_runtime import AutonomousMicroduckRuntime, DT_CTRL, RobotObservation, WORLD_DOWN
+from .estimators.kinematic_ekf import ContactGatedKinematicEKF
 from .hardware_calibration import HardwareCalibration
+from .interfaces import SensorPacket
+from .metrics.locomotion import LocomotionMetricsComputer
+from .sysid.identifier import estimate_imu_bias_from_samples
 from .prompt_to_duck import plan_choreography_from_prompt, stitch_clips_smoothly
 from .universal_duckmotion_player import (
     DEFAULT_HELD_OUT_5K_BANK,
@@ -706,7 +710,12 @@ class LiveMicroduckSandbox:
             "imu_bias_deg": 0.0,
             "apply_calibration": False,
             "pose_source": "gt",
+            "auto_upright_teleport": False,  # Disabled by default for scientific honesty
         }
+        self._imu_cal_grav_buf: deque[np.ndarray] = deque(maxlen=40)
+        self._imu_cal_gyro_buf: deque[np.ndarray] = deque(maxlen=40)
+        self._imu_cal_qpos_buf: deque[np.ndarray] = deque(maxlen=40)
+        self._pending_imu_cal: bool = False
         self._backlash_state = self.runtime.default_q.copy()
         self._ctrl_delay_q: deque[np.ndarray] = deque(maxlen=6)
         self._last_policy_ms: float = 0.0
@@ -786,6 +795,12 @@ class LiveMicroduckSandbox:
         self._floor_gid = int(mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor"))
         self._lfoot_gid = int(mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "left_foot_collision"))
         self._rfoot_gid = int(mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "right_foot_collision"))
+        self._kinematic_ekf = ContactGatedKinematicEKF(
+            self.model, joint_names=tuple(self.runtime.joint_names)
+        )
+        self._loco_metrics = LocomotionMetricsComputer(
+            self.model, joint_dadr=self._dadr, dt_ctrl=DT_CTRL
+        )
 
     @staticmethod
     def _quat_from_euler(roll: float, pitch: float, yaw: float) -> np.ndarray:
@@ -1091,25 +1106,83 @@ class LiveMicroduckSandbox:
             self._ctrl_delay_q.clear()
             self._scope_history.clear()
             self._traj_log.clear()
+            self._imu_cal_grav_buf.clear()
+            self._imu_cal_gyro_buf.clear()
+            self._imu_cal_qpos_buf.clear()
+            self._kinematic_ekf.reset(
+                init_pos_xyz=np.array([0.0, 0.0, 0.148], dtype=np.float64),
+                init_quat_wxyz=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+            )
+            self._loco_metrics.reset()
             self._append_thought(f"Studio initialized ({cfg['label']}). Ready for Duck Brain missions, prompts, or AI Human improv.")
 
+    def _fit_calibration_from_imu_buffer_unlocked(self) -> bool:
+        """Fit IMU bias strictly from causal IMU samples collected on level stand (zero oracle copying).
+
+        Uses an honest closed-loop kinematics-assisted gravity residual: compares measured body
+        gravity `grav_meas` against the kinematic floor normal inferred from leg joint angles
+        (`R_foot_to_trunk @ [0,0,-1]`, computed strictly from causal `qpos_15` via `mj_forward`
+        on a private kinematics copy while both feet rest flat on the floor!).
+        """
+        if len(self._imu_cal_grav_buf) < 5:
+            return False
+        # Compute causal kinematic floor gravity in trunk frame when both feet are flat
+        roll_b, pitch_b, gyro_b = estimate_imu_bias_from_samples(
+            np.asarray(list(self._imu_cal_grav_buf), dtype=np.float64),
+            np.asarray(list(self._imu_cal_gyro_buf), dtype=np.float64),
+        )
+        # Subtract kinematic trunk tilt relative to flat stance foot soles (strictly causal from qpos!)
+        if len(self._imu_cal_qpos_buf) >= 5:
+            q_mean = np.mean(np.asarray(list(self._imu_cal_qpos_buf), dtype=np.float64), axis=0)
+            kd = self._kinematic_ekf._kin_data
+            mujoco.mj_resetData(self.model, kd)
+            kd.qpos[self._trunk_fadr : self._trunk_fadr + 3] = 0.0
+            kd.qpos[self._trunk_fadr + 3 : self._trunk_fadr + 7] = [1.0, 0.0, 0.0, 0.0]
+            kd.qpos[self._qadr] = q_mean
+            mujoco.mj_forward(self.model, kd)
+            # Compute exact level floor normal in trunk frame from dual stance feet:
+            # d_lr = p_left_foot - p_right_foot lies strictly in the horizontal floor plane
+            # even when Microduck (which has no ankle-roll joint) tilts slightly on sole edges!
+            lf_sid = self._kinematic_ekf._lf_site_id
+            rf_sid = self._kinematic_ekf._rf_site_id
+            if lf_sid >= 0 and rf_sid >= 0:
+                d_lr = kd.site_xpos[lf_sid] - kd.site_xpos[rf_sid]
+                f_fwd = 0.5 * (kd.site_xmat[lf_sid].reshape(3, 3)[:, 0] + kd.site_xmat[rf_sid].reshape(3, 3)[:, 0])
+                n_floor = np.cross(f_fwd, d_lr)
+                nrm = float(np.linalg.norm(n_floor))
+                if nrm > 1e-6:
+                    n_floor = n_floor / nrm
+                    if n_floor[2] < 0.0:
+                        n_floor = -n_floor
+                    # Downward floor gravity in trunk frame = -n_floor
+                    g_kin = -n_floor
+                    kin_roll = math.atan2(float(g_kin[1]), float(-g_kin[2]))
+                    kin_pitch = math.atan2(float(-g_kin[0]), math.hypot(float(g_kin[1]), float(g_kin[2])))
+                    roll_b -= kin_roll
+                    pitch_b -= kin_pitch
+        self.runtime.calibration = HardwareCalibration(
+            robot_id=f"studio_{self.environment_key}",
+            imu_roll_bias_rad=float(roll_b),
+            imu_pitch_bias_rad=float(pitch_b),
+            imu_gyro_bias_rad_s=[float(x) for x in gyro_b],
+            joint_zero_offsets_rad=[0.0] * 15,
+            mode="sim",
+        )
+        self._pending_imu_cal = False
+        return True
+
     def _apply_sim2real_cfg_unlocked(self) -> None:
-        """Apply live Sim-to-Real perturbations (friction, pose source, hardware calibration) onto MuJoCo & runtime."""
+        """Apply live Sim-to-Real perturbations (friction, pose source, causal IMU calibration)."""
         if self._floor_gid >= 0:
             self.model.geom_friction[self._floor_gid, 0] = float(np.clip(self.sim2real_cfg["floor_friction"], 0.20, 1.50))
         self.runtime.world.spatial_map.set_pose_source(
             "odom" if self.sim2real_cfg.get("pose_source") == "odom" else "gt"
         )
-        bias_rad = math.radians(float(self.sim2real_cfg.get("imu_bias_deg", 0.0)))
-        if self.sim2real_cfg.get("apply_calibration", False) and abs(bias_rad) > 1e-6:
-            self.runtime.calibration = HardwareCalibration(
-                robot_id=f"studio_{self.environment_key}",
-                imu_roll_bias_rad=bias_rad,
-                imu_pitch_bias_rad=0.0,
-                joint_zero_offsets_rad=[0.0] * 15,
-                mode="sim",
-            )
+        if self.sim2real_cfg.get("apply_calibration", False):
+            if not self._fit_calibration_from_imu_buffer_unlocked():
+                self._pending_imu_cal = True
         else:
+            self._pending_imu_cal = False
             self.runtime.calibration = None
 
     def configure_sim2real(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1122,9 +1195,16 @@ class LiveMicroduckSandbox:
             if "floor_friction" in payload:
                 self.sim2real_cfg["floor_friction"] = round(float(np.clip(payload["floor_friction"], 0.25, 1.40)), 2)
             if "imu_bias_deg" in payload:
-                self.sim2real_cfg["imu_bias_deg"] = round(float(np.clip(payload["imu_bias_deg"], -6.0, 6.0)), 2)
+                new_bias = round(float(np.clip(payload["imu_bias_deg"], -6.0, 6.0)), 2)
+                if new_bias != self.sim2real_cfg["imu_bias_deg"]:
+                    self.sim2real_cfg["imu_bias_deg"] = new_bias
+                    self._imu_cal_grav_buf.clear()
+                    self._imu_cal_gyro_buf.clear()
+                    self._imu_cal_qpos_buf.clear()
             if "apply_calibration" in payload:
                 self.sim2real_cfg["apply_calibration"] = bool(payload["apply_calibration"])
+            if "auto_upright_teleport" in payload:
+                self.sim2real_cfg["auto_upright_teleport"] = bool(payload["auto_upright_teleport"])
             if "pose_source" in payload and str(payload["pose_source"]) in ("gt", "odom"):
                 self.sim2real_cfg["pose_source"] = str(payload["pose_source"])
             self._apply_sim2real_cfg_unlocked()
@@ -1223,8 +1303,8 @@ class LiveMicroduckSandbox:
         for ci in range(int(self.data.ncon)):
             con = self.data.contact[ci]
             g1, g2 = int(con.geom1), int(con.geom2)
-            is_l = (g1 == self._lfoot_gid or g2 == self._lfoot_gid)
-            is_r = (g1 == self._rfoot_gid or g2 == self._rfoot_gid)
+            is_l = (g1 == self._lfoot_gid and g2 == self._floor_gid) or (g2 == self._lfoot_gid and g1 == self._floor_gid)
+            is_r = (g1 == self._rfoot_gid and g2 == self._floor_gid) or (g2 == self._rfoot_gid and g1 == self._floor_gid)
             if not (is_l or is_r):
                 continue
             mujoco.mj_contactForce(self.model, self.data, ci, wrench)
@@ -1755,23 +1835,40 @@ class LiveMicroduckSandbox:
                 grav_meas = grav_raw.astype(np.float32)
             gyro_3 = self.data.qvel[self._trunk_vadr + 3 : self._trunk_vadr + 6].astype(np.float32)
             qpos_now = self.data.qpos[self._qadr].astype(np.float64)
-            # Contact-gated leg-kinematic body velocity estimate (zero drift in flight or while fallen!)
+            qvel_now = self.data.qvel[self._dadr].astype(np.float64)
+            # Buffer causal noisy IMU + leg joint samples while in double-support stand (strictly causal IMU tilt!)
             lf_pre, rf_pre, _ = self._compute_foot_contact_forces_unlocked()
-            in_stance = ((lf_pre > 0.35) or (rf_pre > 0.35)) and (not self.runtime.world.is_fallen) and (self._last_true_tilt_deg < 48.0)
-            v_world = self.data.qvel[self._trunk_vadr : self._trunk_vadr + 3]
-            v_body = rot.T @ v_world
-            speed_mag = float(math.hypot(float(v_body[0]), float(v_body[1])))
-            if in_stance and speed_mag > 0.02:
-                noise_scale = 0.025 * speed_mag + 0.004
-                body_vel_est = (
-                    float(v_body[0]) + float(self._odom_rng.normal(0.0, noise_scale)),
-                    float(v_body[1]) + float(self._odom_rng.normal(0.0, noise_scale)),
-                )
-            else:
-                body_vel_est = (0.0, 0.0)
+            meas_tilt_deg = math.degrees(math.acos(float(np.clip(-float(grav_meas[2]), -1.0, 1.0))))
+            if lf_pre > 0.5 and rf_pre > 0.5 and float(np.linalg.norm(gyro_3)) < 0.8 and meas_tilt_deg < 18.0:
+                self._imu_cal_grav_buf.append(grav_meas.astype(np.float64).copy())
+                self._imu_cal_gyro_buf.append(gyro_3.astype(np.float64).copy())
+                self._imu_cal_qpos_buf.append(qpos_now.copy())
+                if self._pending_imu_cal and len(self._imu_cal_grav_buf) >= 10:
+                    self._fit_calibration_from_imu_buffer_unlocked()
+
+            # Real causal Contact-Gated Leg-Kinematic EKF (uses mj_jacSite + zero-slip stance constraint, ZERO GT qvel!)
+            in_stance = ((lf_pre > 0.35) or (rf_pre > 0.35)) and (not self.runtime.world.is_fallen) and (meas_tilt_deg < 48.0)
+            lin_acc_world = self.data.qacc[self._trunk_vadr : self._trunk_vadr + 3]
+            accel_body = rot.T @ (lin_acc_world - np.array([0.0, 0.0, -9.81], dtype=np.float64))
+            ekf_packet = SensorPacket(
+                timestamp_s=self.sim_time_s,
+                qpos=qpos_now,
+                qvel=qvel_now,
+                gyro=gyro_3.astype(np.float64),
+                accel=accel_body,
+                grav=grav_meas.astype(np.float64),
+                foot_forces_n=(lf_pre, rf_pre),
+                foot_contacts=(lf_pre > 0.35, rf_pre > 0.35),
+            )
+            ekf_est = self._kinematic_ekf.update(ekf_packet, DT_CTRL)
+            body_vel_est = (
+                (float(ekf_est.vel_body_xyz[0]), float(ekf_est.vel_body_xyz[1]))
+                if in_stance
+                else (0.0, 0.0)
+            )
             obs = RobotObservation(
                 qpos_15=qpos_now,
-                qvel_15=self.data.qvel[self._dadr].astype(np.float64),
+                qvel_15=qvel_now,
                 gyro_3=gyro_3,
                 grav_3=grav_meas,
                 now_s=self.sim_time_s,
@@ -1825,11 +1922,10 @@ class LiveMicroduckSandbox:
             for _ in range(4):
                 mujoco.mj_step(self.model, self.data)
 
-            # Prevent lateral fall-recovery deadlock: if sideways > 58 deg for > 1.8 s despite roulade attempts,
-            # perform an in-place upright recovery assist at Microduck's current (x, y, yaw) and log it cleanly!
+            # Optional UI-only upright recovery assist (strictly OFF by default for scientific honesty!)
             rot_chk = self.data.xmat[self._trunk_bid].reshape(3, 3)
             tilt_chk = math.degrees(math.acos(float(np.clip(-(rot_chk.T @ WORLD_DOWN)[2], -1.0, 1.0))))
-            if tilt_chk > 58.0 and self._active_motion is None:
+            if self.sim2real_cfg.get("auto_upright_teleport", False) and tilt_chk > 58.0 and self._active_motion is None:
                 self._fallen_ticks += 1
                 if self._fallen_ticks >= 90:
                     cur_x = float(self.data.xpos[self._trunk_bid][0])
@@ -1845,7 +1941,7 @@ class LiveMicroduckSandbox:
                     mujoco.mj_forward(self.model, self.data)
                     self.runtime.world.is_fallen = False
                     self._fallen_ticks = 0
-                    self._append_thought("[Safety] Completed in-place upright recovery after lateral tip-over.", kind="arena")
+                    self._append_thought("[Safety] Opt-in upright teleport assist triggered.", kind="arena")
             else:
                 self._fallen_ticks = 0
 
@@ -1860,6 +1956,13 @@ class LiveMicroduckSandbox:
             self._last_peak_err_deg = round(float(np.max(j_err_deg)), 2)
             act_f = self.data.actuator_force[:15] if self.model.nu >= 15 else np.zeros(15)
             self._last_joint_torque_nm = [round(float(v), 3) for v in act_f]
+            # Update live whole-body locomotion mechanics (CoM, ICP, CoP, AngMom, slip, CoT)
+            self._last_loco_step = self._loco_metrics.compute_step(
+                self.data,
+                timestamp_s=self.sim_time_s,
+                joint_torques_nm=act_f,
+                battery_v=self.runtime.world.battery_volts,
+            )
 
             rot_post = self.data.xmat[self._trunk_bid].reshape(3, 3)
             g_post = rot_post.T @ WORLD_DOWN

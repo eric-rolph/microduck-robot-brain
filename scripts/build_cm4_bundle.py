@@ -31,6 +31,7 @@ CORE_FILES: tuple[str, ...] = (
     "CMakeLists.txt",
     "include/duck_shm.hpp",
     "include/shm_client.hpp",
+    "include/hardware_transport.hpp",
     "include/onnx_policy_runner.hpp",
     "src/robotd_main.cpp",
     "src/bt_bridge_node.cpp",

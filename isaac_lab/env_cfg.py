@@ -1,5 +1,5 @@
 """
-Isaac Lab environment configuration for Microduck quadruped locomotion.
+Isaac Lab environment configuration for Microduck bipedal locomotion.
 Sets up ManagerBasedRLEnvCfg with base CoM randomization,
 neck impulse disturbance wrenches, and attitude velocity command sampling.
 """
@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import torch
 from dataclasses import MISSING
+from typing import Any
 
 try:
     from isaaclab.assets import Articulation, ArticulationCfg

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 import mujoco
 import numpy as np
 
@@ -231,8 +231,10 @@ class MicroduckMuJoCoEnv:
         ).astype(np.float32)
         return obs
 
-    def reset(self, randomize_noise: float = 0.01) -> np.ndarray:
-        """Reset environment to standing keyframe pose."""
+    def reset(self, randomize_noise: float = 0.01, seed: Optional[int] = None) -> np.ndarray:
+        """Reset environment to standing keyframe pose (deterministically seeded when `seed` is set)."""
+        if seed is not None or not hasattr(self, "_rng"):
+            self._rng = np.random.default_rng(seed)
         mujoco.mj_resetData(self.model, self.data)
 
         # Apply STAND2 keyframe if present
@@ -249,7 +251,7 @@ class MicroduckMuJoCoEnv:
             self.data.ctrl[:] = DEFAULT_POSE[: self.model.nu]
 
         if randomize_noise > 0.0:
-            noise = np.random.uniform(
+            noise = self._rng.uniform(
                 -randomize_noise, randomize_noise, size=len(self.backlash_mgr.servo_qpos_adr)
             )
             for i, adr in enumerate(self.backlash_mgr.servo_qpos_adr):

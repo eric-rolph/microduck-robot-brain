@@ -22,8 +22,17 @@ dependencies = [
 [project.optional-dependencies]
 sim = [
     "mujoco>=3.0.0",
+    "gymnasium>=1.0.0",
     "onnx>=1.15.0",
     "torch>=2.0.0",
+]
+research = [
+    "mujoco>=3.0.0",
+    "gymnasium>=1.0.0",
+    "onnx>=1.15.0",
+    "torch>=2.0.0",
+    "h5py>=3.10.0",
+    "pyarrow>=15.0.0",
 ]
 vision = [
     "supervision>=0.25.0",
@@ -31,6 +40,9 @@ vision = [
 ]
 dev = [
     "mujoco>=3.0.0",
+    "gymnasium>=1.0.0",
+    "h5py>=3.10.0",
+    "pyarrow>=15.0.0",
     "onnx>=1.15.0",
     "torch>=2.0.0",
     "pytest>=7.0.0",
@@ -44,6 +56,7 @@ dev = [
 microduck-run = "microduck_brain.cli:run_physical"
 microduck-sim = "microduck_brain.cli:run_sim"
 microduck-eval = "microduck_brain.cli:run_eval"
+microduck-bench = "microduck_brain.benchmark.suite:main"
 microduck-check = "microduck_brain.cli:check_duck"
 microduck-calibrate = "microduck_brain.hardware_calibration:main"
 microduck-sandbox = "scripts.run_live_sandbox:main"
@@ -63,7 +76,16 @@ microduck-soccer-goal = "microduck_brain.inspect_robots_adapter:make_microduck_s
 include = ["microduck_brain*", "scripts*"]
 
 [tool.setuptools.package-data]
-"microduck_brain.sim.mjcf" = ["*.xml", "assets/*.stl", "assets/*.part"]
+"microduck_brain.sim.mjcf" = [
+    "*.xml",
+    "assets/*.stl",
+    "assets/*.obj",
+    "assets/*.part",
+    "v2026_12/*.xml",
+    "v2026_12/assets/*.stl",
+    "v2026_12/assets/*.obj",
+    "v2026_12/assets/*.part",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

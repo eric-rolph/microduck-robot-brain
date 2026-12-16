@@ -167,7 +167,23 @@ For the lightweight stdlib-only telemetry cockpit (works on Raspberry Pi CM4 wit
 microduck-run --dry-run --interactive --dashboard
 ```
 
-### 4. Evaluate Custom Clips with `microduck-video2duck`
+### 4. Research Platform API, Gymnasium Envs & `microduck-bench`
+
+For reproducible legged locomotion experiments, state estimation, imitation learning, and system identification (see [docs/research_lab_guide.md](docs/research_lab_guide.md)):
+
+```bash
+pip install -e ".[research]"
+
+# Multi-seed controller benchmark (Markdown / LaTeX / JSON, true 8-direction push envelope + DR sweep)
+microduck-bench --seeds 5 --steps 120 --format markdown
+
+# End-to-end Imitation Learning: collect demos -> export HDF5 & LeRobot v2 Parquet -> train BC -> 50 Hz eval
+python examples/train_bc_from_demos.py --demos 12 --steps 120 --epochs 60
+```
+
+Includes four verified `gymnasium.Env` tasks (`MicroduckVelocity-v0`, `MicroduckPushRecovery-v0`, `MicroduckMotionTrack-v0`, `MicroduckSoccer-v0`) on the canonical 15-DOF/14-DOF implicit BAM M6 `MicroduckPlant`, typed `LowLevelController` / `StateEstimator` protocols (`OnnxPolicyController`, analytical `CapturePointBalanceController`, causal `ContactGatedKinematicEKF`), whole-body CoM/ZMP/ICP/Angular-Momentum/CoT telemetry (`LocomotionMetricsComputer`), and live 50 Hz excitation-trajectory `SystemIdentifier`.
+
+### 5. Evaluate Custom Clips with `microduck-video2duck`
 
 Run any retargeted `.npz`, unseen `.bvh`, or raw human `.mp4` video zero-shot on Universal DuckMotion and generate a self-contained HTML + JSON report:
 
@@ -184,7 +200,7 @@ microduck-video2duck path/to/motion.bvh --output-dir runs/bvh_eval
 microduck-video2duck path/to/dance.mp4 --output-dir runs/video_eval  # requires opencv-python + mediapipe
 ```
 
-### 5. Build & Benchmark the C++20 Real-Time Daemon
+### 6. Build & Benchmark the C++20 Real-Time Daemon
 
 `src/robotd_main.cpp` and `include/onnx_policy_runner.hpp` execute 15-DOF `mouth-v1` ONNX policies with zero heap allocations inside the 50 Hz loop, applying hardware calibration trims, a 250 ms IPC watchdog, `25°` balance arrest, and XL330 slew clamping:
 
@@ -238,9 +254,17 @@ For manual kernel tuning (`isolcpus=3 nohz_full=3 rcu_nocbs=3`), `cyclictest` ve
 ```text
 microduck-robot-brain/
 ├── CMakeLists.txt                   # C++20 build config for robotd and bt_bridge
-├── include/                         # 15-DOF SeqLock shared memory & C++20 OnnxPolicyRunner
-├── src/                             # 50 Hz C++20 robotd daemon (--onnx, --calib, --benchmark)
+├── include/                         # 15-DOF SeqLock SHM, HardwareTransport HAL & OnnxPolicyRunner
+├── src/                             # 50 Hz C++20 robotd daemon (--onnx, --calib, --transport, --benchmark)
 ├── microduck_brain/                 # Core Python package
+│   ├── interfaces.py                # Typed LowLevelController, StateEstimator & HighLevelPlanner Protocols
+│   ├── envs/                        # Verified Gymnasium tasks (Velocity, PushRecovery, MotionTrack, Soccer)
+│   ├── controllers/                 # Drop-in OnnxPolicyController, TorchPolicyController & CapturePointBalanceController
+│   ├── estimators/                  # Causal ContactGatedKinematicEKF (mj_jacSite + SO(3) attitude observer)
+│   ├── metrics/                     # Whole-body CoM, ZMP/CoP, ICP, Angular Momentum, CoT & foot slip
+│   ├── benchmark/                   # microduck-bench multi-seed suite, binary-search push envelope & LaTeX export
+│   ├── datasets/                    # EpisodeRecorder with robomimic HDF5 & LeRobot v2 Parquet exporters
+│   ├── sysid/                       # Live 50 Hz excitation-trajectory SystemIdentifier (IMU, battery, latency, Kp, backlash)
 │   ├── autonomous_mind.py           # Duck Brain v2 priority arbiter, clearance guard & retry
 │   ├── autonomous_runtime.py        # 50 Hz runtime, balance arrest, slew clamp & calibration
 │   ├── cognitive_memory.py          # Bayesian 2D occupancy map, A* planner & episodic memory
@@ -254,13 +278,14 @@ microduck-robot-brain/
 │   ├── video2duck_cli.py            # Turnkey CLI for .mp4 / .bvh / .npz zero-shot eval
 │   ├── vision/head_camera.py        # Pure-RGB YOLO11s ONNX detector & MuJoCo camera
 │   ├── dashboard.py                 # Zero-dependency SSE telemetry cockpit
-│   └── sim/                         # MuJoCo physics stack (v2026_12 mouth-v1 + BAM M6 + backlash)
+│   └── sim/                         # Canonical 15-DOF/14-DOF implicit BAM M6 plant (`plant.py`) + MJCF assets
+├── examples/                        # End-to-end HDF5/LeRobot v2 Behavior Cloning example
 ├── duckmotion_factory/              # Retargeting, BVH bank builder, Video-to-Duck & RL tasks
 ├── hf_release/                      # Hugging Face model card, publisher & Gradio app
 ├── hf_space_showcase/               # Live static Hugging Face Showcase Website
 ├── systemd/ & sysctl/               # Real-time Core 3 systemd units & kernel tuning
 ├── scripts/                         # Sandbox, CM4 bundler/deployer, Colab runners & evaluation
-└── tests/                           # 168+ pytest unit & integration tests
+└── tests/                           # 184+ pytest unit, physics, Gymnasium & SysID tests
 ```
 
 ## License

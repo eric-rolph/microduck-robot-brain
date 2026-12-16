@@ -70,6 +70,7 @@ class HardwareCalibration:
     joint_names: list[str] = field(default_factory=lambda: list(DEFAULT_JOINT_NAMES_15))
     imu_roll_bias_rad: float = 0.0
     imu_pitch_bias_rad: float = 0.0
+    imu_gyro_bias_rad_s: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     joint_zero_offsets_rad: list[float] = field(default_factory=lambda: [0.0] * 15)
     joint_backlash_deg: list[float] = field(default_factory=lambda: [0.0] * 15)
     battery_v_oc: float = 8.2
@@ -117,6 +118,7 @@ class HardwareCalibration:
             "joint_names": list(self.joint_names),
             "imu_roll_bias_rad": round(float(self.imu_roll_bias_rad), 6),
             "imu_pitch_bias_rad": round(float(self.imu_pitch_bias_rad), 6),
+            "imu_gyro_bias_rad_s": [round(float(x), 6) for x in self.imu_gyro_bias_rad_s],
             "joint_zero_offsets_rad": [round(float(x), 6) for x in self.joint_zero_offsets_rad],
             "joint_backlash_deg": [round(float(x), 4) for x in self.joint_backlash_deg],
             "battery_v_oc": round(float(self.battery_v_oc), 4),
@@ -136,6 +138,7 @@ class HardwareCalibration:
             joint_names=list(data.get("joint_names", DEFAULT_JOINT_NAMES_15[:dof])),
             imu_roll_bias_rad=float(data.get("imu_roll_bias_rad", 0.0)),
             imu_pitch_bias_rad=float(data.get("imu_pitch_bias_rad", 0.0)),
+            imu_gyro_bias_rad_s=[float(x) for x in data.get("imu_gyro_bias_rad_s", [0.0, 0.0, 0.0])],
             joint_zero_offsets_rad=[float(x) for x in data.get("joint_zero_offsets_rad", [0.0] * dof)],
             joint_backlash_deg=[float(x) for x in data.get("joint_backlash_deg", [0.0] * dof)],
             battery_v_oc=float(data.get("battery_v_oc", 8.2)),
@@ -355,13 +358,41 @@ def run_sim_calibration(
     seed: int = 42,
     injected_imu_bias_deg: tuple[float, float] = (1.15, -0.85),
     injected_backlash_deg: float = 1.0,
+    use_mujoco: bool = True,
 ) -> HardwareCalibration:
-    """Run full calibration pipeline against a realistic 15-DOF Microduck digital twin.
+    """Run full excitation-trajectory calibration against the canonical 15-DOF MuJoCo BAM M6 plant.
 
-    Simulates IMU mounting misalignment, XL330 horn tolerances, ±half-backlash gear play
-    on a bidirectional sine sweep, and 2S LiPo load-step voltage sag, then recovers every
-    parameter via the production estimators.
+    When `use_mujoco=True` (default) and MuJoCo is installed, executes real 50 Hz physical
+    excitation trajectories (stationary IMU sampling, step/PRBS load-step, bidirectional
+    triangle backlash sweep, and held-out multi-sine validation) on `MicroduckPlant` via
+    `SystemIdentifier` without ever reading ground-truth plant parameters.
     """
+    if use_mujoco:
+        try:
+            from microduck_brain.sim.plant import DomainRandomizationConfig, MicroduckPlant
+            from microduck_brain.sysid.identifier import SystemIdentifier
+
+            dr = DomainRandomizationConfig(
+                backlash_deg=float(injected_backlash_deg),
+                latency_ticks=1,
+                battery_v_oc=8.15,
+                battery_r_int=0.135,
+                imu_roll_bias_rad=math.radians(injected_imu_bias_deg[0]),
+                imu_pitch_bias_rad=math.radians(injected_imu_bias_deg[1]),
+                sensor_noise_scale=0.35,
+            )
+            plant = MicroduckPlant(robot_variant="mouth_v1", dr_config=dr, seed=seed)
+            try:
+                rep = SystemIdentifier().run_on_plant(plant, seed=seed)
+                cal = rep.calibration
+                cal.robot_id = robot_id
+                cal.mode = "sim_mujoco_sysid"
+                return cal
+            finally:
+                plant.close()
+        except ImportError:
+            pass
+
     rng = np.random.default_rng(seed)
     n_dof = 15
     nominal_q = np.zeros(n_dof, dtype=np.float64)
