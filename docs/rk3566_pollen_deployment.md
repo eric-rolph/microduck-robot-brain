@@ -33,8 +33,12 @@ python scripts/build_cm4_bundle.py --target rk3566 --output output/microduck_rk3
 
 # Deploy over SSH, build Cortex-A55 C++20 robotd, and verify golden vectors
 ./scripts/deploy_to_rk3566.sh duck@microduck.local
+# Windows PowerShell:
+# .\scripts\deploy_to_rk3566.ps1 -TargetHost duck@microduck.local
 ```
 
-## 3. Connect to Pollen `robotd` JSON-RPC
+## 3. Connect to Pollen `robotd` JSON-RPC & Pre-Arrival HIL Rehearsal
 
 `microduck_brain.rk3566_support.PollenRobotdContract` and `PollenJsonRpcClient` speak Pollen's native `robotd` JSON-RPC 2.0 protocol (`robot.health`, `robot.subscribe`, `robot.move` with `vx/vy/vyaw`, `robot.do`, `robot.stop`, `robot.sound`), validate `battery` / `safety.{fallen,limp}` / `14/15`-DOF `joint_positions` payloads, and support `/run/robotd.sock`, `host:port`, and `tcp://host:port` endpoints.
+
+Before hardware arrives, rehearse the full Day-1 pre-flight and live calibration flow against MuJoCo physics using `scripts/mock_pollen_robotd.py` and follow [docs/day1_bringup_checklist.md](day1_bringup_checklist.md).

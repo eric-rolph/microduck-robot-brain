@@ -1,17 +1,21 @@
 "use strict";
 
 /* Client-side 15-DOF Microduck 3D Browser Twin:
- * - Full 15-DOF forward kinematics (hip_yaw, hip_roll, hip_pitch, knee, ankle + 4-DOF neck/head + beak + body heading yaw)
+ * - Articulated 16-body, 15-DOF Pollen Microduck v2026_12 CAD meshes rendered in Three.js WebGL
+ *   (exact MuJoCo body_pos/body_quat/Z-hinge kinematics: hip_yaw, hip_roll, hip_pitch, knee, ankle,
+ *    neck_pitch, head_pitch, head_yaw, head_roll, mouth + body heading duckYaw), with Canvas 2D fallback
+ * - Two honest drive modes:
+ *     1. "Kinematic Replay (Held-Out Bank Trajectory)" — instant 25 Hz held-out trajectory playback
+ *     2. "Live WASM ONNX (v4_pi_fast · 521 KiB)" — genuine in-browser onnxruntime-web WASM inference
+ *        packing the exact 124-D observation vector into universal_duckmotion_v4_pi_fast.onnx
  * - Exact Pollen mouth-v1 XL330 URDF hard-stop clamps (head_roll +/-0.436 rad, neck_pitch [-1.05, +1.04] rad)
- * - Decoupled 25 Hz held-out trajectory clock & 30 Hz time-interpolated Pollen emotion clock with play/pause, scrubber, speed & camera presets
  * - 16-25 deg balance-attenuation/cutoff safety guard on emotion offsets when IMU drift is uncalibrated
  * - Distinct stylized 3D world props + client-side Wavefront .obj parser (per-o/g AABB + 0.34 m spawn-bubble protection)
  * - Square 8-connected A* occupancy map with seamless post-arrival anchoring (zero clip teleport)
- * - Truthful DOM-safe HUD labeling ("Kinematic Replay — Held-Out Bank Trajectory", zero innerHTML interpolation)
+ * - DOM-safe HUD labeling (zero innerHTML interpolation)
  */
 (function () {
   const canvas = document.getElementById("twin-3d");
-  const ctx = canvas.getContext("2d");
   const mapCanvas = document.getElementById("twin-map");
   const mctx = mapCanvas.getContext("2d");
   const hud = document.getElementById("twin-hud");
@@ -22,16 +26,19 @@
   const objDropzone = document.getElementById("obj-dropzone");
   const objFileInput = document.getElementById("obj-file-input");
   const objStatus = document.getElementById("obj-status");
+  const onnxModeBtn = document.getElementById("btn-onnx-mode");
 
+  // Orbit camera presets (Three.js Y-up space where duck +X is forward, -Z is left, +Y is up)
   const CAM_PRESETS = {
-    iso: { yaw: 0.72, pitch: 0.34, zoom: 1.0 },
-    front: { yaw: 1.57, pitch: 0.16, zoom: 1.12 },
-    side: { yaw: 0.0, pitch: 0.18, zoom: 1.08 },
-    top: { yaw: 0.72, pitch: 1.12, zoom: 0.92 },
+    iso: { yaw: 0.62, pitch: 0.32, dist: 0.78 },
+    front: { yaw: 0.0, pitch: 0.16, dist: 0.68 },
+    side: { yaw: 1.57, pitch: 0.18, dist: 0.74 },
+    top: { yaw: 0.62, pitch: 1.24, dist: 1.45 },
   };
 
   const state = {
     data: null,
+    cadManifest: null,
     activeWorld: "workshop",
     activeWorldLabel: "Workshop",
     activeTheme: { bg: "#10151F", grid: "#1E293B", accent: "#D97706" },
@@ -39,11 +46,12 @@
     clipTimeS: 0.0,
     playing: true,
     speed: 1.0,
+    driveMode: "kinematic", // "kinematic" | "onnx"
     activeEmotion: null,
     emoTimeS: 0.0,
     yaw: CAM_PRESETS.iso.yaw,
     pitch: CAM_PRESETS.iso.pitch,
-    zoom: CAM_PRESETS.iso.zoom,
+    dist: CAM_PRESETS.iso.dist,
     dragging: false,
     lastMouse: [0, 0],
     backlashDeg: 0.0,
@@ -51,29 +59,33 @@
     applyCalib: true,
     duckXY: [0.0, 0.0],
     duckYaw: 0.0,
-    navAnchorMode: false, // Prevents clip XY snap-back once user navigates with A*
+    navAnchorMode: false,
     path: [],
     obstacles: [],
     lastTime: performance.now(),
     viewW: 900,
-    viewH: 540,
+    viewH: 490,
+    rendererKind: "initializing", // "webgl" | "canvas2d"
+    // Live in-browser onnxruntime-web WASM policy state
+    onnx: {
+      loading: false,
+      ready: false,
+      error: null,
+      session: null,
+      inName: "obs",
+      outName: "actions",
+      runningStep: false,
+      accumS: 0.0,
+      lastInferMs: 0.0,
+      trackRmseDeg: 0.0,
+      inferCount: 0,
+      q15: new Float32Array(15),
+      qd15: new Float32Array(15),
+      lastAction: new Float32Array(15),
+      prevBacklashPos: new Float32Array(15),
+      initializedClip: "",
+    },
   };
-
-  function syncCanvasResolution() {
-    const rect = canvas.getBoundingClientRect();
-    const cssW = Math.max(240, Math.round(rect.width || 900));
-    const cssH = Math.max(220, Math.round(rect.height || 490));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const targetW = Math.round(cssW * dpr);
-    const targetH = Math.round(cssH * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-    }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    state.viewW = cssW;
-    state.viewH = cssH;
-  }
 
   // Pre-build DOM-safe HUD nodes (zero innerHTML interpolation -> safe for custom .obj filenames)
   hud.textContent = "";
@@ -83,7 +95,7 @@
   const hudModeVal = document.createElement("span");
   hudModeVal.className = "hud-strong";
   hudModeVal.textContent = "Kinematic Replay (Held-Out Bank Trajectory)";
-  const hudModeTail = document.createTextNode(" · 15-DOF mouth-v1");
+  const hudModeTail = document.createTextNode(" · 15-DOF CAD");
   hudL1.append(hudModeLabel, hudModeVal, hudModeTail);
 
   const hudL2 = document.createElement("span");
@@ -126,7 +138,7 @@
     }
   }
 
-  // Client-side Wavefront .obj parser matching microduck_brain/world_loader.py (per-o/g AABB + 0.34 m spawn-bubble protection)
+  // Client-side Wavefront .obj parser matching microduck_brain/world_loader.py (per-o/g AABB + 0.34 m spawn-bubble)
   function parseObjToObstacles(text, fallbackName) {
     const groups = new Map();
     let cur = fallbackName || "mesh";
@@ -223,124 +235,249 @@
     return [];
   }
 
-  function rotZ(v, ang) {
-    const c = Math.cos(ang), s = Math.sin(ang);
-    return [c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]];
-  }
-  function rotX(v, ang) {
-    const c = Math.cos(ang), s = Math.sin(ang);
-    return [v[0], c * v[1] - s * v[2], s * v[1] + c * v[2]];
-  }
-  function rotY(v, ang) {
-    const c = Math.cos(ang), s = Math.sin(ang);
-    return [c * v[0] + s * v[2], v[1], -s * v[0] + c * v[2]];
-  }
-  function add3(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
-
-  function project3D(p) {
-    const cy = Math.cos(state.yaw), sy = Math.sin(state.yaw);
-    const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
-    const x1 = p[0] * cy - p[1] * sy;
-    const y1 = p[0] * sy + p[1] * cy;
-    const z1 = p[2] - 0.14;
-    const y2 = y1 * cp - z1 * sp;
-    const z2 = y1 * sp + z1 * cp;
-    const d = 1.65 / state.zoom + y2;
-    const focal = Math.min(state.viewW, state.viewH) * 1.28;
-    const scale = focal / Math.max(0.35, d);
-    return [state.viewW * 0.5 + x1 * scale, state.viewH * 0.62 - z2 * scale, d];
-  }
-
-  function drawLine3D(a, b, color, width) {
-    const pa = project3D(a), pb = project3D(b);
-    ctx.strokeStyle = color;
-    ctx.lineWidth = width;
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    ctx.moveTo(pa[0], pa[1]);
-    ctx.lineTo(pb[0], pb[1]);
-    ctx.stroke();
-  }
-
-  function drawPoly3D(pts, fill, stroke) {
-    const pr = pts.map(project3D);
-    ctx.beginPath();
-    ctx.moveTo(pr[0][0], pr[0][1]);
-    for (let i = 1; i < pr.length; i++) ctx.lineTo(pr[i][0], pr[i][1]);
-    ctx.closePath();
-    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
-    if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 1.25; ctx.stroke(); }
-  }
-
-  function drawBox3D(cx, cy, hx, hy, h, topCol, sideCol, edgeCol) {
-    const b0 = [cx - hx, cy - hy, 0], b1 = [cx + hx, cy - hy, 0], b2 = [cx + hx, cy + hy, 0], b3 = [cx - hx, cy + hy, 0];
-    const t0 = [cx - hx, cy - hy, h], t1 = [cx + hx, cy - hy, h], t2 = [cx + hx, cy + hy, h], t3 = [cx - hx, cy + hy, h];
-    const faces = [
-      [b0, b1, t1, t0],
-      [b1, b2, t2, t1],
-      [b2, b3, t3, t2],
-      [b3, b0, t0, t3],
-    ].map((f) => ({
-      pts: f,
-      depth: f.reduce((s, p) => s + project3D(p)[2], 0) / 4,
-    })).sort((a, b) => b.depth - a.depth);
-    for (const f of faces) drawPoly3D(f.pts, sideCol, edgeCol);
-    drawPoly3D([t0, t1, t2, t3], topCol, edgeCol);
-  }
-
-  function drawObstacleProp(o) {
-    const r = o.r || 0.14;
-    const h = o.h || 0.22;
-    const kind = o.kind || "crate";
-    if (kind === "vat") {
-      // Candy Factory chocolate vat: metallic cylinder + rich cocoa top
-      drawBox3D(o.x, o.y, r * 0.85, r * 0.85, h, "#5C2E1B", "#6B4423", "#D97706");
-      drawJointDot([o.x, o.y, h + 0.01], 11, "#78350F");
-      drawJointDot([o.x, o.y, h + 0.015], 7, "#92400E");
-    } else if (kind === "pillar") {
-      // Candy Factory striped pillar
-      drawBox3D(o.x, o.y, r * 0.72, r * 0.72, h, "#F472B6", "#BE185D", "#FBCFE8");
-      drawLine3D([o.x, o.y, 0.06], [o.x, o.y, h - 0.03], "#FDF2F8", 5);
-    } else if (kind === "lantern") {
-      // Zen Courtyard tiered stone lantern with warm glow
-      drawBox3D(o.x, o.y, r * 0.65, r * 0.65, h * 0.55, "#94A3B8", "#64748B", "#CBD5E1");
-      drawBox3D(o.x, o.y, r * 0.48, r * 0.48, h * 0.88, "#FDE68A", "#D97706", "#FEF3C7");
-      drawJointDot([o.x, o.y, h * 0.94], 10, "#475569");
-    } else if (kind === "plinth") {
-      // Zen Courtyard bonsai plinth + foliage
-      drawBox3D(o.x, o.y, r * 0.78, r * 0.78, h * 0.68, "#A8A29E", "#78716C", "#D6D3D1");
-      drawLine3D([o.x, o.y, h * 0.68], [o.x + 0.02, o.y, h * 1.02], "#78350F", 4);
-      drawJointDot([o.x + 0.02, o.y, h * 1.10], 11, "#10B981");
-      drawJointDot([o.x - 0.03, o.y + 0.02, h * 1.02], 7, "#34D399");
-    } else if (kind === "bench") {
-      // Workshop workbench or Zen bamboo bench
-      const isZen = state.activeWorld === "zen_courtyard";
-      drawBox3D(o.x, o.y, r * 0.95, r * 0.48, h, isZen ? "#A3B18A" : "#B45309", isZen ? "#588157" : "#78350F", isZen ? "#DAD7CD" : "#F59E0B");
-    } else if (kind === "table") {
-      drawBox3D(o.x, o.y, r * 0.88, r * 0.65, h, "#64748B", "#334155", "#94A3B8");
-    } else {
-      // Default wooden/caramel/custom .obj crate
-      const isCandy = state.activeWorld === "candy_factory";
-      drawBox3D(o.x, o.y, r * 0.8, r * 0.8, h, isCandy ? "#F59E0B" : "#92400E", isCandy ? "#B45309" : "#78350F", "#FDE68A");
-    }
-    const lblP = project3D([o.x, o.y, h + 0.06]);
-    ctx.fillStyle = "rgba(226, 232, 240, 0.75)";
-    ctx.font = "10px 'JetBrains Mono', monospace";
-    ctx.textAlign = "center";
-    ctx.fillText((o.name || "obj").replace(/^custom_/, ""), lblP[0], lblP[1]);
-    ctx.textAlign = "start";
-  }
-
-  function drawJointDot(p, r, color) {
-    const pp = project3D(p);
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.arc(pp[0], pp[1], r, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
   function getActiveClip() {
     return (state.data && state.data.clips[state.activeClip]) || null;
+  }
+
+  function lerpArr(a, b, t) {
+    const out = new Array(a.length);
+    for (let i = 0; i < a.length; i++) out[i] = a[i] + t * (b[i] - a[i]);
+    return out;
+  }
+
+  function sampleClipFieldAtTime(clip, fieldName, timeS) {
+    const arr = clip?.[fieldName];
+    if (!arr || !arr.length) return null;
+    const fps = clip.fps || 25;
+    const total = arr.length;
+    const dur = total / fps;
+    let wrapped = timeS % dur;
+    if (wrapped < 0) wrapped += dur;
+    const fFloat = wrapped * fps;
+    const i0 = Math.floor(fFloat) % total;
+    const i1 = (i0 + 1) % total;
+    const frac = fFloat - Math.floor(fFloat);
+    return lerpArr(arr[i0], arr[i1], frac);
+  }
+
+  function getEmotionOverlayAndSafety() {
+    const residualTiltDeg = state.applyCalib ? 0.0 : Math.abs(state.imuBiasDeg);
+    let emoSafetyScale = 1.0;
+    if (residualTiltDeg >= 25.0) emoSafetyScale = 0.0;
+    else if (residualTiltDeg > 16.0) emoSafetyScale = Math.max(0.0, 1.0 - (residualTiltDeg - 16.0) / 9.0);
+
+    const offsets5 = [0, 0, 0, 0, 0];
+    if (state.activeEmotion && state.data && state.data.emotions[state.activeEmotion] && emoSafetyScale > 0) {
+      const emo = state.data.emotions[state.activeEmotion];
+      const efps = emo.fps || 30.0;
+      const fFloat = state.emoTimeS * efps;
+      const i0 = Math.min(emo.frames.length - 1, Math.floor(fFloat));
+      const i1 = Math.min(emo.frames.length - 1, i0 + 1);
+      const a = Math.max(0, Math.min(1, fFloat - i0));
+      const f0 = emo.frames[i0], f1 = emo.frames[i1];
+      for (let k = 0; k < 5; k++) offsets5[k] = (f0[k] + a * (f1[k] - f0[k])) * emoSafetyScale;
+    }
+    return { offsets5, residualTiltDeg, emoSafetyScale };
+  }
+
+  function clampUrdfHeadAndJoints(q15) {
+    const limits = state.data?.onnx_meta?.joint_limits_15;
+    if (limits && limits.length === 15) {
+      for (let i = 0; i < 15; i++) {
+        q15[i] = Math.max(limits[i][0], Math.min(limits[i][1], q15[i]));
+      }
+    }
+    // Exact Pollen mouth-v1 XL330 URDF hard-stop clamps (head_roll strictly +/-0.436 rad = +/-25 deg)
+    q15[5] = Math.max(-1.05, Math.min(1.04, q15[5]));
+    q15[6] = Math.max(-0.85, Math.min(0.95, q15[6]));
+    q15[7] = Math.max(-1.15, Math.min(1.15, q15[7]));
+    q15[8] = Math.max(-0.436, Math.min(0.436, q15[8]));
+    q15[9] = Math.max(0.0, Math.min(0.44, q15[9]));
+    return q15;
+  }
+
+  // --- Live In-Browser onnxruntime-web WASM Policy Engine (124-D -> 15-D) ---
+  function loadExternalScript(src) {
+    return new Promise((resolve, reject) => {
+      const existing = document.querySelector(`script[src="${src}"]`);
+      if (existing) {
+        if (window.ort) return resolve();
+        existing.addEventListener("load", () => resolve());
+        existing.addEventListener("error", () => reject(new Error(`Failed loading ${src}`)));
+        return;
+      }
+      const s = document.createElement("script");
+      s.src = src;
+      s.async = true;
+      s.onload = () => resolve();
+      s.onerror = () => reject(new Error(`Failed loading ${src}`));
+      document.head.appendChild(s);
+    });
+  }
+
+  function resetOnnxStateForClip() {
+    const clip = getActiveClip();
+    const ox = state.onnx;
+    const defPose = state.data?.onnx_meta?.default_pose_15;
+    if (clip && clip.q14?.length) {
+      const q14 = sampleClipFieldAtTime(clip, "q14", state.clipTimeS) || clip.q14[0];
+      for (let i = 0; i < 9; i++) ox.q15[i] = q14[i];
+      ox.q15[9] = 0.05;
+      for (let i = 0; i < 5; i++) ox.q15[10 + i] = q14[9 + i];
+    } else if (defPose) {
+      for (let i = 0; i < 15; i++) ox.q15[i] = defPose[i];
+    }
+    ox.qd15.fill(0);
+    ox.lastAction.fill(0);
+    ox.prevBacklashPos.set(ox.q15);
+    ox.accumS = 0.0;
+    ox.initializedClip = state.activeClip;
+  }
+
+  async function ensureOnnxSessionReady() {
+    const ox = state.onnx;
+    if (ox.ready && ox.session) return true;
+    if (ox.loading) return false;
+    ox.loading = true;
+    ox.error = null;
+    if (onnxModeBtn) onnxModeBtn.textContent = "Loading WASM ONNX...";
+    try {
+      await loadExternalScript("https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js");
+      if (!window.ort) throw new Error("onnxruntime-web global not found");
+      // Single-threaded WASM works cleanly on static hosts without COOP/COEP headers!
+      window.ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+      window.ort.env.wasm.numThreads = 1;
+      window.ort.env.wasm.proxy = false;
+      const modelUrl = state.data?.onnx_meta?.model_url || "data/universal_duckmotion_v4_pi_fast.onnx";
+      const session = await window.ort.InferenceSession.create(modelUrl, {
+        executionProviders: ["wasm"],
+        graphOptimizationLevel: "all",
+      });
+      ox.session = session;
+      ox.inName = session.inputNames[0] || "obs";
+      ox.outName = session.outputNames[0] || "actions";
+      ox.ready = true;
+      resetOnnxStateForClip();
+      if (onnxModeBtn) onnxModeBtn.textContent = "Live WASM ONNX (521 KiB)";
+      return true;
+    } catch (err) {
+      ox.error = err?.message || String(err);
+      ox.ready = false;
+      state.driveMode = "kinematic";
+      if (onnxModeBtn) onnxModeBtn.textContent = "Live WASM ONNX (521 KiB)";
+      document.querySelectorAll("#mode-group button").forEach((el) => el.classList.toggle("is-active", el.dataset.mode === "kinematic"));
+      return false;
+    } finally {
+      ox.loading = false;
+    }
+  }
+
+  async function runOneOnnxTick(timeS) {
+    const ox = state.onnx;
+    const clip = getActiveClip();
+    const meta = state.data?.onnx_meta;
+    if (!ox.ready || !ox.session || !clip || !meta || ox.runningStep) return;
+    if (ox.initializedClip !== state.activeClip) resetOnnxStateForClip();
+
+    ox.runningStep = true;
+    try {
+      const obs = new Float32Array(124);
+      const defPose = meta.default_pose_15;
+      const lookSteps = meta.lookahead_steps || [1, 4, 10, 20];
+      const farStep = meta.far_horizon_step || 10;
+      const actionScale = meta.action_scale || 1.0;
+
+      // 0..2: gyro (synthetic yaw/tilt rate), 3..5: gravity in trunk frame (perturbed by uncalibrated IMU bias!)
+      const gravRefNow = sampleClipFieldAtTime(clip, "grav_ref", timeS) || [0, 0, -1];
+      const effBiasRad = state.applyCalib ? 0.0 : (state.imuBiasDeg * Math.PI) / 180.0;
+      const cb = Math.cos(effBiasRad), sb = Math.sin(effBiasRad);
+      // Apply R_y(effBiasRad) to trunk gravity so uncalibrated IMU bias visibly challenges the neural policy
+      const gx = cb * gravRefNow[0] + sb * gravRefNow[2];
+      const gy = gravRefNow[1];
+      const gz = -sb * gravRefNow[0] + cb * gravRefNow[2];
+      obs[0] = 0.0;
+      obs[1] = effBiasRad * 0.15;
+      obs[2] = 0.0;
+      obs[3] = gx;
+      obs[4] = gy;
+      obs[5] = gz;
+
+      // 6..20: q_rel (15), 21..35: qd (15), 36..50: last_action (15)
+      for (let i = 0; i < 15; i++) {
+        obs[6 + i] = ox.q15[i] - defPose[i];
+        obs[21 + i] = ox.qd15[i];
+        obs[36 + i] = ox.lastAction[i];
+      }
+
+      // 51..106: 4x14 lookahead deltas at +1, +4, +10, +20 (50 Hz ticks -> *0.02s)
+      const qCurr14 = new Float32Array(14);
+      for (let i = 0; i < 9; i++) qCurr14[i] = ox.q15[i];
+      for (let i = 0; i < 5; i++) qCurr14[9 + i] = ox.q15[10 + i];
+      let ptr = 51;
+      for (let h = 0; h < 4; h++) {
+        const dh = lookSteps[h] || 1;
+        const ref14 = sampleClipFieldAtTime(clip, "q14", timeS + dh * 0.02) || clip.q14[0];
+        for (let j = 0; j < 14; j++) obs[ptr++] = ref14[j] - qCurr14[j];
+      }
+
+      // 107: mouth delta target (incorporates active audio-synced emotion beak opening!)
+      const { offsets5 } = getEmotionOverlayAndSafety();
+      const mouthTarget = Math.max(0.0, Math.min(0.44, 0.05 + offsets5[4]));
+      obs[107] = mouthTarget - ox.q15[9];
+
+      // 108..123: dual-horizon grav_ref(6) + root_vel_local(6) + foot_z_ref(4)
+      const g1 = sampleClipFieldAtTime(clip, "grav_ref", timeS + 0.02) || [0, 0, -1];
+      const gf = sampleClipFieldAtTime(clip, "grav_ref", timeS + farStep * 0.02) || [0, 0, -1];
+      const v1 = sampleClipFieldAtTime(clip, "rvel", timeS + 0.02) || [0, 0, 0];
+      const vf = sampleClipFieldAtTime(clip, "rvel", timeS + farStep * 0.02) || [0, 0, 0];
+      const f1 = sampleClipFieldAtTime(clip, "foot_z", timeS + 0.02) || [0.003, 0.003];
+      const ff = sampleClipFieldAtTime(clip, "foot_z", timeS + farStep * 0.02) || [0.003, 0.003];
+      obs[108] = g1[0]; obs[109] = g1[1]; obs[110] = g1[2];
+      obs[111] = gf[0]; obs[112] = gf[1]; obs[113] = gf[2];
+      obs[114] = v1[0]; obs[115] = v1[1]; obs[116] = v1[2];
+      obs[117] = vf[0]; obs[118] = vf[1]; obs[119] = vf[2];
+      obs[120] = f1[0]; obs[121] = f1[1];
+      obs[122] = ff[0]; obs[123] = ff[1];
+
+      // Execute genuine client-side WASM neural policy forward pass!
+      const t0 = performance.now();
+      const tensor = new window.ort.Tensor("float32", obs, [1, 124]);
+      const feeds = { [ox.inName]: tensor };
+      const results = await ox.session.run(feeds);
+      const t1 = performance.now();
+      ox.lastInferMs = ox.inferCount === 0 ? (t1 - t0) : (ox.lastInferMs * 0.8 + (t1 - t0) * 0.2);
+      ox.inferCount += 1;
+
+      const act = results[ox.outName].data;
+      const halfBlRad = (state.backlashDeg * Math.PI) / 360.0;
+      const refNow14 = sampleClipFieldAtTime(clip, "q14", timeS) || clip.q14[0];
+      let sqErr = 0.0;
+      for (let i = 0; i < 15; i++) {
+        const a = Math.max(-2.5, Math.min(2.5, act[i]));
+        ox.lastAction[i] = a;
+        const tgt = defPose[i] + actionScale * a;
+        // First-order XL330 servo dynamics + real gear backlash deadband hysteresis
+        const nextIdeal = ox.q15[i] + 0.42 * (tgt - ox.q15[i]);
+        let nextQ = nextIdeal;
+        if (halfBlRad > 1e-4) {
+          const prev = ox.prevBacklashPos[i];
+          if (nextIdeal - prev > halfBlRad) nextQ = nextIdeal - halfBlRad;
+          else if (nextIdeal - prev < -halfBlRad) nextQ = nextIdeal + halfBlRad;
+          else nextQ = prev;
+        }
+        ox.prevBacklashPos[i] = nextQ;
+        ox.qd15[i] = Math.max(-10.0, Math.min(10.0, (nextQ - ox.q15[i]) / 0.02));
+        ox.q15[i] = nextQ;
+      }
+      clampUrdfHeadAndJoints(ox.q15);
+      for (let j = 0; j < 9; j++) { const d = ox.q15[j] - refNow14[j]; sqErr += d * d; }
+      for (let j = 0; j < 5; j++) { const d = ox.q15[10 + j] - refNow14[9 + j]; sqErr += d * d; }
+      ox.trackRmseDeg = Math.sqrt(sqErr / 14.0) * 57.2958;
+    } catch (err) {
+      ox.error = err?.message || String(err);
+    } finally {
+      ox.runningStep = false;
+    }
   }
 
   function samplePose15AndOffset() {
@@ -355,134 +492,448 @@
       totalFrames = clip.q14.length;
       frameIdx = Math.floor(state.clipTimeS * fps) % totalFrames;
       if (frameIdx < 0) frameIdx += totalFrames;
-      const q14 = clip.q14[frameIdx];
-      for (let i = 0; i < 9; i++) q15[i] = q14[i];
-      q15[9] = 0.05;
-      for (let i = 0; i < 5; i++) q15[10 + i] = q14[9 + i];
-      // Only add clip root XY offset when not anchored by A* navigation (prevents teleport on arrival!)
+      if (state.driveMode === "onnx" && state.onnx.ready) {
+        for (let i = 0; i < 15; i++) q15[i] = state.onnx.q15[i];
+      } else {
+        const q14 = sampleClipFieldAtTime(clip, "q14", state.clipTimeS) || clip.q14[frameIdx];
+        for (let i = 0; i < 9; i++) q15[i] = q14[i];
+        q15[9] = 0.05;
+        for (let i = 0; i < 5; i++) q15[10 + i] = q14[9 + i];
+      }
       if (clip.xy && clip.xy[frameIdx] && state.path.length === 0 && !state.navAnchorMode) {
-        clipXY = [clip.xy[frameIdx][0], clip.xy[frameIdx][1]];
+        clipXY = sampleClipFieldAtTime(clip, "xy", state.clipTimeS) || [clip.xy[frameIdx][0], clip.xy[frameIdx][1]];
       }
     }
 
-    // Balance-guarded emotion overlay (matches Python ClosedLoopEmotionOverlay 16-25 deg cutoff + exact XL330 URDF limits)
-    const residualTiltDeg = state.applyCalib ? 0.0 : Math.abs(state.imuBiasDeg);
-    let emoSafetyScale = 1.0;
-    if (residualTiltDeg >= 25.0) emoSafetyScale = 0.0;
-    else if (residualTiltDeg > 16.0) emoSafetyScale = Math.max(0.0, 1.0 - (residualTiltDeg - 16.0) / 9.0);
-
-    if (state.activeEmotion && state.data && state.data.emotions[state.activeEmotion] && emoSafetyScale > 0) {
-      const emo = state.data.emotions[state.activeEmotion];
-      const efps = emo.fps || 30.0;
-      const fFloat = state.emoTimeS * efps;
-      const i0 = Math.min(emo.frames.length - 1, Math.floor(fFloat));
-      const i1 = Math.min(emo.frames.length - 1, i0 + 1);
-      const a = Math.max(0, Math.min(1, fFloat - i0));
-      const f0 = emo.frames[i0], f1 = emo.frames[i1];
-      const lerp = (k) => (f0[k] + a * (f1[k] - f0[k])) * emoSafetyScale;
-      // Exact Pollen mouth-v1 XL330 URDF hard-stop limits (head_roll strictly +/-0.436 rad = +/-25 deg)
-      q15[5] = Math.max(-1.05, Math.min(1.04, q15[5] + lerp(0)));
-      q15[6] = Math.max(-0.85, Math.min(0.95, q15[6] + lerp(1)));
-      q15[7] = Math.max(-1.15, Math.min(1.15, q15[7] + lerp(2)));
-      q15[8] = Math.max(-0.436, Math.min(0.436, q15[8] + lerp(3)));
-      q15[9] = Math.max(0.0, Math.min(0.44, q15[9] + lerp(4)));
+    const { offsets5, residualTiltDeg, emoSafetyScale } = getEmotionOverlayAndSafety();
+    if (emoSafetyScale > 0 && state.activeEmotion) {
+      q15[5] += offsets5[0];
+      q15[6] += offsets5[1];
+      q15[7] += offsets5[2];
+      q15[8] += offsets5[3];
+      if (state.driveMode !== "onnx") q15[9] += offsets5[4];
     }
 
-    if (state.backlashDeg > 0.05) {
+    if (state.driveMode !== "onnx" && state.backlashDeg > 0.05) {
       const bl = (state.backlashDeg * Math.PI) / 180.0;
       const jit = Math.sin(performance.now() * 0.018) * bl * 0.5;
       q15[2] += jit; q15[12] -= jit;
     }
+    clampUrdfHeadAndJoints(q15);
     return { q15, clipXY, residualTiltDeg, emoSafetyScale, frameIdx, totalFrames, fps };
   }
 
-  function drawScene() {
-    syncCanvasResolution();
-    ctx.fillStyle = state.activeTheme.bg || "#10151F";
-    ctx.fillRect(0, 0, state.viewW, state.viewH);
+  // --- Three.js WebGL Articulated 15-DOF CAD Renderer ---
+  const gl = {
+    THREE: null,
+    renderer: null,
+    scene: null,
+    camera: null,
+    worldGroup: null,
+    floorMesh: null,
+    gridHelper: null,
+    propsGroup: null,
+    pathGroup: null,
+    duckRoot: null,
+    duckTiltGroup: null,
+    jointPivots: new Array(15).fill(null),
+    ankleLeftNode: null,
+    ankleRightNode: null,
+    soleTestVec: null,
+    keyLight: null,
+    rimLight: null,
+    hemiLight: null,
+  };
 
-    const gridCol = state.activeTheme.grid || "#1F2937";
+  async function initThreeWebGL() {
+    const THREE = await import("https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js");
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: "high-performance" });
+    renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(state.activeTheme.bg || "#10151F");
+    scene.fog = new THREE.FogExp2(state.activeTheme.bg || "#10151F", 0.22);
+
+    const camera = new THREE.PerspectiveCamera(40, 900 / 490, 0.04, 18);
+
+    // Three-point studio lighting tailored for industrial-design CAD plastics + anodized metals
+    const hemiLight = new THREE.HemisphereLight(0xfff7ed, 0x334155, 1.15);
+    scene.add(hemiLight);
+
+    const keyLight = new THREE.DirectionalLight(0xfffbeb, 1.85);
+    keyLight.position.set(1.6, 2.6, 1.4);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.camera.near = 0.3;
+    keyLight.shadow.camera.far = 7.5;
+    keyLight.shadow.camera.left = -1.5;
+    keyLight.shadow.camera.right = 1.5;
+    keyLight.shadow.camera.top = 1.5;
+    keyLight.shadow.camera.bottom = -1.5;
+    keyLight.shadow.bias = -0.0005;
+    scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.85);
+    rimLight.position.set(-1.8, 1.5, -1.6);
+    scene.add(rimLight);
+
+    // MuJoCo Z-up world inside Three.js Y-up space via single exact right-handed rotation R_x(-pi/2)
+    const worldGroup = new THREE.Group();
+    worldGroup.rotation.x = -Math.PI / 2;
+    scene.add(worldGroup);
+
+    const floorGeo = new THREE.PlaneGeometry(2.8, 2.8);
+    const floorMat = new THREE.MeshStandardMaterial({ color: 0x161f2e, roughness: 0.86, metalness: 0.06 });
+    const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+    floorMesh.receiveShadow = true;
+    worldGroup.add(floorMesh);
+
+    const gridHelper = new THREE.GridHelper(2.4, 12, 0x475569, 0x263244);
+    gridHelper.rotation.x = Math.PI / 2; // Align grid into MuJoCo XY plane inside worldGroup
+    gridHelper.position.z = 0.001;
+    worldGroup.add(gridHelper);
+
+    const propsGroup = new THREE.Group();
+    const pathGroup = new THREE.Group();
+    worldGroup.add(propsGroup, pathGroup);
+
+    // Fetch & assemble exact 16-body articulated Pollen Microduck v2026_12 CAD rig
+    const [cadRes, binRes] = await Promise.all([
+      fetch("data/microduck_cad_15dof.json"),
+      fetch("data/microduck_cad_15dof.bin"),
+    ]);
+    if (!cadRes.ok || !binRes.ok) throw new Error("Failed loading 15-DOF Microduck CAD bundle");
+    const manifest = await cadRes.json();
+    const binBuf = await binRes.arrayBuffer();
+    state.cadManifest = manifest;
+
+    const duckRoot = new THREE.Group();
+    const duckTiltGroup = new THREE.Group();
+    duckRoot.add(duckTiltGroup);
+    worldGroup.add(duckRoot);
+
+    const bodyNodes = new Map();
+    const matCache = new Map();
+    const invScale = 1.0 / (manifest.quant_scale || 25000.0);
+
+    function getMaterial(p) {
+      const k = `${p.color}|${p.metalness}|${p.roughness}|${p.emissive}`;
+      if (matCache.has(k)) return matCache.get(k);
+      const col = new THREE.Color(p.color);
+      const mat = new THREE.MeshStandardMaterial({
+        color: col,
+        metalness: p.metalness ?? 0.12,
+        roughness: p.roughness ?? 0.42,
+        emissive: p.emissive > 0 ? col : new THREE.Color(0x000000),
+        emissiveIntensity: p.emissive || 0.0,
+      });
+      matCache.set(k, mat);
+      return mat;
+    }
+
+    for (const b of manifest.bodies) {
+      const frameNode = new THREE.Group();
+      frameNode.name = `frame_${b.name}`;
+      if (b.parent === 0) {
+        frameNode.position.set(0, 0, 0);
+        frameNode.quaternion.set(0, 0, 0, 1);
+        duckTiltGroup.add(frameNode);
+      } else {
+        frameNode.position.set(b.pos[0], b.pos[1], b.pos[2]);
+        // MuJoCo quaternion (w, x, y, z) -> Three.js quaternion (x, y, z, w)
+        frameNode.quaternion.set(b.quat_wxyz[1], b.quat_wxyz[2], b.quat_wxyz[3], b.quat_wxyz[0]);
+        const parentPivot = bodyNodes.get(b.parent) || duckTiltGroup;
+        parentPivot.add(frameNode);
+      }
+
+      // Every Pollen Microduck hinge joint rotates strictly around local +Z
+      const pivotNode = new THREE.Group();
+      pivotNode.name = b.name;
+      frameNode.add(pivotNode);
+      bodyNodes.set(b.id, pivotNode);
+      if (b.joint_index >= 0 && b.joint_index < 15) {
+        gl.jointPivots[b.joint_index] = pivotNode;
+      }
+      if (b.name === "ankle_left") gl.ankleLeftNode = pivotNode;
+      if (b.name === "ankle_right") gl.ankleRightNode = pivotNode;
+
+      for (const part of b.parts) {
+        const i16 = new Int16Array(binBuf, part.v_off, part.v_cnt * 3);
+        const posF32 = new Float32Array(i16.length);
+        for (let i = 0; i < i16.length; i++) posF32[i] = i16[i] * invScale;
+        const idxU16 = new Uint16Array(binBuf, part.i_off, part.i_cnt);
+
+        const geom = new THREE.BufferGeometry();
+        geom.setAttribute("position", new THREE.BufferAttribute(posF32, 3));
+        geom.setIndex(new THREE.BufferAttribute(idxU16, 1));
+        geom.computeVertexNormals();
+
+        const mesh = new THREE.Mesh(geom, getMaterial(part));
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        pivotNode.add(mesh);
+      }
+    }
+
+    gl.THREE = THREE;
+    gl.renderer = renderer;
+    gl.scene = scene;
+    gl.camera = camera;
+    gl.worldGroup = worldGroup;
+    gl.floorMesh = floorMesh;
+    gl.gridHelper = gridHelper;
+    gl.propsGroup = propsGroup;
+    gl.pathGroup = pathGroup;
+    gl.duckRoot = duckRoot;
+    gl.duckTiltGroup = duckTiltGroup;
+    gl.soleTestVec = new THREE.Vector3();
+    gl.keyLight = keyLight;
+    gl.rimLight = rimLight;
+    gl.hemiLight = hemiLight;
+
+    state.rendererKind = "webgl";
+    rebuildThreeWorldProps();
+    return true;
+  }
+
+  function clearGroup(group) {
+    if (!group) return;
+    while (group.children.length > 0) {
+      const ch = group.children[0];
+      group.remove(ch);
+      if (ch.geometry) ch.geometry.dispose();
+      if (ch.material) {
+        if (Array.isArray(ch.material)) ch.material.forEach((m) => m.dispose());
+        else ch.material.dispose();
+      }
+    }
+  }
+
+  function rebuildThreeWorldProps() {
+    if (state.rendererKind !== "webgl" || !gl.THREE) return;
+    const THREE = gl.THREE;
+    const bgHex = state.activeTheme.bg || "#10151F";
+    gl.scene.background = new THREE.Color(bgHex);
+    gl.scene.fog = new THREE.FogExp2(bgHex, 0.22);
+
+    const floorTint = state.activeWorld === "candy_factory"
+      ? 0x261733
+      : (state.activeWorld === "zen_courtyard" ? 0x162624 : 0x182130);
+    gl.floorMesh.material.color.setHex(floorTint);
+
+    clearGroup(gl.propsGroup);
+    for (const o of state.obstacles) {
+      const r = o.r || 0.14;
+      const h = o.h || 0.22;
+      const kind = o.kind || "crate";
+      const g = new THREE.Group();
+      g.position.set(o.x, o.y, 0);
+
+      const addMesh = (geo, col, zOff, opts = {}) => {
+        const m = new THREE.Mesh(
+          geo,
+          new THREE.MeshStandardMaterial({
+            color: col,
+            roughness: opts.roughness ?? 0.55,
+            metalness: opts.metalness ?? 0.12,
+            emissive: opts.emissive ? new THREE.Color(opts.emissive) : new THREE.Color(0x000000),
+            emissiveIntensity: opts.emissiveIntensity ?? 0.0,
+          }),
+        );
+        if (opts.rotX) m.rotation.x = opts.rotX;
+        m.position.z = zOff;
+        m.castShadow = true;
+        m.receiveShadow = true;
+        g.add(m);
+      };
+
+      if (kind === "vat") {
+        addMesh(new THREE.CylinderGeometry(r * 0.88, r * 0.94, h, 24), 0x6b4423, h * 0.5, { rotX: Math.PI / 2, metalness: 0.45, roughness: 0.32 });
+        addMesh(new THREE.CylinderGeometry(r * 0.78, r * 0.78, 0.02, 24), 0x451a03, h + 0.005, { rotX: Math.PI / 2, roughness: 0.18 });
+      } else if (kind === "pillar") {
+        addMesh(new THREE.CylinderGeometry(r * 0.65, r * 0.65, h, 20), 0xec4899, h * 0.5, { rotX: Math.PI / 2, roughness: 0.3 });
+        addMesh(new THREE.CylinderGeometry(r * 0.72, r * 0.72, 0.035, 20), 0xfdf2f8, h * 0.35, { rotX: Math.PI / 2 });
+        addMesh(new THREE.CylinderGeometry(r * 0.72, r * 0.72, 0.035, 20), 0xfdf2f8, h * 0.72, { rotX: Math.PI / 2 });
+      } else if (kind === "lantern") {
+        addMesh(new THREE.BoxGeometry(r * 1.15, r * 1.15, h * 0.52), 0x64748b, h * 0.26, { roughness: 0.78 });
+        addMesh(new THREE.BoxGeometry(r * 0.82, r * 0.82, h * 0.34), 0xfde68a, h * 0.68, { emissive: 0xf59e0b, emissiveIntensity: 0.85 });
+        addMesh(new THREE.ConeGeometry(r * 0.98, h * 0.26, 4), 0x475569, h * 0.96, { rotX: Math.PI / 2, roughness: 0.75 });
+      } else if (kind === "plinth") {
+        addMesh(new THREE.BoxGeometry(r * 1.4, r * 1.4, h * 0.68), 0x78716c, h * 0.34, { roughness: 0.8 });
+        addMesh(new THREE.CylinderGeometry(0.016, 0.024, h * 0.45, 10), 0x78350f, h * 0.85, { rotX: Math.PI / 2 });
+        addMesh(new THREE.DodecahedronGeometry(r * 0.52, 1), 0x10b981, h * 1.12, { roughness: 0.7 });
+      } else if (kind === "bench") {
+        const isZen = state.activeWorld === "zen_courtyard";
+        addMesh(new THREE.BoxGeometry(r * 1.85, r * 0.92, h * 0.26), isZen ? 0xa3b18a : 0xb45309, h * 0.87, { roughness: 0.6 });
+        addMesh(new THREE.BoxGeometry(r * 1.65, r * 0.74, h * 0.74), isZen ? 0x588157 : 0x451a03, h * 0.37, { roughness: 0.75 });
+      } else if (kind === "table") {
+        addMesh(new THREE.BoxGeometry(r * 1.7, r * 1.25, h * 0.18), 0x64748b, h * 0.91, { metalness: 0.35, roughness: 0.4 });
+        addMesh(new THREE.BoxGeometry(r * 1.4, r * 0.95, h * 0.82), 0x334155, h * 0.41, { roughness: 0.7 });
+      } else {
+        const col = state.activeWorld === "candy_factory" ? 0xf59e0b : 0x92400e;
+        addMesh(new THREE.BoxGeometry(r * 1.5, r * 1.5, h), col, h * 0.5, { roughness: 0.65 });
+      }
+      gl.propsGroup.add(g);
+    }
+  }
+
+  let lastPathKey = "";
+  function syncThreePath() {
+    if (state.rendererKind !== "webgl" || !gl.THREE) return;
+    const pKey = state.path.map((p) => `${p[0].toFixed(2)},${p[1].toFixed(2)}`).join(";");
+    if (pKey === lastPathKey) return;
+    lastPathKey = pKey;
+    clearGroup(gl.pathGroup);
+    if (state.path.length < 2) return;
+    const THREE = gl.THREE;
+    const pts = state.path.map(([x, y]) => new THREE.Vector3(x, y, 0.012));
+    const curve = new THREE.CatmullRomCurve3(pts);
+    const tube = new THREE.Mesh(
+      new THREE.TubeGeometry(curve, Math.max(12, pts.length * 4), 0.0085, 8, false),
+      new THREE.MeshStandardMaterial({ color: 0x34d399, emissive: 0x10b981, emissiveIntensity: 0.65, roughness: 0.3 }),
+    );
+    gl.pathGroup.add(tube);
+    const goal = pts[pts.length - 1];
+    const beacon = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.032, 0.032, 0.014, 20),
+      new THREE.MeshStandardMaterial({ color: 0x10b981, emissive: 0x34d399, emissiveIntensity: 0.75 }),
+    );
+    beacon.rotation.x = Math.PI / 2;
+    beacon.position.set(goal.x, goal.y, 0.008);
+    gl.pathGroup.add(beacon);
+  }
+
+  function renderThreeScene(poseInfo) {
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(240, Math.round(rect.width || 900));
+    const cssH = Math.max(220, Math.round(rect.height || 490));
+    if (cssW !== state.viewW || cssH !== state.viewH) {
+      state.viewW = cssW;
+      state.viewH = cssH;
+      gl.renderer.setSize(cssW, cssH, false);
+      gl.camera.aspect = cssW / cssH;
+      gl.camera.updateProjectionMatrix();
+    }
+
+    const { q15, clipXY } = poseInfo;
+    const effImuRad = state.applyCalib ? 0.0 : (state.imuBiasDeg * Math.PI) / 180.0;
+    const hdg = state.duckYaw;
+    const cH = Math.cos(hdg), sH = Math.sin(hdg);
+    const dxClip = cH * (clipXY[0] * 0.55) - sH * (clipXY[1] * 0.55);
+    const dyClip = sH * (clipXY[0] * 0.55) + cH * (clipXY[1] * 0.55);
+    const bx = Math.max(-1.05, Math.min(1.05, state.duckXY[0] + dxClip));
+    const by = Math.max(-1.05, Math.min(1.05, state.duckXY[1] + dyClip));
+
+    // Apply all 15 exact Z-hinge joint angles to articulated CAD rig
+    for (let j = 0; j < 15; j++) {
+      if (gl.jointPivots[j]) gl.jointPivots[j].rotation.z = q15[j];
+    }
+
+    // Place trunk & dynamically ground lowest foot sole corner cleanly onto z = 0 floor plane!
+    gl.duckRoot.position.set(bx, by, 0.12);
+    gl.duckRoot.rotation.set(0, 0, hdg);
+    gl.duckTiltGroup.rotation.set(0, effImuRad * 0.65, 0);
+    gl.duckRoot.updateMatrixWorld(true);
+
+    let minY = 999.0;
+    const solePtsL = [[-0.032, -0.022, -0.034], [0.018, -0.022, -0.034], [-0.032, 0.008, -0.034], [0.018, 0.008, -0.034]];
+    const solePtsR = [[-0.032, -0.008, -0.034], [0.018, -0.008, -0.034], [-0.032, 0.022, -0.034], [0.018, 0.022, -0.034]];
+    if (gl.ankleLeftNode) {
+      for (const pt of solePtsL) {
+        gl.soleTestVec.set(pt[0], pt[1], pt[2]);
+        gl.ankleLeftNode.localToWorld(gl.soleTestVec);
+        if (gl.soleTestVec.y < minY) minY = gl.soleTestVec.y;
+      }
+    }
+    if (gl.ankleRightNode) {
+      for (const pt of solePtsR) {
+        gl.soleTestVec.set(pt[0], pt[1], pt[2]);
+        gl.ankleRightNode.localToWorld(gl.soleTestVec);
+        if (gl.soleTestVec.y < minY) minY = gl.soleTestVec.y;
+      }
+    }
+    if (minY < 900.0) {
+      gl.duckRoot.position.z += (0.001 - minY);
+    }
+
+    syncThreePath();
+
+    // Smooth orbit camera centered on the articulated Microduck in Three.js Y-up world space
+    const tgtX = bx;
+    const tgtY = 0.145;
+    const tgtZ = -by;
+    const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
+    const cy = Math.cos(state.yaw), sy = Math.sin(state.yaw);
+    gl.camera.position.set(
+      tgtX + state.dist * cp * cy,
+      tgtY + state.dist * sp,
+      tgtZ + state.dist * cp * sy,
+    );
+    gl.camera.lookAt(tgtX, tgtY, tgtZ);
+    gl.renderer.render(gl.scene, gl.camera);
+    return { bx, by, hdg };
+  }
+
+  // --- Graceful Canvas 2D Fallback (used ONLY if WebGL/CDN fails) ---
+  let ctx2d = null;
+  function initCanvas2DFallback() {
+    ctx2d = canvas.getContext("2d");
+    state.rendererKind = "canvas2d";
+  }
+
+  function renderCanvas2DScene(poseInfo) {
+    if (!ctx2d) return { bx: state.duckXY[0], by: state.duckXY[1], hdg: state.duckYaw };
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(240, Math.round(rect.width || 900));
+    const cssH = Math.max(220, Math.round(rect.height || 490));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+    state.viewW = cssW;
+    state.viewH = cssH;
+
+    const project = (p) => {
+      const cy = Math.cos(state.yaw + 0.8), sy = Math.sin(state.yaw + 0.8);
+      const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
+      const x1 = p[0] * cy - p[1] * sy;
+      const y1 = p[0] * sy + p[1] * cy;
+      const z1 = p[2] - 0.14;
+      const y2 = y1 * cp - z1 * sp;
+      const z2 = y1 * sp + z1 * cp;
+      const d = state.dist * 1.9 + y2;
+      const s = (Math.min(cssW, cssH) * 1.25) / Math.max(0.35, d);
+      return [cssW * 0.5 + x1 * s, cssH * 0.62 - z2 * s];
+    };
+    const line = (a, b, col, w) => {
+      const pa = project(a), pb = project(b);
+      ctx2d.strokeStyle = col; ctx2d.lineWidth = w; ctx2d.lineCap = "round";
+      ctx2d.beginPath(); ctx2d.moveTo(pa[0], pa[1]); ctx2d.lineTo(pb[0], pb[1]); ctx2d.stroke();
+    };
+    ctx2d.fillStyle = state.activeTheme.bg || "#10151F";
+    ctx2d.fillRect(0, 0, cssW, cssH);
     for (let i = -6; i <= 6; i++) {
       const v = i * 0.2;
-      drawLine3D([v, -1.2, 0], [v, 1.2, 0], gridCol, 1);
-      drawLine3D([-1.2, v, 0], [1.2, v, 0], gridCol, 1);
+      line([v, -1.2, 0], [v, 1.2, 0], "#1E293B", 1);
+      line([-1.2, v, 0], [1.2, v, 0], "#1E293B", 1);
     }
-
-    // Painter-sort obstacles back-to-front by camera depth
-    const sortedObs = [...state.obstacles].sort((a, b) => project3D([b.x, b.y, 0.1])[2] - project3D([a.x, a.y, 0.1])[2]);
-    for (const o of sortedObs) {
-      drawObstacleProp(o);
-    }
-
-    if (state.path.length > 1) {
-      for (let i = 0; i < state.path.length - 1; i++) {
-        drawLine3D([state.path[i][0], state.path[i][1], 0.008], [state.path[i + 1][0], state.path[i + 1][1], 0.008], "#34D399", 3);
-      }
-      const goal = state.path[state.path.length - 1];
-      drawJointDot([goal[0], goal[1], 0.015], 5, "#10B981");
-    }
-
-    const { q15, clipXY, residualTiltDeg, emoSafetyScale, frameIdx, totalFrames, fps } = samplePose15AndOffset();
-    const effImuRad = state.applyCalib ? 0.0 : (state.imuBiasDeg * Math.PI) / 180.0;
-    const bodyTilt = effImuRad * 0.65;
+    const { q15, clipXY } = poseInfo;
     const hdg = state.duckYaw;
-    const clipWorld = rotZ([clipXY[0] * 0.55, clipXY[1] * 0.55, 0.0], hdg);
-    const bx = Math.max(-1.05, Math.min(1.05, state.duckXY[0] + clipWorld[0]));
-    const by = Math.max(-1.05, Math.min(1.05, state.duckXY[1] + clipWorld[1]));
-    const base = [bx, by, 0.155];
-    const toWorld = (localV) => add3(base, rotZ(rotY(localV, bodyTilt), hdg));
+    const bx = Math.max(-1.05, Math.min(1.05, state.duckXY[0] + clipXY[0] * 0.55));
+    const by = Math.max(-1.05, Math.min(1.05, state.duckXY[1] + clipXY[1] * 0.55));
+    line([bx, by, 0.01], [bx, by, 0.16], "#F8FAFC", 10);
+    line([bx, by, 0.16], [bx + 0.05 * Math.cos(hdg), by + 0.05 * Math.sin(hdg), 0.24 + q15[5] * 0.04], "#E89B22", 7);
+    return { bx, by, hdg };
+  }
 
-    // Soft ground shadow ellipse under trunk
-    const shadowP = project3D([bx, by, 0.002]);
-    ctx.fillStyle = "rgba(0, 0, 0, 0.34)";
-    ctx.beginPath();
-    ctx.ellipse(shadowP[0], shadowP[1], 24 * state.zoom, 11 * state.zoom, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Full 15-DOF articulated leg kinematics (hip_yaw, hip_roll, hip_pitch, knee, ankle)
-    const drawLeg = (sideSign, hyaw, hroll, hpitch, kneeA, ankleA) => {
-      const hipLocal = [0.0, sideSign * 0.048, -0.015];
-      const thighVec = rotZ(rotX(rotY([0, 0, -0.068], hpitch), hroll), hyaw);
-      const kneeLocal = add3(hipLocal, thighVec);
-      const shinVec = rotZ(rotX(rotY([0, 0, -0.070], hpitch + kneeA), hroll), hyaw);
-      const ankleLocal = add3(kneeLocal, shinVec);
-      const toeVec = rotZ(rotX(rotY([0.048, 0, 0], hpitch + kneeA + ankleA), hroll), hyaw);
-      const toeLocal = add3(ankleLocal, toeVec);
-
-      const hipW = toWorld(hipLocal);
-      const kneeW = toWorld(kneeLocal);
-      const ankleW = toWorld(ankleLocal);
-      const toeW = toWorld(toeLocal);
-      ankleW[2] = Math.max(0.012, ankleW[2]);
-      toeW[2] = Math.max(0.008, toeW[2]);
-
-      drawLine3D(base, hipW, "#CBD5E1", 5);
-      drawLine3D(hipW, kneeW, "#E2E8F0", 6);
-      drawLine3D(kneeW, ankleW, "#94A3B8", 5);
-      drawLine3D(ankleW, toeW, "#E89B22", 7);
-      drawJointDot(hipW, 4, "#F59E0B");
-      drawJointDot(kneeW, 4, "#38BDF8");
-    };
-    drawLeg(1, q15[0], q15[1], q15[2], q15[3], q15[4]);
-    drawLeg(-1, q15[10], q15[11], -q15[12], -q15[13], -q15[14]);
-
-    // Trunk + 4-DOF neck/head + actuated mouth-v1 beak in robot heading frame
-    const neckLocal = [0.015, 0.0, 0.055];
-    const headRel = rotY(rotX([0, 0, 0.075], q15[8]), q15[5]);
-    const headLocal = add3(neckLocal, headRel);
-    const beakRot = (v) => rotZ(rotX(rotY(v, q15[5] + q15[6]), q15[8]), q15[7]);
-    const upperBeakW = toWorld(add3(headLocal, beakRot([0.068, 0, 0.012 + q15[9] * 0.045])));
-    const lowerBeakW = toWorld(add3(headLocal, beakRot([0.062, 0, -0.008 - q15[9] * 0.055])));
-
-    const neckW = toWorld(neckLocal);
-    const headW = toWorld(headLocal);
-    drawLine3D(base, neckW, "#F8FAFC", 11);
-    drawLine3D(neckW, headW, "#CBD5E1", 7);
-    drawJointDot(headW, 13, "#F8FAFC");
-    drawLine3D(headW, upperBeakW, "#E89B22", 6);
-    drawLine3D(headW, lowerBeakW, "#D97706", 5);
-
-    // Sync timeline scrubber & frame readout
+  function updateHudAndScrubber(poseInfo, posOut) {
+    const { q15, residualTiltDeg, emoSafetyScale, frameIdx, totalFrames, fps } = poseInfo;
     if (Number(timelineSlider.max) !== Math.max(0, totalFrames - 1)) {
       timelineSlider.max = String(Math.max(0, totalFrames - 1));
     }
@@ -490,15 +941,26 @@
     const fStr = String(frameIdx + 1).padStart(3, "0");
     frameReadout.textContent = `f ${fStr} / ${totalFrames} · ${(frameIdx / fps).toFixed(2)}s`;
 
-    // DOM-safe textContent HUD updates (zero HTML injection surface)
     const clipName = getActiveClip()?.clip_id || state.activeClip;
+    const cadLabel = state.rendererKind === "webgl" ? "15-DOF CAD (WebGL)" : "15-DOF Fallback (2D)";
+    if (state.driveMode === "onnx" && state.onnx.ready) {
+      hudModeVal.textContent = `Live WASM ONNX (v4_pi_fast · ${state.onnx.lastInferMs.toFixed(2)} ms)`;
+      hudModeTail.textContent = ` · Track RMSE ${state.onnx.trackRmseDeg.toFixed(1)}° · ${cadLabel}`;
+    } else if (state.driveMode === "onnx" && state.onnx.loading) {
+      hudModeVal.textContent = "Loading onnxruntime-web WASM (521 KiB)...";
+      hudModeTail.textContent = ` · ${cadLabel}`;
+    } else {
+      hudModeVal.textContent = "Kinematic Replay (Held-Out Bank Trajectory)";
+      hudModeTail.textContent = ` · ${cadLabel}`;
+    }
+
     const arrestTag = residualTiltDeg >= 25.0
       ? " [BALANCE ARREST: EMOTION ZEROED]"
       : (emoSafetyScale < 1.0 ? ` [ATTEN ${(emoSafetyScale * 100).toFixed(0)}%]` : "");
     hudL2Text.textContent = `World: ${state.activeWorldLabel} · Clip: ${clipName} · Emotion: ${state.activeEmotion || "idle"}`;
-    hudL2Warn.textContent = arrestTag;
+    hudL2Warn.textContent = arrestTag + (state.onnx.error ? ` [WASM ERR: ${state.onnx.error}]` : "");
     hudL3.textContent = `Backlash: ±${state.backlashDeg.toFixed(1)}° · IMU Drift: ${residualTiltDeg.toFixed(1)}° (${state.applyCalib ? "calibrated" : "uncalibrated"})`;
-    hudL4.textContent = `Beak: ${(q15[9] * 57.3).toFixed(1)}° · Heading: ${(hdg * 57.3).toFixed(0)}° · Pos: (${bx.toFixed(2)}, ${by.toFixed(2)}) m`;
+    hudL4.textContent = `Beak: ${(q15[9] * 57.3).toFixed(1)}° · Heading: ${(posOut.hdg * 57.3).toFixed(0)}° · Pos: (${posOut.bx.toFixed(2)}, ${posOut.by.toFixed(2)}) m`;
   }
 
   function drawMap() {
@@ -539,7 +1001,6 @@
     mctx.beginPath();
     mctx.arc(dx, dy, 6, 0, Math.PI * 2);
     mctx.fill();
-    // Square 1:1 heading arrow (zero diagonal aspect distortion!)
     mctx.strokeStyle = "#FDE68A";
     mctx.lineWidth = 2;
     mctx.beginPath();
@@ -577,8 +1038,18 @@
           state.duckXY[1] += (dy / dist) * (0.45 * dt * state.speed);
         }
       }
+      if (state.driveMode === "onnx" && state.onnx.ready && !state.onnx.runningStep) {
+        state.onnx.accumS += dt * state.speed;
+        if (state.onnx.accumS >= 0.02) {
+          state.onnx.accumS = state.onnx.accumS % 0.02;
+          runOneOnnxTick(state.clipTimeS);
+        }
+      }
     }
-    drawScene();
+
+    const poseInfo = samplePose15AndOffset();
+    const posOut = state.rendererKind === "webgl" ? renderThreeScene(poseInfo) : renderCanvas2DScene(poseInfo);
+    updateHudAndScrubber(poseInfo, posOut);
     drawMap();
     requestAnimationFrame(tick);
   }
@@ -606,9 +1077,11 @@
       state.duckXY = [0.0, 0.0];
       state.duckYaw = 0.0;
       state.navAnchorMode = false;
+      rebuildThreeWorldProps();
     };
     setWorld(Object.keys(worlds)[0]);
 
+    // Populate UI controls immediately on first paint so sidebar never blocks on WebGL/CDN download
     Object.entries(worlds).forEach(([wk, winfo]) => {
       const b = document.createElement("button");
       b.type = "button";
@@ -657,6 +1130,7 @@
         state.activeClip = k;
         state.clipTimeS = 0.0;
         state.navAnchorMode = false;
+        if (state.onnx.ready) resetOnnxStateForClip();
         clipHost.querySelectorAll(".pill-btn").forEach((el) => el.classList.toggle("is-active", el === b));
       };
       clipHost.appendChild(b);
@@ -676,7 +1150,22 @@
       emoHost.appendChild(b);
     });
 
-    // Playback controls: Play/Pause, Scrubber, Speed, Camera Presets
+    // Mode toggle: Kinematic Replay vs Live In-Browser WASM ONNX Policy
+    document.querySelectorAll("#mode-group button").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const mode = btn.dataset.mode || "kinematic";
+        state.driveMode = mode;
+        document.querySelectorAll("#mode-group button").forEach((el) => el.classList.toggle("is-active", el === btn));
+        if (mode === "onnx") {
+          const ok = await ensureOnnxSessionReady();
+          if (ok) {
+            resetOnnxStateForClip();
+            await runOneOnnxTick(state.clipTimeS);
+          }
+        }
+      });
+    });
+
     const updatePlayBtn = () => {
       playPauseBtn.textContent = state.playing ? "Pause" : "Play";
       playPauseBtn.classList.toggle("is-active", state.playing);
@@ -689,6 +1178,7 @@
       const clip = getActiveClip();
       const fps = clip?.fps || 25;
       state.clipTimeS = Number(e.target.value) / fps;
+      if (state.onnx.ready) resetOnnxStateForClip();
     });
     document.querySelectorAll("#speed-group button").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -702,7 +1192,7 @@
         const preset = CAM_PRESETS[key === "reset" ? "iso" : key] || CAM_PRESETS.iso;
         state.yaw = preset.yaw;
         state.pitch = preset.pitch;
-        state.zoom = preset.zoom;
+        state.dist = preset.dist;
         const activeKey = key === "reset" ? "iso" : key;
         document.querySelectorAll("#cam-group button").forEach((el) => el.classList.toggle("is-active", el.dataset.cam === activeKey));
       });
@@ -729,12 +1219,12 @@
     window.addEventListener("pointermove", (e) => {
       if (!state.dragging) return;
       state.yaw += (e.clientX - state.lastMouse[0]) * 0.008;
-      state.pitch = Math.max(0.05, Math.min(1.18, state.pitch + (e.clientY - state.lastMouse[1]) * 0.006));
+      state.pitch = Math.max(0.05, Math.min(1.42, state.pitch + (e.clientY - state.lastMouse[1]) * 0.006));
       state.lastMouse = [e.clientX, e.clientY];
     });
     canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
-      state.zoom = Math.max(0.6, Math.min(1.8, state.zoom - e.deltaY * 0.001));
+      state.dist = Math.max(0.42, Math.min(2.2, state.dist + e.deltaY * 0.0008));
     }, { passive: false });
 
     mapCanvas.addEventListener("click", (e) => {
@@ -750,6 +1240,14 @@
         astarStatus.textContent = `Goal (${wx.toFixed(2)}, ${wy.toFixed(2)}) m is inside an obstacle inflation zone.`;
       }
     });
+
+    // Initialize Three.js WebGL 15-DOF CAD Renderer (with automatic Canvas 2D fallback)
+    try {
+      await initThreeWebGL();
+    } catch (err) {
+      console.warn("WebGL CAD init fell back to 2D:", err);
+      initCanvas2DFallback();
+    }
 
     requestAnimationFrame(tick);
   }

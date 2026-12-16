@@ -68,7 +68,7 @@ int main(int argc, char** argv) {
             require_onnx = true;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: robotd [--onnx <policy.onnx>] [--calib <hardware_calibration.json>] "
-                         "[--transport shm|dynamixel|synthetic] [--dxl-port /dev/ttyAMA0] "
+                         "[--transport shm|dynamixel|synthetic|stdio] [--dxl-port /dev/ttyAMA0] "
                          "[--max-slew <rad>] [--benchmark <iters>] [--verify-golden <golden.json>] "
                          "[--ort-lib <onnxruntime.dll|libonnxruntime.so>] [--require-onnx]\n";
             return 0;
@@ -123,6 +123,72 @@ int main(int argc, char** argv) {
                   << ", obs=" << policy.obs_dim() << " -> act=" << policy.act_dim() << "): "
                   << "mean=" << mean_us << " us/step (" << (1e6 / std::max(1e-3, mean_us)) << " Hz)"
                   << " | p50=" << pct(0.50) << " us | p95=" << pct(0.95) << " us | p99=" << pct(0.99) << " us\n";
+        return 0;
+    }
+
+    if (transport_mode == "stdio") {
+        // Cross-platform closed-loop Hardware-in-the-Loop (HIL) bridge over line-delimited stdin/stdout.
+        // Input  (41 floats): gyro[3] grav[3] qpos[15] qvel[15] battery_v vx vy wz mouth_cmd
+        // Output (18 values): target_q[15] arrest(0|1) tilt_deg inference_us
+        microduck::HardwareCalibrationData hil_calib{};
+        if (!calib_path.empty()) {
+            hil_calib.load_from_json(calib_path);
+        }
+        if (require_onnx && !policy.is_onnx_active()) {
+            std::cerr << "[robotd] ERROR: --require-onnx set in stdio HIL mode, but ONNX policy is not loaded.\n";
+            return 3;
+        }
+        std::array<float, MICRODUCK_NUM_DOFS> last_act{};
+        std::array<float, MICRODUCK_NUM_DOFS> prev_tgt = microduck::MOUTH_V1_DEFAULT_QPOS;
+        std::vector<float> obs_buf(std::max<size_t>(65, policy.obs_dim()), 0.0f);
+        std::array<float, MICRODUCK_NUM_DOFS> raw_act{};
+        std::array<float, MICRODUCK_NUM_DOFS> tgt_out{};
+        constexpr float HIL_ARREST_DEG = 25.0f;
+
+        std::ios::sync_with_stdio(false);
+        std::cin.tie(nullptr);
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line.empty()) continue;
+            std::istringstream iss(line);
+            float gyro[3]{}, grav[3]{}, qpos[15]{}, qvel[15]{}, batt_v = 7.4f, cmd_vel[3]{}, mouth_cmd = 0.0f;
+            bool ok = true;
+            for (int k = 0; k < 3; ++k) ok = ok && static_cast<bool>(iss >> gyro[k]);
+            for (int k = 0; k < 3; ++k) ok = ok && static_cast<bool>(iss >> grav[k]);
+            for (int j = 0; j < 15; ++j) ok = ok && static_cast<bool>(iss >> qpos[j]);
+            for (int j = 0; j < 15; ++j) ok = ok && static_cast<bool>(iss >> qvel[j]);
+            ok = ok && static_cast<bool>(iss >> batt_v >> cmd_vel[0] >> cmd_vel[1] >> cmd_vel[2] >> mouth_cmd);
+            if (!ok) continue;
+
+            hil_calib.apply_imu_bias(grav);
+            hil_calib.apply_gyro_bias(gyro);
+            const float tilt_deg = microduck::compute_tilt_deg_from_grav(grav);
+            const bool arrest = (tilt_deg > HIL_ARREST_DEG) || (batt_v < hil_calib.brownout_cutoff_v);
+            if (arrest) {
+                cmd_vel[0] = 0.0f;
+                cmd_vel[1] = 0.0f;
+                cmd_vel[2] = 0.0f;
+            }
+
+            std::fill(obs_buf.begin(), obs_buf.end(), 0.0f);
+            microduck::assemble_velocity_obs_65(
+                gyro, grav, qpos, qvel, last_act.data(), cmd_vel, hil_calib, obs_buf.data(), mouth_cmd
+            );
+            const uint64_t t0 = get_time_ns();
+            policy.infer(obs_buf.data(), obs_buf.size(), raw_act.data(), raw_act.size());
+            const float inf_us = static_cast<float>(get_time_ns() - t0) / 1000.0f;
+
+            microduck::compute_calibrated_targets_15(
+                raw_act.data(), prev_tgt.data(), hil_calib, 1.0f, max_slew_rad, tgt_out.data()
+            );
+            prev_tgt = tgt_out;
+            last_act = raw_act;
+
+            for (int j = 0; j < 15; ++j) {
+                std::cout << tgt_out[j] << ' ';
+            }
+            std::cout << (arrest ? 1 : 0) << ' ' << tilt_deg << ' ' << inf_us << '\n' << std::flush;
+        }
         return 0;
     }
 

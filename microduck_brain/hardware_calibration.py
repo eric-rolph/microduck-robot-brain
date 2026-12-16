@@ -476,20 +476,37 @@ def run_live_calibration(
         raise ConnectionError(f"Could not connect to Pollen robotd at {endpoint}")
 
     grav_list: list[np.ndarray] = []
+    gyro_list: list[np.ndarray] = []
     qpos_list: list[np.ndarray] = []
     curr_list: list[float] = []
     volt_list: list[float] = []
 
     try:
+        # Real Pollen robotd only streams `robot.state` after explicit `robot.subscribe`!
+        client.subscribe_state(lambda _s: None, hz=50)
+        wait_deadline = time.monotonic() + 2.5
+        while not client.last_state and time.monotonic() < wait_deadline:
+            time.sleep(0.02)
+        if not client.last_state:
+            raise TimeoutError(f"No robot.state telemetry received from Pollen robotd at {endpoint}")
+
         for _ in range(max(10, num_samples)):
             state = client.last_state or {}
-            grav = state.get("safety", {}).get("gravity", [0.0, 0.0, -1.0])
-            qpos = state.get("joints", {}).get("position", [0.0] * 15)
-            batt = state.get("battery", {})
+            safety = state.get("safety", {}) if isinstance(state.get("safety"), dict) else {}
+            imu = state.get("imu", {}) if isinstance(state.get("imu"), dict) else {}
+            grav = safety.get("gravity") or imu.get("gravity") or [0.0, 0.0, -1.0]
+            gyro = imu.get("gyro") or safety.get("gyro")
+            joints = state.get("joints", {}) if isinstance(state.get("joints"), dict) else {}
+            qpos = joints.get("position") or state.get("joint_positions") or [0.0] * 15
+            batt = state.get("battery", {}) if isinstance(state.get("battery"), dict) else {}
+
             grav_list.append(np.asarray(grav, dtype=np.float64)[:3])
+            if gyro is not None and len(gyro) >= 3:
+                gyro_list.append(np.asarray(gyro, dtype=np.float64)[:3])
             qpos_list.append(np.asarray(qpos, dtype=np.float64)[:15])
-            if "voltage" in batt:
-                volt_list.append(float(batt["voltage"]))
+            bv = batt.get("volts", batt.get("voltage", state.get("battery_volts")))
+            if bv is not None:
+                volt_list.append(float(bv))
                 curr_list.append(float(batt.get("current", 0.6)))
             time.sleep(0.02)
     finally:
@@ -502,6 +519,7 @@ def run_live_calibration(
         else np.zeros(n_dof, dtype=np.float64)
     )
     roll_bias, pitch_bias = estimate_imu_bias(np.stack(grav_list, axis=0))
+    gyro_bias = np.mean(np.stack(gyro_list, axis=0), axis=0).tolist() if gyro_list else [0.0, 0.0, 0.0]
     offsets = estimate_joint_offsets(np.stack(qpos_list, axis=0), nom)
     if len(volt_list) >= 2:
         v_oc, r_int = estimate_battery_model(np.asarray(curr_list), np.asarray(volt_list))
@@ -514,6 +532,7 @@ def run_live_calibration(
         joint_names=list(DEFAULT_JOINT_NAMES_15[:n_dof]),
         imu_roll_bias_rad=roll_bias,
         imu_pitch_bias_rad=pitch_bias,
+        imu_gyro_bias_rad_s=[float(x) for x in gyro_bias],
         joint_zero_offsets_rad=offsets.tolist(),
         joint_backlash_deg=[0.0] * n_dof,
         battery_v_oc=v_oc,

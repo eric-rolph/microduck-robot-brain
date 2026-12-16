@@ -690,9 +690,19 @@ def test_custom_worlds_no_soccer_regression_and_astar_routing(tmp_path: Path) ->
         srv.stop()
         sb.close()
 
-    # Browser 3D twin data payload & truthful HUD check
+    # Browser 3D twin CAD + WASM ONNX data payload & truthful HUD check
     twin_js = (ROOT / "hf_space_showcase" / "twin.js").read_text(encoding="utf-8")
     assert "Kinematic Replay" in twin_js
+    assert "Live WASM ONNX" in twin_js and "onnxruntime-web" in twin_js
     assert "hip_yaw" in twin_js and "duckYaw" in twin_js
     payload = json.loads((ROOT / "hf_space_showcase" / "data" / "twin_demo_clips.json").read_text(encoding="utf-8"))
     assert len(payload["clips"]) >= 4 and len(payload["emotions"]) >= 8 and len(payload["worlds"]) >= 3
+    assert payload["onnx_meta"]["obs_dim"] == 124 and payload["onnx_meta"]["action_dim"] == 15
+    assert (ROOT / "hf_space_showcase" / "data" / "universal_duckmotion_v4_pi_fast.onnx").is_file()
+    cad = json.loads((ROOT / "hf_space_showcase" / "data" / "microduck_cad_15dof.json").read_text(encoding="utf-8"))
+    cad_bin = (ROOT / "hf_space_showcase" / "data" / "microduck_cad_15dof.bin").read_bytes()
+    assert len(cad["bodies"]) == 16 and len(cad["joint_names"]) == 15 and len(cad_bin) < 600_000
+    for b in cad["bodies"]:
+        for part in b["parts"]:
+            assert part["v_off"] + part["v_cnt"] * 6 <= len(cad_bin)
+            assert part["i_off"] + part["i_cnt"] * 2 <= len(cad_bin)

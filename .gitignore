@@ -31,6 +31,7 @@ events.out.tfevents.*
 !models/official_pollen_v2026_12/*.onnx
 !models/colab_visuomotor/*.onnx
 !models/universal_duckmotion/**/*.onnx
+!hf_space_showcase/data/universal_duckmotion_v4_pi_fast.onnx
 !microduck_brain/sim/mjcf/assets/**
 
 # Raw third-party mocap downloads, local TTS voice packs & heavy LLM adapter weights

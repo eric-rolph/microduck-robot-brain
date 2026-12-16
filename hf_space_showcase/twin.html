@@ -263,15 +263,15 @@
     <div class="section-head" style="margin-bottom: 12px;">
       <h2>Interactive 15-DOF Microduck Browser Twin</h2>
       <p class="section-lead">
-        Client-side 15-DOF kinematic replay of held-out Universal DuckMotion trajectories, Pollen-compatible audio-synced emotions (with live 16°–25° balance-arrest cutoff), preset &amp; drag-and-drop <code>.obj</code> obstacle worlds, and 8-connected A* path planning directly in your browser.
+        Articulated 15-DOF Pollen Microduck CAD meshes rendered in WebGL with held-out Universal DuckMotion trajectories, live client-side <code>onnxruntime-web</code> WASM policy execution (<code>521 KiB</code>), audio-synced emotions with 16°–25° balance-arrest safety, preset &amp; drag-and-drop <code>.obj</code> obstacle worlds, and 8-connected A* path planning.
       </p>
     </div>
 
     <div class="twin-layout">
       <div class="twin-viewport" id="twin-viewport">
         <div class="twin-stage-wrap">
-          <canvas id="twin-3d" width="900" height="540" aria-label="Interactive 3D Microduck viewport"></canvas>
-          <div class="twin-hud" id="twin-hud" aria-live="polite">Loading held-out trajectories...</div>
+          <canvas id="twin-3d" width="900" height="540" aria-label="Interactive 3D Microduck CAD viewport"></canvas>
+          <div class="twin-hud" id="twin-hud" aria-live="polite">Loading 15-DOF Microduck CAD &amp; trajectories...</div>
         </div>
 
         <div class="twin-controls-bar">
@@ -281,6 +281,11 @@
             <span class="frame-readout" id="frame-readout">f 000 / 120 · 0.00s</span>
           </div>
           <div class="ctrl-toolbar">
+            <div class="ctrl-group" id="mode-group" role="group" aria-label="Inference mode">
+              <span class="ctrl-label">Drive</span>
+              <button type="button" class="dark-btn is-active" data-mode="kinematic">Kinematic Replay</button>
+              <button type="button" class="dark-btn" data-mode="onnx" id="btn-onnx-mode">Live WASM ONNX (521 KiB)</button>
+            </div>
             <div class="ctrl-group" id="speed-group" role="group" aria-label="Playback speed">
               <span class="ctrl-label">Speed</span>
               <button type="button" class="dark-btn" data-speed="0.5">0.5×</button>

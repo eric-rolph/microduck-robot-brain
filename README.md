@@ -241,14 +241,26 @@ Package the lightweight runtime, C++20 `robotd` sources, `521 KiB` `v4_pi_fast.o
 ```bash
 # Factory Pollen Microduck (Rockchip RK3566 + INT8 detector + RKNN converter package)
 python scripts/export_rknn_detector.py --calib-frames 8
-./scripts/deploy_to_rk3566.sh duck@microduck.local
+./scripts/deploy_to_rk3566.sh duck@microduck.local      # Linux / macOS / WSL
+# Windows PowerShell: .\scripts\deploy_to_rk3566.ps1 -TargetHost duck@microduck.local
 
 # Custom Raspberry Pi CM4/CM5 carrier build
 python scripts/build_cm4_bundle.py --output output/microduck_cm4_bundle.tar.gz
 ./scripts/deploy_to_cm4.sh duck@microduck.local
 ```
 
-Calibrate IMU resting bias and 15-DOF joint zero trims on level ground, verify hardware gates, and start the interactive brain:
+Rehearse the exact Day-1 hardware bring-up commands locally against 50 Hz MuJoCo BAM M6 physics before hardware arrives:
+
+```bash
+# Terminal 1: Start MuJoCo-backed mock Pollen RK3566 robotd + tofd TCP daemons
+python scripts/mock_pollen_robotd.py --imu-roll-bias-deg 2.2 --imu-pitch-bias-deg -1.5 --backlash-deg 1.0
+
+# Terminal 2: Run the real pre-flight checks, live calibration, and interactive brain
+python scripts/check_physical_duck.py --target rk3566 --endpoint 127.0.0.1:8088 --tof-endpoint 127.0.0.1:8089
+microduck-calibrate --live --endpoint 127.0.0.1:8088 --output output/day1_rehearsal_calib.json
+```
+
+On physical hardware, calibrate IMU resting bias and 15-DOF joint zero trims on level ground, verify hardware gates, and start the interactive brain:
 
 ```bash
 microduck-calibrate --live --output config/hardware_calibration.json
@@ -257,7 +269,7 @@ python scripts/check_physical_duck.py --target rk3566   # or default --target cm
 python scripts/run_physical_microduck.py --target rk3566 --interactive --dashboard
 ```
 
-For factory RK3566 memory budgets and NPU conversion, see [docs/rk3566_pollen_deployment.md](docs/rk3566_pollen_deployment.md). For manual kernel tuning (`isolcpus=3 nohz_full=3 rcu_nocbs=3`), `cyclictest` verification, and brownout thresholds, see [docs/physical_robot_setup.md](docs/physical_robot_setup.md).
+For the step-by-step unboxing and safe first-power procedure, see [docs/day1_bringup_checklist.md](docs/day1_bringup_checklist.md). For factory RK3566 memory budgets and NPU conversion, see [docs/rk3566_pollen_deployment.md](docs/rk3566_pollen_deployment.md). For manual kernel tuning (`isolcpus=3 nohz_full=3 rcu_nocbs=3`), `cyclictest` verification, and brownout thresholds, see [docs/physical_robot_setup.md](docs/physical_robot_setup.md).
 
 ---
 
