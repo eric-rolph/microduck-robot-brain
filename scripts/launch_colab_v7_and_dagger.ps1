@@ -12,12 +12,13 @@ param(
     [string]$Track = "both",
     [ValidateSet("L4", "A100", "T4", "G4", "H100")]
     [string]$Gpu = "L4",
-    [string[]]$FallbackGpus = @("A100", "T4"),
-    [int]$V7Iters = 25000,
+    [string[]]$FallbackGpus = @("A100", "G4", "T4"),
+    [int]$V7Iters = 3000,
     [int]$DaggerRounds = 5
 )
 
 $ErrorActionPreference = "Stop"
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $ColabBin = "$env:USERPROFILE\.local\bin\colab.exe"
 if (-not (Test-Path $ColabBin)) { $ColabBin = "colab" }
 
@@ -47,7 +48,8 @@ function New-ColabSessionWithFallback {
 function Invoke-ColabPythonFile {
     param([string]$SessionName, [string]$PyCode, [string[]]$EnvPairs = @())
     $tmpPy = Join-Path $env:TEMP ("colab_boot_" + [guid]::NewGuid().ToString("N") + ".py")
-    Set-Content -Path $tmpPy -Value $PyCode -Encoding UTF8
+    # Write strict BOM-less UTF-8 (PowerShell 5.1 Set-Content -Encoding UTF8 prepends EF BB BF BOM, breaking ipykernel!)
+    [System.IO.File]::WriteAllText($tmpPy, ($PyCode -replace "`r`n", "`n"), $Utf8NoBom)
     try {
         $argsList = @("exec", "-s", $SessionName, "--timeout", "0")
         foreach ($ep in $EnvPairs) {
@@ -69,7 +71,7 @@ Write-Host "Checking Google Colab GPU compute balance..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path "output" | Out-Null
 $HfTokPath = Join-Path $env:TEMP "microduck_hf_tok.txt"
 $HfTok = python -c "from huggingface_hub import get_token; print(get_token() or '')"
-if ($HfTok) { Set-Content -Path $HfTokPath -Value $HfTok.Trim() -NoNewline }
+if ($HfTok) { [System.IO.File]::WriteAllText($HfTokPath, $HfTok.Trim(), $Utf8NoBom) }
 
 # Pack a compact source overlay archive (~790 KiB) so EVERY local sibling module in microduck_brain/
 # and duckmotion_factory/ is synced identically to Colab (zero unpushed-module skew!).
@@ -114,7 +116,7 @@ if not Path("/content/microduck_rl").exists():
     run("git clone --depth 1 https://github.com/pollen-robotics/microduck_rl.git /content/microduck_rl")
 run("uv sync --frozen || uv sync", cwd="/content/microduck_rl")
 run("uv pip install --python .venv/bin/python -q onnx onnxruntime onnxscript huggingface_hub scipy", cwd="/content/microduck_rl")
-iters = os.environ.get("V7_ITERS", "25000")
+iters = os.environ.get("V7_ITERS", "3000")
 run(f"PYTHONPATH=/content/repo:/content/microduck_rl .venv/bin/python /content/repo/scripts/colab_universal_duckmotion_v7_pi_fast.py --iters {iters}", cwd="/content/microduck_rl")
 '@
 

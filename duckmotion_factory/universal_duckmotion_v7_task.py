@@ -580,6 +580,7 @@ if _HAS_MJLAB:
         bank_npz_path: str | None = None,
         *,
         play: bool = False,
+        max_iterations: int = 3000,
     ) -> ManagerBasedRlEnvCfg:
         npz = bank_npz_path or os.environ.get(
             "UNIVERSAL_MOCAP_BANK_V7", "/content/universal_mocap_5k/universal_mocap_5k_train_v7_filtered.npz"
@@ -694,6 +695,10 @@ if _HAS_MJLAB:
                 params={"bias_range": (-0.018, 0.018), "asset_cfg": SceneEntityCfg("robot")},
             )
         cfg.events = events_dict
+        p1 = max(1, int(max_iterations * 0.25)) * NUM_STEPS_PER_ENV
+        p2 = max(2, int(max_iterations * 0.55)) * NUM_STEPS_PER_ENV
+        a1 = max(1, int(max_iterations * 0.35)) * NUM_STEPS_PER_ENV
+        a2 = max(2, int(max_iterations * 0.70)) * NUM_STEPS_PER_ENV
         cfg.curriculum = {
             "push_magnitude": CurriculumTermCfg(
                 func=microduck_mdp.push_curriculum,
@@ -701,8 +706,8 @@ if _HAS_MJLAB:
                     "event_name": "push_robot",
                     "push_stages": [
                         {"step": 0, "velocity_range": {"x": (-0.05, 0.05), "y": (-0.05, 0.05)}},
-                        {"step": 5000 * NUM_STEPS_PER_ENV, "velocity_range": {"x": (-0.18, 0.18), "y": (-0.18, 0.18)}},
-                        {"step": 12000 * NUM_STEPS_PER_ENV, "velocity_range": {"x": (-0.28, 0.28), "y": (-0.28, 0.28)}},
+                        {"step": p1, "velocity_range": {"x": (-0.18, 0.18), "y": (-0.18, 0.18)}},
+                        {"step": p2, "velocity_range": {"x": (-0.28, 0.28), "y": (-0.28, 0.28)}},
                     ],
                 },
             ),
@@ -712,8 +717,8 @@ if _HAS_MJLAB:
                     "reward_name": "action_rate_l2",
                     "weight_stages": [
                         {"step": 0, "weight": -0.06},
-                        {"step": 8000 * NUM_STEPS_PER_ENV, "weight": -0.10},
-                        {"step": 16000 * NUM_STEPS_PER_ENV, "weight": -0.14},
+                        {"step": a1, "weight": -0.10},
+                        {"step": a2, "weight": -0.14},
                     ],
                 },
             ),
@@ -721,12 +726,12 @@ if _HAS_MJLAB:
         cfg = make_backlash_variant(cfg, robot_cfg=MICRODUCK_WALK_BACKLASH_ROBOT_CFG)
         return cfg
 
-    def make_universal_duckmotion_v7_rl_cfg(max_iterations: int = 25000) -> RslRlOnPolicyRunnerCfg:
+    def make_universal_duckmotion_v7_rl_cfg(max_iterations: int = 3000) -> RslRlOnPolicyRunnerCfg:
         return RslRlOnPolicyRunnerCfg(
             seed=77,
             num_steps_per_env=NUM_STEPS_PER_ENV,
             max_iterations=max_iterations,
-            save_interval=2500,
+            save_interval=600,
             experiment_name="universal_duckmotion_v7_pi_fast",
             run_name="v7_root_anchor_history5",
             logger="tensorboard",
@@ -744,8 +749,8 @@ if _HAS_MJLAB:
                 clip_param=0.2,
                 entropy_coef=0.004,
                 num_learning_epochs=5,
-                num_mini_batches=8,
-                learning_rate=3.0e-4,
+                num_mini_batches=4,
+                learning_rate=1.0e-3,
                 schedule="adaptive",
                 gamma=0.99,
                 lam=0.95,

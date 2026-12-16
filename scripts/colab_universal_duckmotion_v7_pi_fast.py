@@ -186,10 +186,11 @@ def run_smoke_test(out_dir: Path) -> dict[str, Any]:
     return result
 
 
-def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000, stage_iters: int = 2500) -> None:
-    """Full Google Colab L4/A100 GPU pipeline (invoked inside Colab runtime)."""
+def run_colab_training(*, max_iterations: int = 3000, distill_steps: int = 1200, stage_iters: int = 600) -> None:
+    """Full Google Colab T4/L4/A100 GPU pipeline (invoked inside Colab runtime)."""
     from dataclasses import asdict
     import torch
+    import torch.nn as nn
     import torch.nn.functional as F
     from huggingface_hub import HfApi, hf_hub_download
 
@@ -197,10 +198,14 @@ def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000
     work_dir.mkdir(parents=True, exist_ok=True)
     log_dir = work_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    hf_tok = Path("/content/.hf_tok").read_text().strip() if Path("/content/.hf_tok").is_file() else os.environ.get("HF_TOKEN")
+    hf_tok = Path("/content/.hf_tok").read_text(encoding="utf-8-sig").strip() if Path("/content/.hf_tok").is_file() else os.environ.get("HF_TOKEN")
     api = HfApi(token=hf_tok) if hf_tok else None
 
-    print(f"[v7] Downloading 5K banks and physics-filtering on {torch.cuda.get_device_name(0)}...", flush=True)
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    gpu_name = torch.cuda.get_device_name(0)
+    default_envs = 6144 if vram_gb >= 36.0 else (4096 if vram_gb >= 20.0 else 2048)
+    num_envs = int(os.environ.get("V7_NUM_ENVS", str(default_envs)))
+    print(f"[v7] GPU={gpu_name} ({vram_gb:.1f} GB) -> num_envs={num_envs}, max_iters={max_iterations}", flush=True)
     train_raw = Path(
         hf_hub_download("SilentMrE/microduck-v4-checkpoints", "bank_5k/universal_mocap_5k_train.npz", token=hf_tok)
     )
@@ -223,8 +228,8 @@ def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000
         make_universal_duckmotion_v7_rl_cfg,
     )
 
-    cfg = make_universal_duckmotion_v7_env_cfg(str(train_v7), play=False)
-    cfg.scene.num_envs = int(os.environ.get("V7_NUM_ENVS", "4096"))
+    cfg = make_universal_duckmotion_v7_env_cfg(str(train_v7), play=False, max_iterations=max_iterations)
+    cfg.scene.num_envs = num_envs
     raw_env = ManagerBasedRlEnv(cfg=cfg, device="cuda:0")
     env = RslRlVecEnvWrapper(raw_env, clip_actions=10.0)
     rl_cfg = make_universal_duckmotion_v7_rl_cfg(max_iterations=max_iterations)
@@ -262,7 +267,24 @@ def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000
             )
 
     # On-policy DAgger distillation into compact 330-D -> 15-D v7_pi_fast student
-    teacher = runner.get_inference_policy(device="cuda:0")
+    alg = getattr(runner, "alg", None)
+    policy_mod = getattr(alg, "policy", None)
+    actor_sub = getattr(alg, "actor", None) or getattr(policy_mod, "actor", None)
+
+    class _TeacherWrap(nn.Module):
+        def __init__(self, mod: nn.Module) -> None:
+            super().__init__()
+            self.obs_norm = getattr(mod, "obs_normalizer", nn.Identity())
+            self.mlp = getattr(mod, "mlp", mod)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.mlp(self.obs_norm(x))
+
+    teacher_fn: Any
+    if actor_sub is not None and hasattr(actor_sub, "mlp"):
+        teacher_fn = _TeacherWrap(actor_sub).eval().to("cuda:0")
+    else:
+        teacher_fn = runner.get_inference_policy(device="cuda:0")
     student = build_v7_pi_fast_student().to("cuda:0")
 
     def _extract_actor_obs(raw_obs: Any) -> torch.Tensor:
@@ -273,9 +295,6 @@ def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000
         return raw_obs
 
     # Copy teacher obs normalizer stats (checks alg.actor first for microduck_rl rsl_rl, then policy.actor)
-    alg = getattr(runner, "alg", None)
-    policy_mod = getattr(alg, "policy", None)
-    actor_sub = getattr(alg, "actor", None) or getattr(policy_mod, "actor", None)
     obs_norm = (
         getattr(actor_sub, "obs_normalizer", None)
         or getattr(policy_mod, "actor_obs_normalizer", None)
@@ -291,16 +310,16 @@ def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000
         student.obs_mean.copy_(obs_init.mean(dim=0))
         student.obs_std.copy_(torch.where(raw_std < 1e-2, torch.ones_like(raw_std), raw_std))
 
-    opt = torch.optim.AdamW(student.parameters(), lr=1e-3, weight_decay=1e-4)
+    opt = torch.optim.AdamW(student.parameters(), lr=2e-3, weight_decay=1e-4)
     raw_obs = env.get_observations()
     obs = _extract_actor_obs(raw_obs)
     try:
         for step_i in range(distill_steps):
             with torch.no_grad():
                 try:
-                    t_act = teacher(raw_obs)
+                    t_act = teacher_fn(obs)
                 except (TypeError, KeyError, AttributeError):
-                    t_act = teacher(obs)
+                    t_act = teacher_fn(raw_obs)
             s_act = student(obs)
             loss = F.mse_loss(s_act, t_act)
             opt.zero_grad()
@@ -311,7 +330,7 @@ def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000
             step_out = env.step(act_exec)
             raw_obs = step_out[0]
             obs = _extract_actor_obs(raw_obs)
-            if step_i % 1000 == 0:
+            if step_i % 200 == 0 or step_i == distill_steps - 1:
                 print(f"[v7 distill] step={step_i}/{distill_steps} mse={loss.item():.5f}", flush=True)
     finally:
         env.close()
@@ -358,8 +377,8 @@ def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Universal DuckMotion v7 Colab GPU trainer & smoke verifier")
     parser.add_argument("--smoke-test", action="store_true", help="Run fast local CPU contract & filter smoke test")
-    parser.add_argument("--iters", type=int, default=25000, help="PPO iterations on Colab GPU")
-    parser.add_argument("--distill-steps", type=int, default=6000, help="On-policy DAgger distillation steps")
+    parser.add_argument("--iters", type=int, default=3000, help="PPO iterations on Colab GPU")
+    parser.add_argument("--distill-steps", type=int, default=1200, help="On-policy DAgger distillation steps")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "output" / "v7_smoke", help="Smoke test output dir")
     args = parser.parse_args(argv)
     if args.smoke_test:
