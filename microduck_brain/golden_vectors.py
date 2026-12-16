@@ -114,6 +114,7 @@ def _build_mujoco_e2e_golden_cases() -> list[dict[str, Any]]:
         cal = HardwareCalibration(
             imu_roll_bias_rad=0.035,
             imu_pitch_bias_rad=-0.045,
+            imu_gyro_bias_rad_s=[0.014, -0.019, 0.007],
             joint_zero_offsets_rad=[0.01 * ((i % 3) - 1) for i in range(15)],
         )
         sensor = plant.reset(seed=2026)
@@ -124,9 +125,10 @@ def _build_mujoco_e2e_golden_cases() -> list[dict[str, Any]]:
             q_wxyz = np.asarray(gt["quat_wxyz"], dtype=np.float64)
             grav = project_gravity_from_quat_wxyz(q_wxyz)
             grav_cal = cal.apply_to_gravity(grav)
+            gyro_cal = cal.apply_to_gyro(sensor.gyro)
             cmd_arr = np.asarray(cmd, dtype=np.float32)
             obs65 = assemble_velocity_obs_65_py(
-                sensor.gyro, grav_cal, sensor.qpos, sensor.qvel, last_act, cmd_arr, cal
+                gyro_cal, grav_cal, sensor.qpos, sensor.qvel, last_act, cmd_arr, cal
             )
             raw_act = np.asarray(sess.run(None, {in_name: obs65[None, :]})[0][0][:15], dtype=np.float32)
             tgt15 = cal.apply_to_targets(DEFAULT_Q_MOUTH_V1 + raw_act.astype(np.float64))
@@ -134,6 +136,7 @@ def _build_mujoco_e2e_golden_cases() -> list[dict[str, Any]]:
                 "case_id": step_i,
                 "roll_bias_rad": cal.imu_roll_bias_rad,
                 "pitch_bias_rad": cal.imu_pitch_bias_rad,
+                "gyro_bias": [round(float(v), 6) for v in cal.imu_gyro_bias_rad_s],
                 "joint_zero_offsets_rad": [round(float(v), 6) for v in cal.joint_zero_offsets_rad],
                 "quat_wxyz": [round(float(v), 7) for v in q_wxyz],
                 "gyro": [round(float(v), 6) for v in sensor.gyro],
@@ -263,12 +266,14 @@ def verify_golden_vectors_python(golden_json: Path | str, *, tol: float = 1e-4) 
             cal = HardwareCalibration(
                 imu_roll_bias_rad=e["roll_bias_rad"],
                 imu_pitch_bias_rad=e["pitch_bias_rad"],
+                imu_gyro_bias_rad_s=list(e.get("gyro_bias", [0.0, 0.0, 0.0])),
                 joint_zero_offsets_rad=list(e["joint_zero_offsets_rad"]),
             )
             g = project_gravity_from_quat_wxyz(np.asarray(e["quat_wxyz"], dtype=np.float64))
             g_cal = cal.apply_to_gravity(g)
+            w_cal = cal.apply_to_gyro(np.asarray(e["gyro"], dtype=np.float64))
             obs65 = assemble_velocity_obs_65_py(
-                np.asarray(e["gyro"]), g_cal, np.asarray(e["qpos_15"]), np.asarray(e["qvel_15"]),
+                w_cal, g_cal, np.asarray(e["qpos_15"]), np.asarray(e["qvel_15"]),
                 np.asarray(e["last_action_15"]), np.asarray(e["cmd_vel"]), cal,
             )
             # Chain REAL velocity_mouth_v1.onnx inference on obs65 (never trust expected_raw_action_15 blindly!)

@@ -81,7 +81,7 @@ else
   echo "    microduck-calibrate --live --output config/hardware_calibration.json"
 fi
 
-python3 scripts/check_physical_duck.py || python3 scripts/check_physical_duck.py --dry-run
+python3 scripts/check_physical_duck.py
 EOF
 
 echo "CM4 deployment complete. Launch interactive brain on the robot with:"

@@ -147,6 +147,8 @@ if _HAS_MJLAB:
         def __init__(self, cfg: "MotionBankCommandV7UniversalCfg", env: ManagerBasedRlEnv):
             super().__init__(cfg, env)
             self.robot = env.scene["robot"]
+            self.enable_obs_noise = bool(cfg.enable_obs_noise)
+            self.max_imu_misalign_rad = math.radians(float(cfg.max_imu_misalign_deg))
             self.act14_jids = torch.tensor(
                 [self.robot.joint_names.index(n) for n in ACTUATED_JOINT_NAMES_14],
                 dtype=torch.long,
@@ -201,13 +203,21 @@ if _HAS_MJLAB:
             self.env_sim_origin_xy = torch.zeros((self.num_envs, 2), dtype=torch.float32, device=self.device)
             self.env_ref_origin_xy = torch.zeros((self.num_envs, 2), dtype=torch.float32, device=self.device)
             self.env_ep_ticks = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+            self._just_reset = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
-            # Previous foot site world XY for guaranteed-portable finite-diff stance slip
+            # Per-env randomized IMU misalignment (roll/pitch/yaw <= 5 deg) & 0-2 tick sensor lag
+            self.imu_rot_dr = torch.eye(3, dtype=torch.float32, device=self.device).unsqueeze(0).repeat(self.num_envs, 1, 1)
+            self._raw_imu_qvel_ring = torch.zeros((self.num_envs, 3, 21), dtype=torch.float32, device=self.device)
+            self._imu_lag_ticks = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+            self._qvel_lag_ticks = torch.ones(self.num_envs, dtype=torch.long, device=self.device)
+
+            # Previous foot site world XY for temporally-synchronized stance slip computation
             self.prev_foot_xy = torch.zeros((self.num_envs, 2, 2), dtype=torch.float32, device=self.device)
             self.curr_foot_slip_spd = torch.zeros((self.num_envs, 2), dtype=torch.float32, device=self.device)
 
-            # Single-push idempotent 5-tick proprioception history buffer
+            # Single-push idempotent 5-tick proprioception history buffers (noisy actor + clean critic)
             self.history = ProprioHistoryBuffer(self.num_envs, HISTORY_LEN_V7, PROPRIO_DIM_V7, device=self.device)
+            self.clean_history = ProprioHistoryBuffer(self.num_envs, HISTORY_LEN_V7, PROPRIO_DIM_V7, device=self.device)
 
             self.clip_ema_completion = torch.full((self.num_clips,), 0.5, dtype=torch.float32, device=self.device)
             self.clip_ema_err = torch.full((self.num_clips,), 0.25, dtype=torch.float32, device=self.device)
@@ -218,26 +228,96 @@ if _HAS_MJLAB:
         def command(self) -> torch.Tensor:
             return self._cmd_buf
 
-        def current_proprio_51(self, env_ids: torch.Tensor | None = None) -> torch.Tensor:
+        def _sample_imu_dr(self, env_ids: torch.Tensor) -> None:
+            if len(env_ids) == 0:
+                return
+            if not self.enable_obs_noise or self.max_imu_misalign_rad <= 0.0:
+                eye = torch.eye(3, dtype=torch.float32, device=self.device).unsqueeze(0).expand(len(env_ids), -1, -1)
+                self.imu_rot_dr[env_ids] = eye
+                self._imu_lag_ticks[env_ids] = 0
+                self._qvel_lag_ticks[env_ids] = 1
+                return
+            ang = (torch.rand((len(env_ids), 3), device=self.device) * 2.0 - 1.0) * self.max_imu_misalign_rad
+            cr, sr = torch.cos(ang[:, 0]), torch.sin(ang[:, 0])
+            cp, sp = torch.cos(ang[:, 1]), torch.sin(ang[:, 1])
+            cy, sy = torch.cos(ang[:, 2]), torch.sin(ang[:, 2])
+            r = torch.zeros((len(env_ids), 3, 3), dtype=torch.float32, device=self.device)
+            r[:, 0, 0] = cy * cp
+            r[:, 0, 1] = cy * sp * sr - sy * cr
+            r[:, 0, 2] = cy * sp * cr + sy * sr
+            r[:, 1, 0] = sy * cp
+            r[:, 1, 1] = sy * sp * sr + cy * cr
+            r[:, 1, 2] = sy * sp * cr - cy * sr
+            r[:, 2, 0] = -sp
+            r[:, 2, 1] = cp * sr
+            r[:, 2, 2] = cp * cr
+            self.imu_rot_dr[env_ids] = r
+            self._imu_lag_ticks[env_ids] = torch.randint(0, 3, (len(env_ids),), device=self.device)
+            self._qvel_lag_ticks[env_ids] = torch.randint(1, 3, (len(env_ids),), device=self.device)
+
+        def current_proprio_51(
+            self,
+            env_ids: torch.Tensor | None = None,
+            *,
+            noisy: bool = False,
+            update_delay_ring: bool = False,
+        ) -> torch.Tensor:
             robot = self.robot
             enc_bias = getattr(robot.data, "encoder_bias", None)
             if env_ids is None:
-                gyro = robot.data.root_link_ang_vel_b
-                grav = robot.data.projected_gravity_b
+                gyro_clean = robot.data.root_link_ang_vel_b
+                grav_clean = robot.data.projected_gravity_b
                 q_rel = robot.data.joint_pos[:, self.act15_jids] - robot.data.default_joint_pos[:, self.act15_jids]
-                if enc_bias is not None:
-                    q_rel = q_rel + enc_bias[:, self.act15_jids]
-                qd = robot.data.joint_vel[:, self.act15_jids]
+                qd_clean = robot.data.joint_vel[:, self.act15_jids]
                 last_act = self._env.action_manager.action[:, :15]
+                if update_delay_ring:
+                    cur_pack = torch.cat([gyro_clean, grav_clean, qd_clean], dim=-1)
+                    self._raw_imu_qvel_ring = torch.roll(self._raw_imu_qvel_ring, shifts=1, dims=1)
+                    self._raw_imu_qvel_ring[:, 0, :] = cur_pack
+                if noisy and self.enable_obs_noise:
+                    ar = torch.arange(self.num_envs, device=self.device)
+                    imu_delayed = self._raw_imu_qvel_ring[ar, self._imu_lag_ticks, :6]
+                    qd_delayed = self._raw_imu_qvel_ring[ar, self._qvel_lag_ticks, 6:21]
+                    gyro = torch.bmm(self.imu_rot_dr, imu_delayed[:, :3].unsqueeze(-1)).squeeze(-1)
+                    grav = torch.bmm(self.imu_rot_dr, imu_delayed[:, 3:6].unsqueeze(-1)).squeeze(-1)
+                    if enc_bias is not None:
+                        q_rel = q_rel + enc_bias[:, self.act15_jids]
+                    # Per-channel calibrated sim-to-real noise matching v6 (NEVER corrupts last_act!)
+                    gyro = gyro + (torch.rand_like(gyro) * 2.0 - 1.0) * 0.04
+                    grav = grav + (torch.rand_like(grav) * 2.0 - 1.0) * 0.015
+                    q_rel = q_rel + (torch.rand_like(q_rel) * 2.0 - 1.0) * 0.004
+                    qd = qd_delayed + (torch.rand_like(qd_delayed) * 2.0 - 1.0) * 0.25
+                else:
+                    gyro, grav, qd = gyro_clean, grav_clean, qd_clean
             else:
-                gyro = robot.data.root_link_ang_vel_b[env_ids]
-                grav = robot.data.projected_gravity_b[env_ids]
+                gyro_clean = robot.data.root_link_ang_vel_b[env_ids]
+                grav_clean = robot.data.projected_gravity_b[env_ids]
                 q_rel = robot.data.joint_pos[env_ids][:, self.act15_jids] - robot.data.default_joint_pos[env_ids][:, self.act15_jids]
-                if enc_bias is not None:
-                    q_rel = q_rel + enc_bias[env_ids][:, self.act15_jids]
-                qd = robot.data.joint_vel[env_ids][:, self.act15_jids]
+                qd_clean = robot.data.joint_vel[env_ids][:, self.act15_jids]
                 last_act = torch.zeros((len(env_ids), 15), dtype=torch.float32, device=self.device)
+                if update_delay_ring:
+                    cur_pack = torch.cat([gyro_clean, grav_clean, qd_clean], dim=-1)
+                    self._raw_imu_qvel_ring[env_ids] = cur_pack.unsqueeze(1).expand(-1, 3, -1).clone()
+                if noisy and self.enable_obs_noise:
+                    r_sub = self.imu_rot_dr[env_ids]
+                    gyro = torch.bmm(r_sub, gyro_clean.unsqueeze(-1)).squeeze(-1)
+                    grav = torch.bmm(r_sub, grav_clean.unsqueeze(-1)).squeeze(-1)
+                    if enc_bias is not None:
+                        q_rel = q_rel + enc_bias[env_ids][:, self.act15_jids]
+                    gyro = gyro + (torch.rand_like(gyro) * 2.0 - 1.0) * 0.04
+                    grav = grav + (torch.rand_like(grav) * 2.0 - 1.0) * 0.015
+                    q_rel = q_rel + (torch.rand_like(q_rel) * 2.0 - 1.0) * 0.004
+                    qd = qd_clean + (torch.rand_like(qd_clean) * 2.0 - 1.0) * 0.25
+                else:
+                    gyro, grav, qd = gyro_clean, grav_clean, qd_clean
             return torch.cat([gyro, grav, q_rel, qd, last_act], dim=-1)
+
+        def compute_current_foot_slip(self) -> torch.Tensor:
+            """Synchronously compute stance foot horizontal speed (m/s) for reward evaluation."""
+            curr_xy = self.robot.data.site_pos_w[:, [self.lf_sid, self.rf_sid], :2]
+            raw_slip = torch.linalg.vector_norm(curr_xy - self.prev_foot_xy, dim=-1) / DT_CTRL
+            first_tick = ((self.env_ep_ticks == 0) | self._just_reset).unsqueeze(-1)
+            return torch.where(first_tick, torch.zeros_like(raw_slip), raw_slip)
 
         def current_mouth_target(self) -> torch.Tensor:
             base = self.mouth_energy_bank[self.env_frame]
@@ -299,15 +379,29 @@ if _HAS_MJLAB:
             self._refresh_cmd_buf()
 
         def _update_command(self) -> None:
-            # Advance frame, compute finite-diff foot slip (zeroed on tick 0 after RSI reset), and push proprio history ONCE
+            # Advance ONLY non-just-reset envs (prevents double-push and frame-0 skip on reset!)
             curr_xy = self.robot.data.site_pos_w[:, [self.lf_sid, self.rf_sid], :2]
-            raw_slip = torch.linalg.vector_norm(curr_xy - self.prev_foot_xy, dim=-1) / DT_CTRL
-            first_tick = (self.env_ep_ticks == 0).unsqueeze(-1)
-            self.curr_foot_slip_spd = torch.where(first_tick, torch.zeros_like(raw_slip), raw_slip)
+            self.curr_foot_slip_spd = self.compute_current_foot_slip()
             self.prev_foot_xy = curr_xy.clone()
-            self.history.push_tick(self.current_proprio_51())
-            self.env_frame = torch.minimum(self.env_frame + 1, self.env_clip_end)
-            self.env_ep_ticks += 1
+
+            active_mask = ~self._just_reset
+            if torch.any(active_mask):
+                p_clean = self.current_proprio_51(noisy=False, update_delay_ring=True)
+                p_noisy = self.current_proprio_51(noisy=True, update_delay_ring=False)
+                # Push only active envs (leave just-reset envs at their freshly initialized history!)
+                if torch.all(active_mask):
+                    self.clean_history.push_tick(p_clean)
+                    self.history.push_tick(p_noisy)
+                else:
+                    a_ids = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
+                    self.clean_history.buf[a_ids] = torch.roll(self.clean_history.buf[a_ids], shifts=-1, dims=1)
+                    self.clean_history.buf[a_ids, -1, :] = p_clean[a_ids]
+                    self.history.buf[a_ids] = torch.roll(self.history.buf[a_ids], shifts=-1, dims=1)
+                    self.history.buf[a_ids, -1, :] = p_noisy[a_ids]
+                self.env_frame = torch.where(active_mask, torch.minimum(self.env_frame + 1, self.env_clip_end), self.env_frame)
+                self.env_ep_ticks = torch.where(active_mask, self.env_ep_ticks + 1, self.env_ep_ticks)
+
+            self._just_reset[:] = False
             self._refresh_cmd_buf()
 
         def _refresh_cmd_buf(self) -> None:
@@ -337,6 +431,8 @@ if _HAS_MJLAB:
         class_type: type[CommandTerm] = MotionBankCommandV7Universal
         bank_npz_path: str = "/content/universal_mocap_5k/universal_mocap_5k_train_v7_filtered.npz"
         resampling_time_range: tuple[float, float] = (1e6, 1e6)
+        enable_obs_noise: bool = True
+        max_imu_misalign_deg: float = 5.0
 
         def build(self, env: ManagerBasedRlEnv) -> MotionBankCommandV7Universal:
             return MotionBankCommandV7Universal(self, env)
@@ -375,9 +471,14 @@ if _HAS_MJLAB:
         cmd.env_sim_origin_xy[env_ids] = root_pos[:, :2]
         cmd.env_ref_origin_xy[env_ids] = ref_qpos[:, :2]
         cmd.env_ep_ticks[env_ids] = 0
+        cmd._just_reset[env_ids] = True
+        cmd._sample_imu_dr(env_ids)
         cmd.prev_foot_xy[env_ids] = robot.data.site_pos_w[env_ids][:, [cmd.lf_sid, cmd.rf_sid], :2].clone()
         cmd.curr_foot_slip_spd[env_ids] = 0.0
-        cmd.history.reset_envs(env_ids, cmd.current_proprio_51(env_ids))
+        p0_clean = cmd.current_proprio_51(env_ids, noisy=False, update_delay_ring=True)
+        p0_noisy = cmd.current_proprio_51(env_ids, noisy=True, update_delay_ring=False)
+        cmd.clean_history.reset_envs(env_ids, p0_clean)
+        cmd.history.reset_envs(env_ids, p0_noisy)
         cmd._refresh_cmd_buf()
 
     def rew_track_root_pos_anchor(env: ManagerBasedRlEnv, std: float = 0.08) -> torch.Tensor:
@@ -395,7 +496,12 @@ if _HAS_MJLAB:
         cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
         site_z = env.scene["robot"].data.site_pos_w[:, [cmd.lf_sid, cmd.rf_sid], 2]
         in_stance = (site_z < 0.020).float()
-        return torch.mean(in_stance * cmd.curr_foot_slip_spd, dim=-1)
+        return torch.mean(in_stance * cmd.compute_current_foot_slip(), dim=-1)
+
+    def rew_track_joint_vel(env: ManagerBasedRlEnv, std: float = 1.8) -> torch.Tensor:
+        cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
+        qd_curr = env.scene["robot"].data.joint_vel[:, cmd.act14_jids]
+        return torch.exp(-torch.mean((qd_curr - cmd.qvel_bank[cmd.env_frame]) ** 2, dim=-1) / (std * std))
 
     def rew_track_foot_height_strict(env: ManagerBasedRlEnv, std: float = 0.010) -> torch.Tensor:
         cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
@@ -457,9 +563,14 @@ if _HAS_MJLAB:
         return (gz > max_grav_z) | (q_err > max_q_err) | drift_bad
 
     def obs_proprio_history_v7(env: ManagerBasedRlEnv) -> torch.Tensor:
-        """Strictly read-only idempotent accessor (NEVER mutates history when called by both actor & critic)."""
+        """Strictly read-only idempotent accessor for noisy+delayed actor proprioception history."""
         cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
         return cmd.history.flattened()
+
+    def obs_proprio_history_v7_clean(env: ManagerBasedRlEnv) -> torch.Tensor:
+        """Strictly read-only idempotent accessor for noiseless privileged critic proprioception history."""
+        cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
+        return cmd.clean_history.flattened()
 
     def obs_mocap_lookahead(env: ManagerBasedRlEnv) -> torch.Tensor:
         cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
@@ -493,18 +604,26 @@ if _HAS_MJLAB:
         joint_pos_action.scale = 1.0
         joint_pos_action.actuator_names = (r"^(?!passive_).*",)
 
-        cfg.commands = {"mocap": MotionBankCommandV7UniversalCfg(bank_npz_path=npz)}
+        cfg.commands = {
+            "mocap": MotionBankCommandV7UniversalCfg(
+                bank_npz_path=npz,
+                enable_obs_noise=not play,
+                max_imu_misalign_deg=0.0 if play else 5.0,
+            )
+        }
+        # Per-channel sensor noise, IMU misalignment, and lag are injected causally ONCE at push time
+        # inside MotionBankCommandV7Universal (never resampled over historical ticks or applied to last_action!).
         actor_terms = {
-            "proprio_history_5": ObservationTermCfg(
-                func=obs_proprio_history_v7,
-                noise=Unoise(n_min=-0.02, n_max=0.02),
-            ),
+            "proprio_history_5": ObservationTermCfg(func=obs_proprio_history_v7),
             "mocap_lookahead": ObservationTermCfg(func=obs_mocap_lookahead),
         }
-        critic_terms = dict(actor_terms)
-        critic_terms["base_lin_vel"] = ObservationTermCfg(func=mdp.base_lin_vel)
+        critic_terms = {
+            "proprio_history_5": ObservationTermCfg(func=obs_proprio_history_v7_clean),
+            "mocap_lookahead": ObservationTermCfg(func=obs_mocap_lookahead),
+            "base_lin_vel": ObservationTermCfg(func=mdp.base_lin_vel),
+        }
         cfg.observations = {
-            "actor": ObservationGroupCfg(terms=actor_terms, concatenate_terms=True, enable_corruption=not play),
+            "actor": ObservationGroupCfg(terms=actor_terms, concatenate_terms=True, enable_corruption=False),
             "critic": ObservationGroupCfg(terms=critic_terms, concatenate_terms=True, enable_corruption=False),
         }
 
@@ -516,11 +635,18 @@ if _HAS_MJLAB:
             "track_leg_joints_peak": RewardTermCfg(func=rew_track_leg_joints_peak, weight=2.8),
             "track_head_joints_peak": RewardTermCfg(func=rew_track_head_joints_peak, weight=1.6),
             "track_mouth_joint": RewardTermCfg(func=rew_track_mouth_joint, weight=1.0),
+            "track_joint_vel": RewardTermCfg(func=rew_track_joint_vel, weight=1.5),
             "track_projected_gravity": RewardTermCfg(func=rew_track_projected_gravity, weight=2.0),
             "stance_foot_slip": RewardTermCfg(func=rew_stance_foot_slip, weight=-1.5),
             "action_rate_l2": RewardTermCfg(func=mdp.action_rate_l2, weight=-0.06),
+            "dof_pos_limits": RewardTermCfg(func=mdp.joint_pos_limits, weight=-1.0),
             "self_collisions": RewardTermCfg(
                 func=mdp.self_collision_cost, weight=-2.0, params={"sensor_name": "self_collision"}
+            ),
+            "body_ang_vel": RewardTermCfg(
+                func=mdp.body_angular_velocity_penalty,
+                weight=-0.020,
+                params={"asset_cfg": SceneEntityCfg("robot", body_names=("trunk_base",))},
             ),
         }
         cfg.terminations = {
@@ -529,13 +655,10 @@ if _HAS_MJLAB:
             "fallen_or_drift": TerminationTermCfg(func=term_fallen_or_root_drift, time_out=False),
             "nan_state": TerminationTermCfg(func=microduck_mdp.robot_state_is_nan, time_out=False, params={"sensor_names": ()}),
         }
-        cfg.events = {
+        orig_enc_event = cfg.events.get("encoder_bias") if isinstance(cfg.events, dict) else None
+        enc_bias_fn = getattr(microduck_mdp, "encoder_bias", None) or (orig_enc_event.func if orig_enc_event is not None else None)
+        events_dict: dict[str, EventTermCfg] = {
             "expand_bam_friction_fields": EventTermCfg(func=microduck_mdp.expand_bam_friction_fields, mode="startup"),
-            "encoder_bias": EventTermCfg(
-                func=microduck_mdp.encoder_bias if hasattr(microduck_mdp, "encoder_bias") else cfg.events["encoder_bias"].func,
-                mode="startup",
-                params={"bias_range": (-0.018, 0.018), "asset_cfg": SceneEntityCfg("robot")},
-            ),
             "reset_rsi": EventTermCfg(func=reset_to_motion_bank_rsi_v7, mode="reset"),
             "reset_action_history": EventTermCfg(func=microduck_mdp.reset_action_history, mode="reset"),
             "foot_friction": EventTermCfg(
@@ -564,6 +687,13 @@ if _HAS_MJLAB:
                 params={"velocity_range": {"x": (-0.05, 0.05), "y": (-0.05, 0.05)}},
             ),
         }
+        if enc_bias_fn is not None:
+            events_dict["encoder_bias"] = EventTermCfg(
+                func=enc_bias_fn,
+                mode="startup",
+                params={"bias_range": (-0.018, 0.018), "asset_cfg": SceneEntityCfg("robot")},
+            )
+        cfg.events = events_dict
         cfg.curriculum = {
             "push_magnitude": CurriculumTermCfg(
                 func=microduck_mdp.push_curriculum,

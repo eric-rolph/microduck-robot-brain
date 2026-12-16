@@ -15,6 +15,8 @@ import pytest
 import torch
 
 from duckmotion_factory.bank_physics_filter import (
+    JOINT_LOWER_14,
+    JOINT_UPPER_14,
     MAX_DUCK_LIN_VEL_MPS,
     filter_and_process_clip,
     filter_motion_bank,
@@ -42,6 +44,7 @@ from microduck_brain.dagger_soccer import (
     IMG_H,
     IMG_W,
     PROPRIO_DIM_SOCCER,
+    ActSoccerController,
     ActVisuomotorSoccerPolicy,
     TemporalActionEnsembler,
     augment_rgb_photometric,
@@ -148,7 +151,16 @@ def test_v7_physics_filter_and_history_idempotence() -> None:
     )
     assert proc_xy is not None and rep_xy.velocity_scale_applied < 0.10 and rep_xy.scaled_travel_m < 1.0
 
-    # qpos joint teleport (90 rad/s) with zero qvel_j MUST be rejected!
+    # Isolated 1-frame retarget glitch (> 45 rad/s) MUST be despiked cleanly and retained,
+    # whereas a genuine step teleport (stays at 1.8 rad) MUST still be rejected!
+    qpos_glitch = qpos.copy()
+    qpos_glitch[10, 7] = 1.2  # 60 rad/s isolated 1-frame glitch (neighbors are 0.0)
+    proc_g, rep_g = filter_and_process_clip(
+        clip_id="isolated_glitch", source_set="test", category="walk",
+        qpos=qpos_glitch, qvel_j=qvel, grav_ref=grav, foot_z_ref=fz, root_vel_local=rvel_small,
+    )
+    assert proc_g is not None and rep_g.retained and abs(float(proc_g["qpos"][10, 7])) < 1e-5
+
     qpos_tele = qpos.copy()
     qpos_tele[10:, 7] = 1.8
     proc_t, rep_t = filter_and_process_clip(
@@ -162,9 +174,24 @@ def test_v7_physics_filter_and_history_idempotence() -> None:
 def test_v7_player_side_effect_free_build_obs_and_contact_loading(tmp_path: Path) -> None:
     from scripts.colab_universal_duckmotion_v7_pi_fast import build_v7_pi_fast_student, export_v7_student_onnx
 
+    # Exact MJCF URDF joint hard-stop invariant: filter bounds and emotion limits MUST NOT exceed robot_allcollisions.xml!
+    from microduck_brain.sim.plant import MicroduckPlant
+    plant_chk = MicroduckPlant(robot_variant="mouth_v1")
+    try:
+        m = plant_chk.model
+        jids15 = plant_chk.jnt_ids
+        jids14 = [jids15[i] for i in list(range(9)) + list(range(10, 15))]
+        assert np.all(JOINT_LOWER_14 >= m.jnt_range[jids14, 0] - 1e-6)
+        assert np.all(JOINT_UPPER_14 <= m.jnt_range[jids14, 1] + 1e-6)
+        for j_idx, (lo, hi) in ABS_HEAD_LIMITS_RAD.items():
+            assert lo >= float(m.jnt_range[jids15[j_idx], 0]) - 1e-6
+            assert hi <= float(m.jnt_range[jids15[j_idx], 1]) + 1e-6
+    finally:
+        plant_chk.close()
+
     filtered = tmp_path / "ho_v7.npz"
     summary = filter_motion_bank(DEFAULT_HELD_OUT_5K_BANK, filtered)
-    assert summary["retained_clips"] >= 40 and summary["locomotion_clips"] >= 10
+    assert summary["retained_clips"] >= 70 and summary["locomotion_clips"] >= 45
 
     student = build_v7_pi_fast_student()
     onnx_p = tmp_path / "v7_test.onnx"
@@ -194,25 +221,27 @@ def test_v7_player_side_effect_free_build_obs_and_contact_loading(tmp_path: Path
 
 
 # --- 2. Rockchip RK3566 Target ---
-def test_rk3566_profile_jsonrpc_client_and_bundle() -> None:
+def test_rk3566_profile_jsonrpc_client_and_bundle(tmp_path: Path) -> None:
     prof = RK3566HardwareProfile()
     assert prof.rt_core_id == 3 and sum(prof.ram_budget_mb_1gb.values()) == 1024
 
-    seen: list[str] = []
+    seen: list[tuple[str, dict]] = []
     def _mock_transport(req: dict) -> dict:
-        seen.append(req["method"])
-        if req["method"] == "robot.status":
-            return {"jsonrpc": "2.0", "id": req["id"], "result": {"battery_volts": 7.55, "safety": {"fallen": False, "limp": False}, "joint_positions": [0.0] * 15}}
+        seen.append((req["method"], req.get("params", {})))
+        if req["method"] == "robot.health":
+            return {"jsonrpc": "2.0", "id": req["id"], "result": {"battery": {"volts": 7.55}, "safety": {"fallen": False, "limp": False}, "joint_positions": [0.0] * 15}}
         return {"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}
 
     client = PollenJsonRpcClient("/run/robotd.sock", transport=_mock_transport)
     st = client.status()
-    assert st["battery_volts"] == pytest.approx(7.55)
+    assert st["battery"]["volts"] == pytest.approx(7.55)
     client.set_velocity(0.15, 0.0, 0.2)
     client.do("bow")
     client.play_sound("quack")
     client.stop()
-    assert seen == ["robot.status", "robot.set_velocity", "robot.do", "robot.play_sound", "robot.stop"]
+    assert [m for m, _ in seen] == ["robot.health", "robot.move", "robot.do", "robot.sound", "robot.stop"]
+    assert seen[1][1] == {"vx": 0.15, "vy": 0.0, "vyaw": 0.2}
+    assert seen[3][1] == {"sound": "quack"}
 
     ok_bad, errs_bad = PollenRobotdContract.validate_status_payload({"battery_volts": float("nan"), "safety": {}, "joint_positions": [0.0] * 7})
     assert not ok_bad and len(errs_bad) >= 3
@@ -222,7 +251,7 @@ def test_rk3566_profile_jsonrpc_client_and_bundle() -> None:
     # Handle JSON-RPC 2.0 `result: null` cleanly without TypeError
     null_client = PollenJsonRpcClient("/run/robotd.sock", transport=lambda req: {"jsonrpc": "2.0", "id": req["id"], "result": None})
     assert null_client.stop() == {"value": None}
-    # Handle clean TCP EOF with explicit ConnectionError (not IndexError)
+    # Handle tcp:// endpoint parsing AND clean TCP EOF with explicit ConnectionError (not IndexError)
     import socket as _sock, threading as _thr
     srv_s = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
     srv_s.bind(("127.0.0.1", 0))
@@ -237,14 +266,29 @@ def test_rk3566_profile_jsonrpc_client_and_bundle() -> None:
     t_eof = _thr.Thread(target=_close_eof, daemon=True)
     t_eof.start()
     with pytest.raises(ConnectionError):
-        PollenJsonRpcClient(f"127.0.0.1:{port_eof}", timeout_s=2.0).stop()
+        PollenJsonRpcClient(f"tcp://127.0.0.1:{port_eof}", timeout_s=2.0).stop()
     t_eof.join(timeout=2.0)
     assert "do_quantization=True" in generate_rknn_conversion_script("det.onnx", "det.rknn")
 
     from scripts.build_cm4_bundle import collect_cm4_files
-    rk_paths = [rel for _, rel in collect_cm4_files(target="rk3566")]
+    # Clean-clone fail-fast check when INT8 export directory has not been generated yet
+    missing_dir = tmp_path / "missing_rk3566_export"
+    with pytest.raises(FileNotFoundError):
+        collect_cm4_files(target="rk3566", rk3566_export_dir=missing_dir)
+
+    # Clean-clone safe bundle check using staged synthetic INT8 artifacts in tmp_path
+    staged_dir = tmp_path / "rk3566_export"
+    (staged_dir / "calib").mkdir(parents=True)
+    (staged_dir / "head_camera_detector_sim2real_s_int8.onnx").write_bytes(b"INT8")
+    (staged_dir / "convert_to_rknn_rk3566.py").write_text("# rknn\n", encoding="utf-8")
+    (staged_dir / "rk3566_detector_manifest.json").write_text("{}\n", encoding="utf-8")
+    (staged_dir / "calib_images.txt").write_text("calib/f0.jpg\n", encoding="utf-8")
+    (staged_dir / "calib" / "f0.jpg").write_bytes(b"JPG")
+    rk_paths = [rel for _, rel in collect_cm4_files(target="rk3566", rk3566_export_dir=staged_dir)]
     assert "tests/golden_vectors/microduck_golden_vectors.json" in rk_paths
     assert "docs/rk3566_pollen_deployment.md" in rk_paths
+    assert "output/rk3566_export/head_camera_detector_sim2real_s_int8.onnx" in rk_paths
+    assert "output/rk3566_export/calib_images.txt" in rk_paths
     assert "models/colab_distilled/sim2real_vision_act/head_camera_detector_sim2real_s.onnx" not in rk_paths
 
 
@@ -314,7 +358,9 @@ def test_emotions_all_schemas_urdf_clamp_and_audio_endpoint(tmp_path: Path) -> N
         srv.stop()
         sb.close()
 
-    # Live DuckMotion + emotion + 26 deg IMU tilt MUST strictly zero emotion injection (no stale tilt!)
+    # Live DuckMotion + emotion + 26 deg uncalibrated IMU tilt MUST strictly zero emotion injection;
+    # once HardwareCalibration cancels that 26 deg mount bias, emotion MUST execute normally!
+    from microduck_brain.hardware_calibration import HardwareCalibration
     sb_ref = LiveMicroduckSandbox(enable_render=False, enable_vision_onnx=False, enable_gguf=False)
     sb_emo = LiveMicroduckSandbox(enable_render=False, enable_vision_onnx=False, enable_gguf=False)
     try:
@@ -327,6 +373,20 @@ def test_emotions_all_schemas_urdf_clamp_and_audio_endpoint(tmp_path: Path) -> N
             sb_ref.step_once()
             sb_emo.step_once()
             assert np.allclose(sb_ref.last_cmd_ctrl_15, sb_emo.last_cmd_ctrl_15, atol=1e-9)
+
+        # Now apply matching IMU roll calibration -> calibrated tilt returns near 0 deg so emotion engages!
+        cal26 = HardwareCalibration(imu_roll_bias_rad=float(np.radians(26.0)))
+        sb_ref.runtime.calibration = cal26
+        sb_emo.runtime.calibration = cal26
+        sb_emo.trigger_emotion("angry", gain=1.0)
+        diff_seen = False
+        for _ in range(12):
+            sb_ref.step_once()
+            sb_emo.step_once()
+            if not np.allclose(sb_ref.last_cmd_ctrl_15, sb_emo.last_cmd_ctrl_15, atol=1e-6):
+                diff_seen = True
+                break
+        assert diff_seen, "Calibrated tilt should allow emotion overlay once 26 deg mount bias is cancelled"
     finally:
         sb_ref.close()
         sb_emo.close()
@@ -435,8 +495,14 @@ def test_dagger_act_causal_student_control_and_ensembler(tmp_path: Path) -> None
     qpos_diff = float(np.max(np.abs(ep_exp["qpos_trace"][:min_len] - ep_stu["qpos_trace"][:min_len])))
     assert qpos_diff > 1e-2, f"Student override had no physical effect on MuJoCo (diff={qpos_diff})"
 
-    exp = export_act_soccer_onnx(pol, tmp_path / "act_soccer_test.onnx")
+    exp = export_act_soccer_onnx(pol, tmp_path / "headcam_act_soccer_policy_v4.onnx")
     assert exp["parity_ok"] is True and exp["output_shape"] == [1, CHUNK_SIZE_SOCCER, ACT_DIM_SOCCER]
+
+    # Verify pluggable ONNX ActSoccerController adapter runs temporal ensembling cleanly
+    ctrl = ActSoccerController(tmp_path / "headcam_act_soccer_policy_v4.onnx")
+    act0 = ctrl.step(np.zeros((3, IMG_H, IMG_W), dtype=np.float32), np.zeros(PROPRIO_DIM_SOCCER, dtype=np.float32), sim_tick=0)
+    act1 = ctrl.step(np.zeros((3, IMG_H, IMG_W), dtype=np.float32), np.zeros(PROPRIO_DIM_SOCCER, dtype=np.float32), sim_tick=1)
+    assert act0.shape == (ACT_DIM_SOCCER,) and act1.shape == (ACT_DIM_SOCCER,) and np.all(np.isfinite(act1))
 
 
 # --- 6. Honest Multi-Seed Gear-Play Motion Audit ---
@@ -460,9 +526,13 @@ def test_honest_motion_audit_swing_f1_and_fail_fast(tmp_path: Path) -> None:
     perf_all = {"mean_joint_rmse_deg": 0.0, "mean_stance_slip_mps": 0.0}
     rip, ok = evaluate_honest_gate(perf_loco, perf_expr, perf_all)
     assert rip is False and ok is True
-    # Missing (None) metrics MUST fail closed and format cleanly as em-dash
+    # Missing (None) metrics and empty banks MUST fail closed; single-split valid banks MUST gate cleanly
     rip_none, ok_none = evaluate_honest_gate({"count": 0, "survival_rate": 0.0}, perf_expr, {"mean_joint_rmse_deg": None, "mean_stance_slip_mps": None})
     assert ok_none is False
+    _, ok_empty = evaluate_honest_gate({"count": 0}, {"count": 0}, perf_all)
+    assert ok_empty is False
+    _, ok_expr_only = evaluate_honest_gate({"count": 0}, perf_expr, perf_all)
+    assert ok_expr_only is True
     md = format_motion_audit_markdown({
         "onnx_path": "dummy.onnx",
         "locomotion": {"count": 0, "survival_rate": 0.0},
@@ -572,8 +642,10 @@ def test_custom_worlds_no_soccer_regression_and_astar_routing(tmp_path: Path) ->
         sb_multi.close()
         STUDIO_ENVIRONMENTS.pop("multi_world", None)
 
-    # Path traversal protection AND custom allowed_roots resolution for relative names
+    # Path traversal protection, root-self "." rejection, AND custom allowed_roots resolution for relative names
     assert resolve_safe_world_dir("multi_world", allowed_roots=(tmp_path,)) == wdir.resolve()
+    with pytest.raises(PermissionError):
+        resolve_safe_world_dir(".", allowed_roots=(tmp_path,))
     with pytest.raises(PermissionError):
         resolve_safe_world_dir("../../etc")
 

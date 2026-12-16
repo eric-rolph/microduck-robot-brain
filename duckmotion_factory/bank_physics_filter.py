@@ -37,13 +37,15 @@ MAX_FLIGHT_TICKS = 8  # 0.16 s max dual-foot airborne phase
 STANCE_Z_THRESH_M = 0.018
 LOCOMOTION_TRAVEL_THRESH_M = 0.18
 
-# Conservative 14-DOF body joint bounds matching Pollen mouth-v1 URDF/MJCF
+# Exact physical 14-DOF XL330 URDF/MJCF joint hard-stop bounds (strictly <= robot_allcollisions.xml jnt_range)
+# Order: L_hip_yaw, L_hip_roll, L_hip_pitch, L_knee, L_ankle, neck_pitch, head_pitch, head_yaw, head_roll,
+#        R_hip_yaw, R_hip_roll, R_hip_pitch, R_knee, R_ankle
 JOINT_LOWER_14 = np.array(
-    [-0.95, -0.75, -1.35, -1.65, -1.15, -1.05, -0.95, -1.25, -0.85, -0.95, -0.75, -1.35, -1.65, -1.15],
+    [-0.436, -0.383, -1.350, -1.570, -1.150, -1.050, -0.950, -1.250, -0.436, -0.523, -0.383, -1.350, -1.570, -1.150],
     dtype=np.float32,
 )
 JOINT_UPPER_14 = np.array(
-    [0.95, 0.75, 1.35, 1.65, 1.15, 1.05, 0.95, 1.25, 0.85, 0.95, 0.75, 1.35, 1.65, 1.15],
+    [0.523, 0.383, 1.350, 1.570, 1.150, 1.047, 0.950, 1.250, 0.436, 0.436, 0.383, 1.350, 1.570, 1.150],
     dtype=np.float32,
 )
 
@@ -169,47 +171,70 @@ def filter_and_process_clip(
     both_airborne = (contact_c[:, 0] < 0.5) & (contact_c[:, 1] < 0.5)
     max_flight = _max_consecutive_true(both_airborne)
 
-    # 2. Orientation & joint-velocity feasibility checks (check BOTH provided qvel AND finite-diff qpos!)
+    # 2. Orientation & joint-velocity feasibility checks (check BOTH provided qvel AND step-discontinuity qpos!)
     # Note: grav_ref z is -1.0 upright, > -0.25 means > 75 deg extreme fall/inversion
     worst_grav_z = float(np.max(grav_c[:, 2]))
     inverted_ticks = int(np.sum(grav_c[:, 2] > -0.25))
-    qvel_fd_raw = np.gradient(qpos_c[:, 7:21], DT_CTRL, axis=0).astype(np.float32)
-    max_qvel = max(float(np.max(np.abs(qvel_c))), float(np.max(np.abs(qvel_fd_raw))))
 
-    # Clip joint targets strictly inside physical XL330 safe range and recompute consistent velocities
+    # Despike isolated 1-frame retarget jitter FIRST, then reject genuine step-teleport discontinuities (> 45 rad/s)
+    q14 = qpos_c[:, 7:21].copy()
+    if n >= 3:
+        # Despike isolated 1-frame outliers where neighbors (t-1, t+1) are smooth (< 15 rad/s apart)
+        for t in range(1, n - 1):
+            nbr_rate = np.abs(q14[t + 1] - q14[t - 1]) / (2.0 * DT_CTRL)
+            jump_in = np.abs(q14[t] - q14[t - 1]) / DT_CTRL
+            jump_out = np.abs(q14[t + 1] - q14[t]) / DT_CTRL
+            isolated = (nbr_rate < 15.0) & (jump_in > MAX_XL330_QVEL_RAD_S * 3.0) & (jump_out > MAX_XL330_QVEL_RAD_S * 3.0)
+            if np.any(isolated):
+                q14[t, isolated] = 0.5 * (q14[t - 1, isolated] + q14[t + 1, isolated])
+    qpos_c[:, 7:21] = q14
+
+    step_rate = np.abs(np.diff(qpos_c[:, 7:21], axis=0)) / DT_CTRL if n > 1 else np.zeros((1, 14), dtype=np.float32)
+    max_step_teleport = float(np.max(step_rate))
+
+    qvel_fd_raw = np.gradient(qpos_c[:, 7:21], DT_CTRL, axis=0).astype(np.float32)
+    p99_qvel = max(float(np.percentile(np.abs(qvel_c), 99)), float(np.percentile(np.abs(qvel_fd_raw), 99)))
+    max_qvel = max(p99_qvel, max_step_teleport if max_step_teleport > 45.0 else float(np.max(np.abs(qvel_fd_raw))))
+
+    # Clip joint targets strictly inside physical XL330 URDF hard-stop range and recompute consistent velocities
     qpos_c[:, 7:21] = np.clip(qpos_c[:, 7:21], JOINT_LOWER_14[None, :], JOINT_UPPER_14[None, :])
     qvel_fd = np.gradient(qpos_c[:, 7:21], DT_CTRL, axis=0).astype(np.float32)
     qvel_c = np.clip(qvel_fd, -MAX_XL330_QVEL_RAD_S, MAX_XL330_QVEL_RAD_S)
 
-    # 3. Froude-bounded root linear velocity & displacement scaling (consistent across rvel AND qpos XY!)
+    # 3. Froude-bounded root linear velocity & displacement scaling (consistent across BOTH rvel AND qpos XY!)
     raw_lin_spd = np.linalg.norm(rvel_c[:, :2], axis=1)
     raw_xy = qpos_c[:, :2].copy()
-    xy_spd = np.linalg.norm(np.diff(raw_xy, axis=0), axis=1) / DT_CTRL
+    raw_dxy = np.diff(raw_xy, axis=0)
+    xy_spd = np.linalg.norm(raw_dxy, axis=1) / DT_CTRL
     p95_lin_spd = max(float(np.percentile(raw_lin_spd, 95)), float(np.percentile(xy_spd, 95)))
     vel_scale = 1.0
     if p95_lin_spd > max_lin_vel_mps:
         vel_scale = float(max_lin_vel_mps / max(1e-6, p95_lin_spd))
-    # Euclidean norm cap (never component-wise, which leaks sqrt(2)x on diagonals!)
+    # Euclidean norm cap applied identically to rvel_c[:, :2] AND integrated qpos_c[:, :2] (zero travel drift!)
+    max_xy_norm = max_lin_vel_mps * 1.15
     rvel_xy = rvel_c[:, :2] * vel_scale
     rvel_xy_norm = np.linalg.norm(rvel_xy, axis=1, keepdims=True)
-    max_xy_norm = max_lin_vel_mps * 1.15
     norm_scale = np.where(rvel_xy_norm > max_xy_norm, max_xy_norm / np.maximum(rvel_xy_norm, 1e-6), 1.0)
     rvel_c[:, :2] = (rvel_xy * norm_scale).astype(np.float32)
     rvel_c[:, 2] = np.clip(rvel_c[:, 2], -MAX_DUCK_YAW_VEL_RAD_S, MAX_DUCK_YAW_VEL_RAD_S)
 
-    raw_travel = float(np.sum(np.linalg.norm(np.diff(raw_xy, axis=0), axis=1)))
-    if vel_scale < 1.0:
-        qpos_c[:, :2] = raw_xy[0:1] + (raw_xy - raw_xy[0:1]) * vel_scale
+    raw_travel = float(np.sum(np.linalg.norm(raw_dxy, axis=1)))
+    scaled_dxy = raw_dxy * vel_scale
+    step_spd = np.linalg.norm(scaled_dxy, axis=1, keepdims=True) / DT_CTRL
+    step_cap = np.where(step_spd > max_xy_norm, max_xy_norm / np.maximum(step_spd, 1e-6), 1.0)
+    qpos_c[1:, :2] = (raw_xy[0:1] + np.cumsum(scaled_dxy * step_cap, axis=0)).astype(np.float32)
     scaled_travel = float(np.sum(np.linalg.norm(np.diff(qpos_c[:, :2], axis=0), axis=1)))
 
-    # 4. Feasibility rejection criteria
+    # 4. Feasibility rejection criteria (robust to isolated 1-frame retarget jitter; strictly catches teleports)
     reject_reason = ""
     if inverted_ticks > max(10, int(0.15 * n)):
         reject_reason = f"sustained_inversion({inverted_ticks}/{n}_ticks)"
     elif max_flight > MAX_FLIGHT_TICKS * 2:
         reject_reason = f"impossible_flight({max_flight}_ticks)"
-    elif max_qvel > MAX_XL330_QVEL_RAD_S * 3.5:
-        reject_reason = f"extreme_qvel({max_qvel:.1f}_rad_s)"
+    elif max_step_teleport > 45.0:
+        reject_reason = f"extreme_qvel(teleport_{max_step_teleport:.1f}_rad_s)"
+    elif p99_qvel > MAX_XL330_QVEL_RAD_S * 3.5:
+        reject_reason = f"extreme_qvel(p99_{p99_qvel:.1f}_rad_s)"
 
     mean_lift_mm = float(np.mean(np.max(foot_z_c, axis=1)) * 1000.0)
     # Composite feasibility score [0, 1]

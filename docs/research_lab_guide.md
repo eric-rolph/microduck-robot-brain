@@ -65,7 +65,10 @@ Compare any controllers side-by-side with git SHA, policy SHA256, bootstrapped 9
 microduck-bench --seeds 5 --steps 120 --format markdown
 microduck-bench --seeds 10 --steps 150 --format latex --output-json output/bench.json
 microduck-bench --onnx path/to/student_policy.onnx --format markdown
+microduck-bench --motion-audit --seeds 3 --format markdown
 ```
+
+`--motion-audit` runs a multi-seed gear-play (`±1°` backlash + `0.15 m/s` push) evaluation that splits clips into **Locomotion** (`>= 0.18 m` travel) vs **Expressive** and reports survival, net displacement ratio, root drift, p95-p5 foot-lift ratio, swing-phase F1, stance slip, joint RMSE, and mechanical CoT so survival-only or stance-majority metrics cannot hide running-in-place behavior.
 
 Measured baseline comparison on 50 Hz BAM M6 (`--seeds 3 --steps 100`):
 
@@ -93,9 +96,10 @@ microduck-calibrate --sim --output config/hardware_calibration.json
 microduck-calibrate --verify config/hardware_calibration.json
 ```
 
-## 7. C++20 Real-Time `robotd` HAL (`include/hardware_transport.hpp`)
+## 7. C++20 Real-Time `robotd` HAL & Cross-Runtime Golden Parity (`include/hardware_transport.hpp`, `include/onnx_policy_runner.hpp`)
 
-`src/robotd_main.cpp` decouples its 50 Hz `SCHED_FIFO` loop behind `microduck::HardwareTransport`:
+`src/robotd_main.cpp` decouples its 50 Hz `SCHED_FIFO` loop behind `microduck::HardwareTransport` and caches ONNX Runtime memory/tensor handles in `load()` for zero-allocation-per-step inference:
 - `--transport shm` (`ShmSimTransport`): real closed-loop HIL over POSIX `DuckSharedMemory::sensor_channel`.
 - `--transport dynamixel` (`DynamixelTransport`): explicit CM4 TTL/UART adapter (fails loudly if no bus is connected instead of fabricating zero sensors).
-- `--benchmark <N>` (`SyntheticBenchmarkTransport`): explicitly labeled synthetic-only latency profiling.
+- `--benchmark <N>` (`SyntheticBenchmarkTransport`): explicitly labeled synthetic-only latency profiling printing mean/p50/p95/p99 µs/step.
+- `--verify-golden tests/golden_vectors/microduck_golden_vectors.json --require-onnx`: bit-level parity verification (`max_err < 1e-4`) across IMU/gyro calibration math, MuJoCo end-to-end step chaining, and all 6 shipped ONNX policies.

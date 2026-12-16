@@ -24,12 +24,14 @@ sim = [
     "mujoco>=3.0.0",
     "gymnasium>=1.0.0",
     "onnx>=1.15.0",
+    "pillow>=10.0.0",
     "torch>=2.0.0",
 ]
 research = [
     "mujoco>=3.0.0",
     "gymnasium>=1.0.0",
     "onnx>=1.15.0",
+    "pillow>=10.0.0",
     "torch>=2.0.0",
     "h5py>=3.10.0",
     "pyarrow>=15.0.0",
@@ -44,6 +46,7 @@ dev = [
     "h5py>=3.10.0",
     "pyarrow>=15.0.0",
     "onnx>=1.15.0",
+    "pillow>=10.0.0",
     "torch>=2.0.0",
     "pytest>=7.0.0",
     "matplotlib>=3.7.0",
@@ -73,7 +76,7 @@ duckbrain-soccer = "microduck_brain.inspect_robots_adapter:MicroduckSoccerPolicy
 microduck-soccer-goal = "microduck_brain.inspect_robots_adapter:make_microduck_soccer_task"
 
 [tool.setuptools.packages.find]
-include = ["microduck_brain*", "scripts*"]
+include = ["microduck_brain*", "duckmotion_factory*", "scripts*"]
 
 [tool.setuptools.package-data]
 "microduck_brain.sim.mjcf" = [

@@ -56,7 +56,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Python for ONNX Runtime shared library
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install onnxruntime for C++ golden-vector verification
+        run: python -m pip install --quiet onnxruntime
+
       - name: Configure and build with CMake
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
+
+      - name: Verify C++20 robotd golden parity & benchmark
+        run: |
+          ORT_SO="$(python -c 'import onnxruntime, pathlib; c=sorted(p for p in (pathlib.Path(onnxruntime.__file__).parent / "capi").glob("libonnxruntime.so*") if "_providers_" not in p.name); print(c[0])')"
+          ./build/robotd --verify-golden tests/golden_vectors/microduck_golden_vectors.json --require-onnx --ort-lib "$ORT_SO"
+          ./build/robotd --benchmark 200 --onnx models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx --ort-lib "$ORT_SO"

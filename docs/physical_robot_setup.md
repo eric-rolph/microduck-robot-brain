@@ -1,6 +1,6 @@
 # Physical Microduck Robot Setup
 
-Guide for calibrating, building, and deploying Duck Brain v2 and Universal DuckMotion on the physical Pollen Robotics Microduck biped (Raspberry Pi Compute Module 4).
+Guide for calibrating, building, and deploying Duck Brain v2 and Universal DuckMotion on the physical Pollen Robotics Microduck biped (factory Rockchip RK3566 or custom Raspberry Pi CM4/CM5 carrier). For RK3566 NPU conversion and 1 GB RAM budgets, also see [docs/rk3566_pollen_deployment.md](rk3566_pollen_deployment.md).
 
 ## Hardware overview
 
@@ -76,8 +76,9 @@ cmake --build build --parallel
 Runtime flags supported by `./build/robotd`:
 - `--onnx <path>`: Load a `15-DOF` ONNX policy into `OnnxPolicyRunner`
 - `--calib <path>`: Load IMU bias, joint zero trims, and servo direction masks from `hardware_calibration.json`
-- `--max-slew <rad>`: Override max per-tick XL330 joint slew (default `0.18 rad/tick` at 50 Hz)
-- `--benchmark <N>`: Run `N` zero-allocation control ticks and print p50/p95/p99 latency without binding hardware
+- `--max-slew <rad>`: Override max per-tick XL330 joint slew (default `0.24 rad/tick` at 50 Hz)
+- `--benchmark <N>`: Run `N` zero-allocation control ticks and print mean/p50/p95/p99 latency without binding hardware
+- `--verify-golden <json>` (`--require-onnx`, `--ort-lib <lib>`): Verify bit-level calibration, MuJoCo E2E, and 6-policy ONNX parity against Python reference vectors
 
 ## Physical hardware calibration (`microduck-calibrate`)
 

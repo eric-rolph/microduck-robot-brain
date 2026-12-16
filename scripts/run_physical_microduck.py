@@ -509,7 +509,7 @@ def main() -> None:
         prof = RK3566HardwareProfile()
         print(f"[DuckBrain] RK3566 target active ({prof.soc}, NPU={prof.npu_tops_int8} TOPS)")
         if not args.dry_run:
-            PollenJsonRpcClient(args.endpoint).status()
+            PollenJsonRpcClient(args.endpoint).health()
 
     controller = PhysicalMicroduckController(
         robot_endpoint=args.endpoint,

@@ -205,22 +205,47 @@ public:
             candidates.emplace_back(env_p);
         }
 #ifdef _WIN32
+        auto utf8_to_wide = [](const std::string& s) -> std::wstring {
+            if (s.empty()) return {};
+            const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+            if (n <= 0) return std::wstring(s.begin(), s.end());
+            std::wstring w(static_cast<size_t>(n), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+            return w;
+        };
+        auto resolve_api = [](const OrtApiBase* base) -> const OrtApi* {
+            const uint32_t versions[] = {ORT_API_VERSION, 20u, 19u, 18u, 17u};
+            for (uint32_t v : versions) {
+                if (v > ORT_API_VERSION) continue;
+                if (const OrtApi* api = base->GetApi(v)) return api;
+            }
+            return nullptr;
+        };
         candidates.push_back("onnxruntime.dll");
         for (const auto& cand : candidates) {
-            HMODULE h = LoadLibraryA(cand.c_str());
+            std::wstring wcand = utf8_to_wide(cand);
+            HMODULE h = LoadLibraryW(wcand.c_str());
             if (!h) continue;
             using GetApiBaseFn = const OrtApiBase* (ORT_API_CALL*)();
             auto fn = reinterpret_cast<GetApiBaseFn>(GetProcAddress(h, "OrtGetApiBase"));
             if (!fn) continue;
             const OrtApiBase* base = fn();
             if (!base) continue;
-            const OrtApi* api = base->GetApi(ORT_API_VERSION);
+            const OrtApi* api = resolve_api(base);
             if (!api) continue;
             Ort::InitApi(api);
             s_ort_ready = true;
             return true;
         }
 #else
+        auto resolve_api = [](const OrtApiBase* base) -> const OrtApi* {
+            const uint32_t versions[] = {ORT_API_VERSION, 20u, 19u, 18u, 17u};
+            for (uint32_t v : versions) {
+                if (v > ORT_API_VERSION) continue;
+                if (const OrtApi* api = base->GetApi(v)) return api;
+            }
+            return nullptr;
+        };
         candidates.push_back("libonnxruntime.so");
         candidates.push_back("/usr/local/lib/libonnxruntime.so");
         candidates.push_back("/opt/onnxruntime/lib/libonnxruntime.so");
@@ -232,7 +257,7 @@ public:
             if (!fn) continue;
             const OrtApiBase* base = fn();
             if (!base) continue;
-            const OrtApi* api = base->GetApi(ORT_API_VERSION);
+            const OrtApi* api = resolve_api(base);
             if (!api) continue;
             Ort::InitApi(api);
             s_ort_ready = true;
@@ -264,7 +289,14 @@ public:
             opts.SetInterOpNumThreads(1);
             opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 #ifdef _WIN32
-            std::wstring wpath(onnx_path.begin(), onnx_path.end());
+            const int wn = MultiByteToWideChar(CP_UTF8, 0, onnx_path.c_str(), static_cast<int>(onnx_path.size()), nullptr, 0);
+            std::wstring wpath;
+            if (wn > 0) {
+                wpath.resize(static_cast<size_t>(wn));
+                MultiByteToWideChar(CP_UTF8, 0, onnx_path.c_str(), static_cast<int>(onnx_path.size()), wpath.data(), wn);
+            } else {
+                wpath.assign(onnx_path.begin(), onnx_path.end());
+            }
             session_ = std::make_unique<Ort::Session>(*env_, wpath.c_str(), opts);
 #else
             session_ = std::make_unique<Ort::Session>(*env_, onnx_path.c_str(), opts);
@@ -272,6 +304,8 @@ public:
             Ort::AllocatorWithDefaultOptions alloc;
             input_name_ = session_->GetInputNameAllocated(0, alloc).get();
             output_name_ = session_->GetOutputNameAllocated(0, alloc).get();
+            in_names_[0] = input_name_.c_str();
+            out_names_[0] = output_name_.c_str();
 
             auto in_shape = session_->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
             auto out_shape = session_->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
@@ -282,6 +316,14 @@ public:
             output_buf_.assign(act_dim_, 0.0f);
             input_dims_ = {1, static_cast<int64_t>(obs_dim_)};
             output_dims_ = {1, static_cast<int64_t>(act_dim_)};
+
+            // Pre-allocate Ort::MemoryInfo, Ort::RunOptions, and tensor views ONCE for true zero-alloc 50 Hz infer()!
+            mem_info_ = std::make_unique<Ort::MemoryInfo>(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault));
+            run_opts_ = std::make_unique<Ort::RunOptions>(nullptr);
+            in_tensor_ = std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
+                *mem_info_, input_buf_.data(), input_buf_.size(), input_dims_.data(), input_dims_.size()));
+            out_tensor_ = std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
+                *mem_info_, output_buf_.data(), output_buf_.size(), output_dims_.data(), output_dims_.size()));
             loaded_ = true;
             return true;
         } catch (const std::exception& ex) {
@@ -312,15 +354,8 @@ public:
         }
 
 #ifdef MICRODUCK_WITH_ONNXRUNTIME
-        if (loaded_ && session_) {
-            const char* in_names[] = {input_name_.c_str()};
-            const char* out_names[] = {output_name_.c_str()};
-            auto mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-            Ort::Value in_tensor = Ort::Value::CreateTensor<float>(
-                mem_info, input_buf_.data(), input_buf_.size(), input_dims_.data(), input_dims_.size());
-            Ort::Value out_tensor = Ort::Value::CreateTensor<float>(
-                mem_info, output_buf_.data(), output_buf_.size(), output_dims_.data(), output_dims_.size());
-            session_->Run(Ort::RunOptions{nullptr}, in_names, &in_tensor, 1, out_names, &out_tensor, 1);
+        if (loaded_ && session_ && in_tensor_ && out_tensor_ && run_opts_) {
+            session_->Run(*run_opts_, in_names_.data(), in_tensor_.get(), 1, out_names_.data(), out_tensor_.get(), 1);
             const size_t copy_out = std::min(n_act, output_buf_.size());
             for (size_t i = 0; i < copy_out; ++i) {
                 out_action[i] = output_buf_[i];
@@ -508,6 +543,10 @@ public:
                 HardwareCalibrationData cal{};
                 HardwareCalibrationData::parse_scalar_after_key(blk, "roll_bias_rad", cal.imu_roll_bias_rad);
                 HardwareCalibrationData::parse_scalar_after_key(blk, "pitch_bias_rad", cal.imu_pitch_bias_rad);
+                std::vector<float> gbias;
+                if (parse_float_array_from(blk, "gyro_bias", gbias) && gbias.size() >= 3) {
+                    for (int k = 0; k < 3; ++k) cal.imu_gyro_bias_rad_s[k] = gbias[k];
+                }
                 for (int j = 0; j < 15; ++j) cal.joint_zero_offsets_rad[j] = zoff[j];
 
                 float g_got[3];
@@ -520,9 +559,11 @@ public:
                 }
 
                 float g_cal[3] = {g_got[0], g_got[1], g_got[2]};
+                float w_cal[3] = {gyro[0], gyro[1], gyro[2]};
                 cal.apply_imu_bias(g_cal);
+                cal.apply_gyro_bias(w_cal);
                 float obs65[65];
-                assemble_velocity_obs_65(gyro.data(), g_cal, qpos.data(), qvel.data(), last_act.data(), cmd3.data(), cal, obs65);
+                assemble_velocity_obs_65(w_cal, g_cal, qpos.data(), qvel.data(), last_act.data(), cmd3.data(), cal, obs65);
                 for (int k = 0; k < 65; ++k) {
                     if (!update_abs_err(obs65[k], obs_exp[k], max_e2e_err)) {
                         std::cerr << "[robotd] FAIL golden MuJoCo E2E parity: non-finite obs65!\n";
@@ -690,8 +731,14 @@ private:
 #ifdef MICRODUCK_WITH_ONNXRUNTIME
     std::unique_ptr<Ort::Env> env_;
     std::unique_ptr<Ort::Session> session_;
+    std::unique_ptr<Ort::MemoryInfo> mem_info_;
+    std::unique_ptr<Ort::RunOptions> run_opts_;
+    std::unique_ptr<Ort::Value> in_tensor_;
+    std::unique_ptr<Ort::Value> out_tensor_;
     std::string input_name_;
     std::string output_name_;
+    std::array<const char*, 1> in_names_{nullptr};
+    std::array<const char*, 1> out_names_{nullptr};
     std::array<int64_t, 2> input_dims_{1, 65};
     std::array<int64_t, 2> output_dims_{1, 15};
 #endif

@@ -59,11 +59,12 @@ class PollenRobotdContract:
     )
 
     REQUIRED_ROBOTD_METHODS: tuple[str, ...] = (
-        "robot.status",
-        "robot.set_velocity",
+        "robot.health",
+        "robot.subscribe",
+        "robot.move",
         "robot.do",
         "robot.stop",
-        "robot.play_sound",
+        "robot.sound",
     )
 
     @classmethod
@@ -79,11 +80,12 @@ class PollenRobotdContract:
 
     @classmethod
     def validate_status_payload(cls, payload: dict[str, Any]) -> tuple[bool, list[str]]:
-        """Verify an incoming `robot.status` payload satisfies safety and 15-DOF/14-DOF invariants."""
+        """Verify an incoming Pollen `robot.state` / `robot.health` payload satisfies safety and 15/14-DOF invariants."""
         errors: list[str] = []
         if not isinstance(payload, dict):
             return False, ["payload must be a JSON object"]
-        bv = payload.get("battery_volts")
+        bat_obj = payload.get("battery")
+        bv = bat_obj.get("volts") if isinstance(bat_obj, dict) else payload.get("battery_volts")
         if bv is None or isinstance(bv, bool) or not isinstance(bv, (int, float)) or not np.isfinite(bv):
             errors.append("missing or non-finite battery_volts")
         elif bv < 4.5 or bv > 12.6:
@@ -132,10 +134,12 @@ class PollenJsonRpcClient:
         if self._transport is not None:
             resp = self._transport(req)
         else:
+            from .pollen_bridge import parse_endpoint
+
             raw_req = (json.dumps(req) + "\n").encode("utf-8")
-            if ":" in self.endpoint and not self.endpoint.startswith("/"):
-                host, port_s = self.endpoint.rsplit(":", 1)
-                sock = socket.create_connection((host, int(port_s)), timeout=self.timeout_s)
+            family, tcp_addr = parse_endpoint(self.endpoint)
+            if family == "tcp" and tcp_addr is not None:
+                sock = socket.create_connection(tcp_addr, timeout=self.timeout_s)
             else:
                 if not hasattr(socket, "AF_UNIX"):
                     raise OSError(f"AF_UNIX sockets unavailable on this OS for '{self.endpoint}'")
@@ -164,15 +168,26 @@ class PollenJsonRpcClient:
             return dict(res) if isinstance(res, dict) else {"value": res}
         return dict(resp)
 
+    def health(self) -> dict[str, Any]:
+        """Query official Pollen `robotd` daemon health (`robot.health`)."""
+        return self._call("robot.health")
+
     def status(self) -> dict[str, Any]:
-        res = self._call("robot.status")
-        ok, errs = PollenRobotdContract.validate_status_payload(res)
-        if not ok:
-            raise ValueError(f"Invalid robot.status payload from {self.endpoint}: {errs}")
+        """Query official Pollen `robot.health` and validate battery/safety fields when present."""
+        res = self._call("robot.health")
+        if any(k in res for k in ("battery_volts", "battery", "safety", "joint_positions")):
+            ok, errs = PollenRobotdContract.validate_status_payload(res)
+            if not ok:
+                raise ValueError(f"Invalid robot.health payload from {self.endpoint}: {errs}")
         return res
 
+    def move(self, vx: float, vy: float, vyaw: float) -> dict[str, Any]:
+        """Command planar body twist via official Pollen `robot.move` (`vx`, `vy`, `vyaw`)."""
+        return self._call("robot.move", {"vx": float(vx), "vy": float(vy), "vyaw": float(vyaw)})
+
     def set_velocity(self, vx: float, vy: float, wz: float) -> dict[str, Any]:
-        return self._call("robot.set_velocity", {"vx": float(vx), "vy": float(vy), "wz": float(wz)})
+        """Alias for `move(vx, vy, vyaw=wz)` matching official Pollen `robot.move`."""
+        return self.move(vx, vy, wz)
 
     def do(self, skill: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._call("robot.do", {"skill": str(skill), **(params or {})})
@@ -180,8 +195,9 @@ class PollenJsonRpcClient:
     def stop(self) -> dict[str, Any]:
         return self._call("robot.stop")
 
-    def play_sound(self, name: str) -> dict[str, Any]:
-        return self._call("robot.play_sound", {"name": str(name)})
+    def play_sound(self, sound: str) -> dict[str, Any]:
+        """Play sound tag from Pollen soundbank via official `robot.sound`."""
+        return self._call("robot.sound", {"sound": str(sound)})
 
 
 def generate_rknn_conversion_script(
@@ -234,7 +250,12 @@ def quantize_detector_onnx_int8(
     num_verify_frames: int = 4,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Export an INT8 quantized ONNX detector and measure REAL-frame box/class parity + CPU latency."""
+    """Export a weight-only INT8 ONNX detector (QUInt8) and measure REAL-frame box/class parity + CPU latency.
+
+    Note: `quantize_dynamic` performs weight-only QUInt8 quantization (for compact CPU/SBC storage);
+    full activation-calibrated INT8 NPU execution on Rockchip RK3566 uses the companion
+    `convert_to_rknn_rk3566.py` script with the rendered `calib/` images via `rknn-toolkit2`.
+    """
     import onnxruntime as ort
     from onnxruntime.quantization import QuantType, quantize_dynamic
 
@@ -300,6 +321,7 @@ def quantize_detector_onnx_int8(
     q_bytes = dst.stat().st_size
     sha = hashlib.sha256(dst.read_bytes()).hexdigest()[:16]
     return {
+        "quantization_mode": "dynamic_weight_only_quint8",
         "source_onnx": str(src),
         "quantized_onnx": str(dst),
         "quantized_sha256_16": sha,

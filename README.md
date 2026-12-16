@@ -10,9 +10,10 @@
 
 An open-source control stack and universal ONNX motion controller for the **Pollen Robotics Microduck biped** (Dec 2026 `15-DOF mouth-v1` with actuated beak and `14-DOF` legacy).
 
-- **Duck Brain v2** handles voice input, object tracking, Bayesian 2D occupancy mapping, 8×8 Time-of-Flight obstacle clearance, and multi-policy switching without running a language model inside the 50 Hz walking loop.
-- **Universal DuckMotion** tracks `5,102+` human mocap clips, arbitrary unseen `.bvh` files, and human `.mp4` videos zero-shot at 50 Hz using a single `521 KiB`–`5.03 MiB` ONNX model.
-- **Microduck Interactive Studio** provides a 50 Hz MuJoCo desktop workbench with 4 hot-swappable arenas, a toggleable AI Human Scene Partner, drag-and-drop `.bvh`/`.npz`/`.mp4` testing, click-to-navigate A* pathfinding, live Sim2Real perturbations, a 3-channel 50 Hz oscilloscope, and 15-DOF XL330 actuator diagnostics.
+- **Duck Brain v2** handles voice input, object tracking, Bayesian 2D occupancy mapping, 8×8 Time-of-Flight obstacle clearance, Pollen-compatible audio-synced emotions (`ClosedLoopEmotionOverlay`), and multi-policy switching without running a language model inside the 50 Hz walking loop.
+- **Universal DuckMotion** tracks `5,102+` human mocap clips, arbitrary unseen `.bvh` files, and human `.mp4` videos zero-shot at 50 Hz using a single `521 KiB`–`5.03 MiB` ONNX model (with a `330-D` 5-tick history + root-anchor v7 training pipeline and physics-aware Froude bank filter).
+- **Microduck Interactive Studio & 3D Browser Twin** provides both a local 50 Hz MuJoCo workbench (4 built-in + custom `.obj` arenas, AI Human Scene Partner, drag-and-drop `.bvh`/`.npz`/`.mp4` testing, A* navigation, live Sim2Real perturbations, oscilloscope, 15-DOF XL330 bars) and a zero-install client-side 3D Browser Twin (`twin.html`).
+- **Dual-Hardware C++20 Real-Time Deployment** supports both factory **Rockchip RK3566** Microduck boards (INT8 detector export + RKNN toolkit package + native Pollen `robotd` JSON-RPC) and custom **Raspberry Pi CM4/CM5** builds, backed by bit-level Python/MuJoCo/C++20 ONNX golden-vector parity.
 
 <p align="center">
   <img src="docs/assets/microduck_hero.gif" alt="Microduck 50 Hz MuJoCo voice missions, human mocap retargeting, and unscripted ball physics" width="760" />
@@ -20,8 +21,8 @@ An open-source control stack and universal ONNX motion controller for the **Poll
 
 <p align="center">
   <a href="https://huggingface.co/spaces/SilentMrE/microduck-universal-duckmotion-showcase"><strong>Interactive Showcase &amp; Benchmarks</strong></a> &middot;
+  <a href="https://silentmre-microduck-universal-duckmotion-showcase.static.hf.space/twin.html"><strong>3D Browser Twin</strong></a> &middot;
   <a href="https://huggingface.co/SilentMrE/microduck-universal-duckmotion"><strong>Download ONNX Weights</strong></a> &middot;
-  <a href="https://huggingface.co/spaces/SilentMrE/microduck-duckmotion-live"><strong>Gradio Template (Duplicate to Run)</strong></a> &middot;
   <a href="#quick-start"><strong>Quick Start</strong></a>
 </p>
 
@@ -177,11 +178,17 @@ pip install -e ".[research]"
 # Multi-seed controller benchmark (Markdown / LaTeX / JSON, true 8-direction push envelope + DR sweep)
 microduck-bench --seeds 5 --steps 120 --format markdown
 
+# Split Locomotion vs Expressive motion-tracking audit under ±1° backlash and 0.15 m/s push
+microduck-bench --motion-audit --seeds 3 --format markdown
+
 # End-to-end Imitation Learning: collect demos -> export HDF5 & LeRobot v2 Parquet -> train BC -> 50 Hz eval
 python examples/train_bc_from_demos.py --demos 12 --steps 120 --epochs 60
+
+# Causal online DAgger + ACT (64x64 pixel-only) visuomotor soccer contract smoke test
+python scripts/colab_dagger_act_soccer_v4.py --smoke-test
 ```
 
-Includes four verified `gymnasium.Env` tasks (`MicroduckVelocity-v0`, `MicroduckPushRecovery-v0`, `MicroduckMotionTrack-v0`, `MicroduckSoccer-v0`) on the canonical 15-DOF/14-DOF implicit BAM M6 `MicroduckPlant`, typed `LowLevelController` / `StateEstimator` protocols (`OnnxPolicyController`, analytical `CapturePointBalanceController`, causal `ContactGatedKinematicEKF`), whole-body CoM/ZMP/ICP/Angular-Momentum/CoT telemetry (`LocomotionMetricsComputer`), and live 50 Hz excitation-trajectory `SystemIdentifier`.
+Includes four verified `gymnasium.Env` tasks (`MicroduckVelocity-v0`, `MicroduckPushRecovery-v0`, `MicroduckMotionTrack-v0`, `MicroduckSoccer-v0`) on the canonical 15-DOF/14-DOF implicit BAM M6 `MicroduckPlant`, typed `LowLevelController` / `StateEstimator` protocols (`OnnxPolicyController`, `ActSoccerController`, analytical `CapturePointBalanceController`, causal `ContactGatedKinematicEKF`), whole-body CoM/ZMP/ICP/Angular-Momentum/CoT telemetry (`LocomotionMetricsComputer`), custom Wavefront `.obj` world loading (`microduck_brain/world_loader.py`), and live 50 Hz excitation-trajectory `SystemIdentifier`.
 
 ### 5. Evaluate Custom Clips with `microduck-video2duck`
 
@@ -209,7 +216,10 @@ microduck-video2duck path/to/dance.mp4 --output-dir runs/video_eval  # requires 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 
-# Benchmark 1,000 control steps (prints p50 / p95 / p99 latency in microseconds)
+# Verify bit-level Python == MuJoCo == C++20 ONNX parity across calibration + 6 shipped policies
+./build/robotd --verify-golden tests/golden_vectors/microduck_golden_vectors.json --require-onnx
+
+# Benchmark 1,000 zero-allocation control steps (prints mean / p50 / p95 / p99 latency in microseconds)
 ./build/robotd --benchmark 1000 \
   --onnx models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx \
   --calib config/hardware_calibration.json
@@ -222,17 +232,19 @@ cmake --build build --parallel
 
 ---
 
-## Deploying to Physical Microduck (Raspberry Pi CM4)
+## Deploying to Physical Microduck (Rockchip RK3566 & Raspberry Pi CM4/CM5)
 
-`systemd/robotd.service` and `systemd/realtime.slice` isolate **Core 3** (highest core on the 4-core Raspberry Pi CM4, cores `0–3`) for `SCHED_FIFO` priority 99 motor control.
+`systemd/robotd.service` and `systemd/realtime.slice` isolate **Core 3** (highest core on both 4-core Rockchip RK3566 and Raspberry Pi CM4/CM5 boards, cores `0–3`) for `SCHED_FIFO` priority 99 motor control.
 
-Package the lightweight runtime, C++20 `robotd` sources, `521 KiB` `v4_pi_fast.onnx`, Dec 2026 `mouth-v1` skill suite, `head_camera_detector_sim2real_s.onnx`, and Core 3 real-time systemd configs into a SHA256-verified archive and deploy over SSH:
+Package the lightweight runtime, C++20 `robotd` sources, `521 KiB` `v4_pi_fast.onnx`, Dec 2026 `mouth-v1` skill suite, vision detector, and Core 3 real-time systemd configs into a SHA256-verified archive and deploy over SSH:
 
 ```bash
-# Build and verify bundle locally
-python scripts/build_cm4_bundle.py --output output/microduck_cm4_bundle.tar.gz
+# Factory Pollen Microduck (Rockchip RK3566 + INT8 detector + RKNN converter package)
+python scripts/export_rknn_detector.py --calib-frames 8
+./scripts/deploy_to_rk3566.sh duck@microduck.local
 
-# One-command SSH deploy + Core 3 RT systemd setup + C++20 robotd build/benchmark + pre-flight check
+# Custom Raspberry Pi CM4/CM5 carrier build
+python scripts/build_cm4_bundle.py --output output/microduck_cm4_bundle.tar.gz
 ./scripts/deploy_to_cm4.sh duck@microduck.local
 ```
 
@@ -241,11 +253,11 @@ Calibrate IMU resting bias and 15-DOF joint zero trims on level ground, verify h
 ```bash
 microduck-calibrate --live --output config/hardware_calibration.json
 microduck-calibrate --verify config/hardware_calibration.json
-python scripts/check_physical_duck.py
-python scripts/run_physical_microduck.py --interactive --dashboard
+python scripts/check_physical_duck.py --target rk3566   # or default --target cm4
+python scripts/run_physical_microduck.py --target rk3566 --interactive --dashboard
 ```
 
-For manual kernel tuning (`isolcpus=3 nohz_full=3 rcu_nocbs=3`), `cyclictest` verification, and brownout thresholds, see [docs/physical_robot_setup.md](docs/physical_robot_setup.md).
+For factory RK3566 memory budgets and NPU conversion, see [docs/rk3566_pollen_deployment.md](docs/rk3566_pollen_deployment.md). For manual kernel tuning (`isolcpus=3 nohz_full=3 rcu_nocbs=3`), `cyclictest` verification, and brownout thresholds, see [docs/physical_robot_setup.md](docs/physical_robot_setup.md).
 
 ---
 

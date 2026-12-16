@@ -102,16 +102,27 @@ int main(int argc, char** argv) {
         for (int w = 0; w < 50; ++w) {
             policy.infer(obs.data(), obs.size(), act.data(), act.size());
         }
-        const uint64_t t0 = get_time_ns();
+        std::vector<double> lat_us;
+        lat_us.reserve(static_cast<size_t>(benchmark_iters));
+        double sum_us = 0.0;
         for (int k = 0; k < benchmark_iters; ++k) {
+            const uint64_t tk0 = get_time_ns();
             policy.infer(obs.data(), obs.size(), act.data(), act.size());
+            const double dt_us = static_cast<double>(get_time_ns() - tk0) / 1000.0;
+            lat_us.push_back(dt_us);
+            sum_us += dt_us;
         }
-        const double total_us = static_cast<double>(get_time_ns() - t0) / 1000.0;
-        const double mean_us = total_us / static_cast<double>(benchmark_iters);
+        std::sort(lat_us.begin(), lat_us.end());
+        auto pct = [&](double q) -> double {
+            const size_t idx = std::min(lat_us.size() - 1, static_cast<size_t>(q * static_cast<double>(lat_us.size() - 1)));
+            return lat_us[idx];
+        };
+        const double mean_us = sum_us / static_cast<double>(benchmark_iters);
         std::cout << "[robotd] Benchmark (" << (policy.is_onnx_active() ? "ONNXRuntime" : "Stub")
                   << ", hal=" << bench_hal.backend_name()
                   << ", obs=" << policy.obs_dim() << " -> act=" << policy.act_dim() << "): "
-                  << mean_us << " us/step (" << (1e6 / std::max(1e-3, mean_us)) << " Hz)\n";
+                  << "mean=" << mean_us << " us/step (" << (1e6 / std::max(1e-3, mean_us)) << " Hz)"
+                  << " | p50=" << pct(0.50) << " us | p95=" << pct(0.95) << " us | p99=" << pct(0.99) << " us\n";
         return 0;
     }
 

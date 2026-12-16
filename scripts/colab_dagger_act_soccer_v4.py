@@ -77,6 +77,7 @@ def train_dagger_act(
 
     round_logs: list[dict[str, Any]] = []
     best_val_loss = float("inf")
+    best_closed_loop_score = -float("inf")
     best_state = copy.deepcopy(policy.state_dict())
 
     for r in range(rounds):
@@ -137,6 +138,19 @@ def train_dagger_act(
         val_loss = val_loss_sum / max(1, val_count)
         if val_loss < best_val_loss:
             best_val_loss = val_loss
+        # Select best checkpoint via closed-loop pixel-only rollout performance (prevents BC-only bias!)
+        probe_eps = max(1, min(2, eval_episodes))
+        probe_eval = evaluate_pixel_only_closed_loop(
+            policy, num_episodes=probe_eps, max_steps=min(eval_max_steps, 80), device=device
+        )
+        cl_score = (
+            1.0 * probe_eval["survival_rate"]
+            + 2.0 * probe_eval["ball_contact_rate"]
+            + 3.0 * probe_eval["goal_rate"]
+            - 0.25 * val_loss
+        )
+        if cl_score > best_closed_loop_score:
+            best_closed_loop_score = cl_score
             best_state = copy.deepcopy(policy.state_dict())
 
         round_logs.append({
@@ -148,10 +162,12 @@ def train_dagger_act(
             "mean_blocks_toppled": round(float(np.mean(ep_toppled)), 2),
             "train_l1_loss": round(last_trn_loss, 5),
             "val_l1_loss": round(val_loss, 5),
+            "closed_loop_probe": probe_eval,
+            "closed_loop_score": round(cl_score, 4),
         })
         print(
             f"[DAgger-ACT r={r}] N={n_total} beta={beta:.2f} stu_ticks={ep_stu_ticks} "
-            f"trn_l1={last_trn_loss:.5f} val_l1={val_loss:.5f}",
+            f"trn_l1={last_trn_loss:.5f} val_l1={val_loss:.5f} cl_score={cl_score:.3f}",
             flush=True,
         )
 
@@ -159,12 +175,13 @@ def train_dagger_act(
     closed_loop_eval = evaluate_pixel_only_closed_loop(
         policy, num_episodes=eval_episodes, max_steps=eval_max_steps, device=device
     )
-    onnx_path = out_dir / "headcam_soccer_policy_v4.onnx"
+    onnx_path = out_dir / "headcam_act_soccer_policy_v4.onnx"
     export_info = export_act_soccer_onnx(policy, onnx_path)
     summary = {
         "device": device,
         "rounds": rounds,
         "best_val_l1_loss": round(best_val_loss, 5),
+        "best_closed_loop_score": round(best_closed_loop_score, 4),
         "round_logs": round_logs,
         "closed_loop_pixel_only_eval": closed_loop_eval,
         "export": export_info,
@@ -178,10 +195,10 @@ def train_dagger_act(
             api = HfApi(token=hf_tok)
             api.upload_file(
                 path_or_fileobj=str(onnx_path),
-                path_in_repo="visuomotor_v4/headcam_soccer_policy_v4.onnx",
+                path_in_repo="visuomotor_v4/headcam_act_soccer_policy_v4.onnx",
                 repo_id="SilentMrE/microduck-v4-checkpoints",
                 repo_type="model",
-                commit_message="Upload DAgger+ACT headcam_soccer_policy_v4.onnx",
+                commit_message="Upload DAgger+ACT headcam_act_soccer_policy_v4.onnx",
             )
     return summary
 

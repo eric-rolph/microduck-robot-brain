@@ -9,21 +9,239 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="styles.css" />
   <style>
-    .twin-layout { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.75fr); gap: 20px; align-items: start; margin-top: 24px; }
-    .twin-viewport { background: #10151F; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; box-shadow: var(--shadow-md); position: relative; }
-    .twin-viewport canvas { width: 100%; height: 490px; display: block; cursor: grab; }
-    .twin-viewport canvas:active { cursor: grabbing; }
-    .twin-hud { position: absolute; top: 12px; left: 12px; background: rgba(16, 21, 31, 0.85); color: #F2F0EB; padding: 8px 12px; border-radius: 8px; font-family: var(--font-mono); font-size: 0.76rem; line-height: 1.45; pointer-events: none; }
-    .twin-panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 18px; box-shadow: var(--shadow-sm); display: flex; flex-direction: column; gap: 14px; }
-    .twin-panel h3 { margin: 0 0 6px; font-family: var(--font-display); font-size: 0.96rem; }
-    .pill-row { display: flex; flex-wrap: wrap; gap: 7px; }
-    .pill-btn { padding: 6px 10px; border-radius: 7px; border: 1px solid var(--border-strong); background: var(--surface-subtle); color: var(--ink); font-size: 0.81rem; font-weight: 500; cursor: pointer; }
-    .pill-btn.is-active, .pill-btn:hover { background: var(--accent); border-color: var(--accent); color: var(--ink); }
-    .slider-row { display: grid; grid-template-columns: 1fr auto; gap: 6px; font-size: 0.82rem; color: var(--ink-muted); }
-    .slider-row input { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); }
-    .map-box { background: #141A26; border-radius: 10px; padding: 8px; }
-    .map-box canvas { width: 100%; height: 175px; display: block; cursor: crosshair; border-radius: 6px; }
-    @media (max-width: 900px) { .twin-layout { grid-template-columns: 1fr; } }
+    .twin-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1.38fr) minmax(310px, 0.72fr);
+      gap: 20px;
+      align-items: start;
+      margin-top: 22px;
+    }
+    .twin-viewport {
+      background: #10151F;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      box-shadow: var(--shadow-md);
+      position: sticky;
+      top: 80px;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .twin-stage-wrap {
+      position: relative;
+      background: #10151F;
+    }
+    .twin-viewport canvas#twin-3d {
+      width: 100%;
+      height: 490px;
+      display: block;
+      cursor: grab;
+      touch-action: none;
+    }
+    .twin-viewport canvas#twin-3d:active {
+      cursor: grabbing;
+    }
+    .twin-hud {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      max-width: calc(100% - 24px);
+      background: rgba(16, 21, 31, 0.86);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      color: #F2F0EB;
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      line-height: 1.48;
+      pointer-events: none;
+    }
+    .twin-hud .hud-line {
+      display: block;
+    }
+    .twin-hud .hud-strong {
+      color: #FDE68A;
+      font-weight: 600;
+    }
+    .twin-hud .hud-warn {
+      color: #FCA5A5;
+      font-weight: 600;
+    }
+    .twin-controls-bar {
+      background: #141B27;
+      border-top: 1px solid rgba(148, 163, 184, 0.18);
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      color: #E2E8F0;
+    }
+    .playback-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .playback-row input[type="range"] {
+      flex: 1 1 160px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .frame-readout {
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      color: #CBD5E1;
+      min-width: 112px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    .ctrl-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .ctrl-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .ctrl-label {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #94A3B8;
+      margin-right: 3px;
+    }
+    .dark-btn {
+      padding: 4px 9px;
+      border-radius: 6px;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      background: rgba(30, 41, 59, 0.85);
+      color: #F1F5F9;
+      font-size: 0.76rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .dark-btn:hover,
+    .dark-btn.is-active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #111827;
+      font-weight: 600;
+    }
+    .twin-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 18px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+    }
+    .twin-panel h3 {
+      margin: 0 0 6px;
+      font-family: var(--font-display);
+      font-size: 0.95rem;
+    }
+    .panel-note {
+      margin: 6px 0 0;
+      font-size: 0.78rem;
+      color: var(--ink-muted);
+      line-height: 1.45;
+    }
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    .pill-btn {
+      padding: 6px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-subtle);
+      color: var(--ink);
+      font-size: 0.81rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .pill-btn.is-active,
+    .pill-btn:hover {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--ink);
+    }
+    .obj-dropzone {
+      margin-top: 9px;
+      border: 1px dashed var(--border-strong);
+      border-radius: 8px;
+      padding: 8px 10px;
+      background: var(--surface-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.78rem;
+      color: var(--ink-muted);
+      transition: border-color 140ms ease, background-color 140ms ease;
+    }
+    .obj-dropzone.is-dragover {
+      border-color: var(--accent-ink);
+      background: #FFF9EC;
+      color: var(--ink);
+    }
+    .slider-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 6px;
+      font-size: 0.82rem;
+      color: var(--ink-muted);
+    }
+    .slider-row input {
+      grid-column: 1 / -1;
+      width: 100%;
+      accent-color: var(--accent);
+    }
+    .map-box {
+      background: #0F172A;
+      border-radius: 10px;
+      padding: 10px;
+      width: fit-content;
+      margin: 0 auto;
+    }
+    .map-box canvas#twin-map {
+      width: 224px;
+      height: 224px;
+      display: block;
+      cursor: crosshair;
+      border-radius: 6px;
+    }
+    @media (max-width: 960px) {
+      .twin-layout {
+        grid-template-columns: 1fr;
+      }
+      .twin-viewport {
+        position: static;
+      }
+    }
+    @media (max-width: 720px) {
+      .twin-viewport canvas#twin-3d {
+        height: 320px;
+      }
+      .twin-hud {
+        position: static;
+        max-width: 100%;
+        border-radius: 0;
+        border-left: none;
+        border-right: none;
+        border-bottom: none;
+        background: #0D121B;
+      }
+    }
   </style>
 </head>
 <body>
@@ -45,20 +263,53 @@
     <div class="section-head" style="margin-bottom: 12px;">
       <h2>Interactive 15-DOF Microduck Browser Twin</h2>
       <p class="section-lead">
-        Client-side 15-DOF kinematic replay of held-out Universal DuckMotion trajectories, Pollen-compatible audio-synced emotions (with live 16°–25° balance-arrest cutoff), selectable custom <code>.obj</code> worlds, and click-to-navigate 8-connected A* path planning directly in your browser.
+        Client-side 15-DOF kinematic replay of held-out Universal DuckMotion trajectories, Pollen-compatible audio-synced emotions (with live 16°–25° balance-arrest cutoff), preset &amp; drag-and-drop <code>.obj</code> obstacle worlds, and 8-connected A* path planning directly in your browser.
       </p>
     </div>
 
     <div class="twin-layout">
-      <div class="twin-viewport">
-        <canvas id="twin-3d" width="900" height="540" aria-label="Interactive 3D Microduck viewport"></canvas>
-        <div class="twin-hud" id="twin-hud">Loading held-out trajectories...</div>
+      <div class="twin-viewport" id="twin-viewport">
+        <div class="twin-stage-wrap">
+          <canvas id="twin-3d" width="900" height="540" aria-label="Interactive 3D Microduck viewport"></canvas>
+          <div class="twin-hud" id="twin-hud" aria-live="polite">Loading held-out trajectories...</div>
+        </div>
+
+        <div class="twin-controls-bar">
+          <div class="playback-row">
+            <button type="button" class="dark-btn is-active" id="btn-play-pause" aria-label="Pause or resume playback">Pause</button>
+            <input id="sl-timeline" type="range" min="0" max="119" step="1" value="0" aria-label="Trajectory timeline scrubber" />
+            <span class="frame-readout" id="frame-readout">f 000 / 120 · 0.00s</span>
+          </div>
+          <div class="ctrl-toolbar">
+            <div class="ctrl-group" id="speed-group" role="group" aria-label="Playback speed">
+              <span class="ctrl-label">Speed</span>
+              <button type="button" class="dark-btn" data-speed="0.5">0.5×</button>
+              <button type="button" class="dark-btn is-active" data-speed="1">1×</button>
+              <button type="button" class="dark-btn" data-speed="1.5">1.5×</button>
+            </div>
+            <div class="ctrl-group" id="cam-group" role="group" aria-label="Camera presets">
+              <span class="ctrl-label">View</span>
+              <button type="button" class="dark-btn is-active" data-cam="iso">3/4</button>
+              <button type="button" class="dark-btn" data-cam="front">Front</button>
+              <button type="button" class="dark-btn" data-cam="side">Side</button>
+              <button type="button" class="dark-btn" data-cam="top">Top</button>
+              <button type="button" class="dark-btn" data-cam="reset">Reset</button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <aside class="twin-panel">
         <div>
-          <h3>1. World &amp; Obstacles</h3>
+          <h3>1. World &amp; Custom <code>.obj</code> Obstacles</h3>
           <div class="pill-row" id="world-buttons"></div>
+          <div class="obj-dropzone" id="obj-dropzone">
+            <span id="obj-status">Drop a local <code>.obj</code> mesh to extract obstacles live</span>
+            <label class="pill-btn" style="padding:4px 9px;font-size:0.76rem;white-space:nowrap;">
+              Load .obj
+              <input type="file" id="obj-file-input" accept=".obj" hidden />
+            </label>
+          </div>
         </div>
 
         <div>
@@ -92,10 +343,10 @@
         <div>
           <h3>5. Click-to-Navigate 2D Occupancy Map (A*)</h3>
           <div class="map-box">
-            <canvas id="twin-map" width="320" height="175" aria-label="2D occupancy grid A* planner"></canvas>
+            <canvas id="twin-map" width="240" height="240" aria-label="Square 2D occupancy grid A* planner"></canvas>
           </div>
-          <p style="margin:6px 0 0;font-size:0.78rem;color:var(--ink-muted);" id="astar-status">
-            Click anywhere in the map to plan an obstacle-avoiding 8-connected A* path.
+          <p class="panel-note" id="astar-status">
+            Click anywhere in the square map to plan an obstacle-avoiding 8-connected A* path.
           </p>
         </div>
       </aside>

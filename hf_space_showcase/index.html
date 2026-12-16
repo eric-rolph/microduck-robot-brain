@@ -38,7 +38,7 @@
         <div class="hero-copy">
           <h1>Autonomous control and motion tracking for Microduck</h1>
           <p class="lead">
-            <strong>Duck Brain v2</strong> and <strong>Universal DuckMotion</strong> provide an open-source autonomy stack and universal ONNX motion controller for the Pollen Robotics Microduck biped (15-DOF <code>mouth-v1</code> and 14-DOF). Run voice-driven missions, track unseen human mocap or video clips zero-shot at 50 Hz, and deploy a <code>521 KiB</code> policy directly to Raspberry Pi CM4.
+            <strong>Duck Brain v2</strong> and <strong>Universal DuckMotion</strong> provide an open-source autonomy stack and universal ONNX motion controller for the Pollen Robotics Microduck biped (15-DOF <code>mouth-v1</code> and 14-DOF). Run voice-driven missions, track unseen human mocap or video clips zero-shot at 50 Hz, and deploy a <code>521 KiB</code> policy to factory Rockchip RK3566 or Raspberry Pi CM4/CM5 boards.
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="twin.html">Launch 3D Browser Twin</a>
@@ -199,7 +199,7 @@
             <div class="tier-num">Tier 4</div>
             <h3>50 Hz C++20 Real-Time Execution</h3>
             <p>
-              Runs on an isolated Raspberry Pi CM4 core (Core 3, SCHED_FIFO) over a lock-free POSIX SeqLock with zero-allocation C++20 ONNX inference, <code>microduck-calibrate</code> IMU/joint trim loading, a 250 ms IPC watchdog, 25 deg balance arrest, and XL330 slew clamping for 15-DOF mouth-v1 hardware.
+              Runs on an isolated RK3566 or Raspberry Pi CM4/CM5 core (Core 3, SCHED_FIFO) over a lock-free POSIX SeqLock with zero-allocation C++20 ONNX inference, cross-runtime golden-vector parity, <code>microduck-calibrate</code> IMU/joint trims, a 250 ms IPC watchdog, 25 deg balance arrest, and XL330 slew clamping.
             </p>
           </article>
         </div>
@@ -224,9 +224,9 @@
     <section class="section" id="studio">
       <div class="container">
         <div class="section-head">
-          <h2>Interactive Research Studio &amp; Sim-to-Real Lab</h2>
+          <h2>Local MuJoCo Research Lab &amp; Sim-to-Real Sandbox</h2>
           <p class="section-lead">
-            Launch <code>microduck-sandbox</code> locally to test policies across four hot-swappable MuJoCo arenas (Workshop, Slalom, Living Room, Soccer Pitch), perturb backlash, latency, floor friction, and IMU bias live, inspect 50 Hz waveforms and 15-DOF XL330 loads, or converse with an embodied AI Human Scene Partner.
+            Launch <code>microduck-sandbox</code> locally to test policies across built-in and custom <code>.obj</code> MuJoCo arenas (Workshop, Slalom, Living Room, Soccer Pitch, Candy Factory, Zen Courtyard), trigger Pollen-compatible audio-synced emotions, perturb backlash, latency, floor friction, and IMU bias live, inspect 50 Hz waveforms, or converse with an embodied AI Human Scene Partner.
           </p>
         </div>
 
@@ -336,7 +336,7 @@
         <div class="section-head">
           <h2>How to Use It</h2>
           <p class="section-lead">
-            Pull the 521 KiB ONNX model directly in Python, evaluate your own <code>.bvh</code> or <code>.mp4</code> clips via the CLI, run the interactive local MuJoCo sandbox, or package a bundle for a physical Raspberry Pi CM4.
+            Pull the 521 KiB ONNX model directly in Python, evaluate your own <code>.bvh</code> or <code>.mp4</code> clips via the CLI, run the interactive local MuJoCo sandbox or <code>microduck-bench --motion-audit</code>, or package a verified deployment bundle for factory Rockchip RK3566 or Raspberry Pi CM4/CM5 hardware.
           </p>
         </div>
 

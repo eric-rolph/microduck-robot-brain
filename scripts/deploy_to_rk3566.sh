@@ -51,5 +51,5 @@ fi
 EOF
 
 echo "[5/5] Verifying Pollen RK3566 robotd/tofd contract..."
-ssh "${TARGET}" "cd ${REMOTE_DIR} && (python3 scripts/check_physical_duck.py --target rk3566 || python3 scripts/check_physical_duck.py --target rk3566 --dry-run)"
+ssh "${TARGET}" "cd ${REMOTE_DIR} && python3 scripts/check_physical_duck.py --target rk3566"
 echo "RK3566 deployment complete."

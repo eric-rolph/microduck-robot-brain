@@ -186,19 +186,27 @@ def run_smoke_test(out_dir: Path) -> dict[str, Any]:
     return result
 
 
-def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000) -> None:
+def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000, stage_iters: int = 2500) -> None:
     """Full Google Colab L4/A100 GPU pipeline (invoked inside Colab runtime)."""
+    from dataclasses import asdict
     import torch
     import torch.nn.functional as F
     from huggingface_hub import HfApi, hf_hub_download
 
     work_dir = Path("/content/universal_duckmotion_v7_work")
     work_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = work_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
     hf_tok = Path("/content/.hf_tok").read_text().strip() if Path("/content/.hf_tok").is_file() else os.environ.get("HF_TOKEN")
+    api = HfApi(token=hf_tok) if hf_tok else None
 
     print(f"[v7] Downloading 5K banks and physics-filtering on {torch.cuda.get_device_name(0)}...", flush=True)
-    train_raw = Path(hf_hub_download("SilentMrE/microduck-v4-checkpoints", "banks/universal_mocap_5k_train.npz", token=hf_tok))
-    ho_raw = Path(hf_hub_download("SilentMrE/microduck-universal-duckmotion", "v3_5k/universal_mocap_5k_held_out.npz", token=hf_tok))
+    train_raw = Path(
+        hf_hub_download("SilentMrE/microduck-v4-checkpoints", "bank_5k/universal_mocap_5k_train.npz", token=hf_tok)
+    )
+    ho_raw = Path(
+        hf_hub_download("SilentMrE/microduck-universal-duckmotion", "v3_5k/universal_mocap_5k_held_out.npz", token=hf_tok)
+    )
 
     from duckmotion_factory.bank_physics_filter import filter_motion_bank
 
@@ -216,11 +224,42 @@ def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000
     )
 
     cfg = make_universal_duckmotion_v7_env_cfg(str(train_v7), play=False)
-    cfg.scene.num_envs = 4096
-    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device="cuda:0"))
+    cfg.scene.num_envs = int(os.environ.get("V7_NUM_ENVS", "4096"))
+    raw_env = ManagerBasedRlEnv(cfg=cfg, device="cuda:0")
+    env = RslRlVecEnvWrapper(raw_env, clip_actions=10.0)
     rl_cfg = make_universal_duckmotion_v7_rl_cfg(max_iterations=max_iterations)
-    runner = OnPolicyRunner(env, rl_cfg.to_dict(), log_dir=str(work_dir / "logs"), device="cuda:0")
-    runner.learn(num_learning_iterations=max_iterations, init_at_random_ep_len=True)
+    rl_dict = asdict(rl_cfg)
+    _mlp_keys = {"class_name", "hidden_dims", "activation", "obs_normalization", "distribution_cfg", "stochastic"}
+    for _role in ("actor", "critic"):
+        if isinstance(rl_dict.get(_role), dict):
+            rl_dict[_role] = {k: v for k, v in rl_dict[_role].items() if k in _mlp_keys and v is not None}
+    runner = OnPolicyRunner(env, rl_dict, log_dir=str(log_dir), device="cuda:0")
+
+    done_iters = 0
+    if hf_tok:
+        try:
+            ckpt_local = hf_hub_download("SilentMrE/microduck-v4-checkpoints", "v7_pi_fast/model_latest.pt", token=hf_tok)
+            runner.load(ckpt_local)
+            done_iters = int(getattr(runner, "current_learning_iteration", 0))
+            raw_env.common_step_counter = done_iters * int(rl_cfg.num_steps_per_env)
+            print(f"[v7] Resumed from HF checkpoint iter={done_iters} (step_counter={raw_env.common_step_counter})", flush=True)
+        except Exception:
+            print("[v7] Starting fresh 330-D -> 15-D v7 training...", flush=True)
+
+    while done_iters < max_iterations:
+        chunk = min(max(1, int(stage_iters)), max_iterations - done_iters)
+        runner.learn(num_learning_iterations=chunk, init_at_random_ep_len=True)
+        done_iters += chunk
+        ckpt_path = log_dir / f"model_{done_iters}.pt"
+        runner.save(str(ckpt_path))
+        if api is not None:
+            api.upload_file(
+                path_or_fileobj=str(ckpt_path),
+                path_in_repo="v7_pi_fast/model_latest.pt",
+                repo_id="SilentMrE/microduck-v4-checkpoints",
+                repo_type="model",
+                commit_message=f"Universal DuckMotion v7 checkpoint iter {done_iters}",
+            )
 
     # On-policy DAgger distillation into compact 330-D -> 15-D v7_pi_fast student
     teacher = runner.get_inference_policy(device="cuda:0")
@@ -233,9 +272,15 @@ def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000
             return raw_obs["actor"]
         return raw_obs
 
-    # Copy teacher obs normalizer stats if available, otherwise compute running stats from rollouts
-    actor_mod = getattr(getattr(runner, "alg", None), "policy", None)
-    obs_norm = getattr(actor_mod, "actor_obs_normalizer", None) or getattr(actor_mod, "obs_normalizer", None)
+    # Copy teacher obs normalizer stats (checks alg.actor first for microduck_rl rsl_rl, then policy.actor)
+    alg = getattr(runner, "alg", None)
+    policy_mod = getattr(alg, "policy", None)
+    actor_sub = getattr(alg, "actor", None) or getattr(policy_mod, "actor", None)
+    obs_norm = (
+        getattr(actor_sub, "obs_normalizer", None)
+        or getattr(policy_mod, "actor_obs_normalizer", None)
+        or getattr(policy_mod, "obs_normalizer", None)
+    )
     if obs_norm is not None and hasattr(obs_norm, "_mean") and hasattr(obs_norm, "_std"):
         raw_std = obs_norm._std.detach().reshape(-1)[:OBS_DIM_V7].to("cuda:0")
         student.obs_mean.copy_(obs_norm._mean.detach().reshape(-1)[:OBS_DIM_V7].to("cuda:0"))
@@ -249,24 +294,27 @@ def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000
     opt = torch.optim.AdamW(student.parameters(), lr=1e-3, weight_decay=1e-4)
     raw_obs = env.get_observations()
     obs = _extract_actor_obs(raw_obs)
-    for step_i in range(distill_steps):
-        with torch.no_grad():
-            try:
-                t_act = teacher(raw_obs)
-            except (TypeError, KeyError, AttributeError):
-                t_act = teacher(obs)
-        s_act = student(obs)
-        loss = F.mse_loss(s_act, t_act)
-        opt.zero_grad()
-        loss.backward()
-        opt.step()
-        beta = max(0.05, 1.0 - step_i / max(1, distill_steps))
-        act_exec = t_act if (np.random.rand() < beta) else s_act.detach()
-        step_out = env.step(act_exec)
-        raw_obs = step_out[0]
-        obs = _extract_actor_obs(raw_obs)
-        if step_i % 1000 == 0:
-            print(f"[v7 distill] step={step_i}/{distill_steps} mse={loss.item():.5f}", flush=True)
+    try:
+        for step_i in range(distill_steps):
+            with torch.no_grad():
+                try:
+                    t_act = teacher(raw_obs)
+                except (TypeError, KeyError, AttributeError):
+                    t_act = teacher(obs)
+            s_act = student(obs)
+            loss = F.mse_loss(s_act, t_act)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            beta = max(0.05, 1.0 - step_i / max(1, distill_steps))
+            act_exec = t_act if (np.random.rand() < beta) else s_act.detach()
+            step_out = env.step(act_exec)
+            raw_obs = step_out[0]
+            obs = _extract_actor_obs(raw_obs)
+            if step_i % 1000 == 0:
+                print(f"[v7 distill] step={step_i}/{distill_steps} mse={loss.item():.5f}", flush=True)
+    finally:
+        env.close()
 
     onnx_out = work_dir / "universal_duckmotion_v7_pi_fast.onnx"
     n_bytes = export_v7_student_onnx(student, onnx_out, extra_meta={"trained_iterations": str(max_iterations)})
@@ -290,8 +338,7 @@ def run_colab_training(*, max_iterations: int = 25000, distill_steps: int = 6000
         flush=True,
     )
 
-    if hf_tok:
-        api = HfApi(token=hf_tok)
+    if api is not None:
         api.upload_file(
             path_or_fileobj=str(onnx_out),
             path_in_repo="v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx",

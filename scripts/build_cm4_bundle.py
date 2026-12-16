@@ -67,6 +67,7 @@ RK3566_INT8_ASSETS: tuple[str, ...] = (
 OPTIONAL_ONNX_ASSETS: tuple[str, ...] = (
     "models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx",
     "models/universal_duckmotion/v6_pi_fast/universal_duckmotion_v6_pi_fast.onnx",
+    "models/colab_visuomotor/headcam_act_soccer_policy_v4.onnx",
     "models/colab_visuomotor/headcam_soccer_policy_v4.onnx",
     "models/colab_visuomotor/headcam_soccer_policy_v3.onnx",
     "config/hardware_calibration.json",
@@ -81,7 +82,12 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def collect_cm4_files(*, target: str = "cm4", include_fp32_detector: bool = False) -> list[tuple[Path, str]]:
+def collect_cm4_files(
+    *,
+    target: str = "cm4",
+    include_fp32_detector: bool = False,
+    rk3566_export_dir: Path | None = None,
+) -> list[tuple[Path, str]]:
     """Collect lightweight deployment files for CM4/CM5 or RK3566 as (abs_path, archive_relpath)."""
     files: list[tuple[Path, str]] = []
     for rel in CORE_FILES:
@@ -95,16 +101,27 @@ def collect_cm4_files(*, target: str = "cm4", include_fp32_detector: bool = Fals
             files.append((p, rel))
 
     if target == "rk3566":
-        int8_p = ROOT / RK3566_INT8_ASSETS[0]
+        export_dir = Path(rk3566_export_dir) if rk3566_export_dir is not None else (ROOT / "output" / "rk3566_export")
+        int8_name = Path(RK3566_INT8_ASSETS[0]).name
+        int8_p = export_dir / int8_name
         if not int8_p.is_file() and not include_fp32_detector:
             raise FileNotFoundError(
                 f"RK3566 bundle requires INT8 detector '{int8_p}'. "
                 "Run `python scripts/export_rknn_detector.py` first (or pass --include-fp32-detector)."
             )
         for rel in RK3566_INT8_ASSETS:
-            p = ROOT / rel
+            p = export_dir / Path(rel).name
             if p.is_file():
                 files.append((p, rel))
+        # Include RKNN calibration manifest & frames when present alongside convert_to_rknn_rk3566.py
+        calib_txt = export_dir / "calib_images.txt"
+        if calib_txt.is_file():
+            files.append((calib_txt, "output/rk3566_export/calib_images.txt"))
+        calib_dir = export_dir / "calib"
+        if calib_dir.is_dir():
+            for cp in sorted(calib_dir.glob("*")):
+                if cp.is_file():
+                    files.append((cp, f"output/rk3566_export/calib/{cp.name}"))
         if include_fp32_detector:
             p = ROOT / FP32_DETECTOR_ASSET
             if p.is_file():

@@ -32,15 +32,15 @@ IDX_MOUTH = 9
 MAX_NECK_OFFSET_RAD = 0.42
 MAX_HEAD_PITCH_OFFSET_RAD = 0.45
 MAX_HEAD_YAW_OFFSET_RAD = 0.65
-MAX_HEAD_ROLL_OFFSET_RAD = 0.45
+MAX_HEAD_ROLL_OFFSET_RAD = 0.35
 MAX_MOUTH_RAD = 0.44
 
-# Absolute Pollen mouth-v1 XL330 URDF hard-stop limits (rad) for joints [5:10]
+# Exact physical Pollen mouth-v1 XL330 URDF/MJCF hard-stop limits (strictly <= robot_allcollisions.xml jnt_range)
 ABS_HEAD_LIMITS_RAD: dict[int, tuple[float, float]] = {
-    IDX_NECK_PITCH: (-0.85, 0.95),
+    IDX_NECK_PITCH: (-1.05, 1.04),
     IDX_HEAD_PITCH: (-0.85, 0.95),
     IDX_HEAD_YAW: (-1.15, 1.15),
-    IDX_HEAD_ROLL: (-0.75, 0.75),
+    IDX_HEAD_ROLL: (-0.436, 0.436),
     IDX_MOUTH: (0.0, MAX_MOUTH_RAD),
 }
 
@@ -266,14 +266,28 @@ class EmotionLibrary:
         self.reload()
 
     def ensure_builtin_assets(self) -> None:
-        self._dir.mkdir(parents=True, exist_ok=True)
-        for name in self.BUILTIN_NAMES:
-            jp = self._dir / f"{name}.json"
-            wp = self._dir / f"{name}.wav"
-            if not jp.is_file() or not wp.is_file():
-                payload, (f0, dur, mod) = _build_procedural_emotion(name)
-                jp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-                _synthesize_duck_wav(wp, f0_hz=f0, dur_s=dur, mod_hz=mod)
+        try:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            for name in self.BUILTIN_NAMES:
+                jp = self._dir / f"{name}.json"
+                wp = self._dir / f"{name}.wav"
+                if not jp.is_file() or not wp.is_file():
+                    payload, (f0, dur, mod) = _build_procedural_emotion(name)
+                    jp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                    _synthesize_duck_wav(wp, f0_hz=f0, dur_s=dur, mod_hz=mod)
+        except OSError:
+            # Read-only package installation fallback: cache generated built-ins in writable temp dir
+            import tempfile
+            fallback = Path(tempfile.gettempdir()) / "microduck_brain_assets" / "emotions"
+            fallback.mkdir(parents=True, exist_ok=True)
+            self._dir = fallback
+            for name in self.BUILTIN_NAMES:
+                jp = self._dir / f"{name}.json"
+                wp = self._dir / f"{name}.wav"
+                if not jp.is_file() or not wp.is_file():
+                    payload, (f0, dur, mod) = _build_procedural_emotion(name)
+                    jp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                    _synthesize_duck_wav(wp, f0_hz=f0, dur_s=dur, mod_hz=mod)
 
     def reload(self) -> None:
         self._clips.clear()

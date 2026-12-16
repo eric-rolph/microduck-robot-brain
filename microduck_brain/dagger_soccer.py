@@ -157,24 +157,52 @@ def make_action_chunks(expert_actions: np.ndarray, chunk_size: int = CHUNK_SIZE_
 
 
 def _capture_pre_step_obs(sb: Any) -> tuple[np.ndarray, np.ndarray]:
-    """Capture causal `(rgb_t, proprio_t)` from `LiveMicroduckSandbox` BEFORE stepping physics."""
-    # Force an up-to-date eyecam render of current state s_t before stepping
+    """Capture causal `(rgb_t, proprio_t)` directly from raw pre-overlay Eye Cam RGB BEFORE stepping physics."""
     with sb._lock:
         sb._init_renderers_if_needed()
         sb._render_frames_unlocked()
+        raw_rgb = sb._last_eyecam_raw_rgb.copy() if sb._last_eyecam_raw_rgb is not None else None
         eye_jpg = sb._last_eyecam_jpg
         quat = sb.data.qpos[sb._trunk_fadr + 3 : sb._trunk_fadr + 7].copy()
         gyro = sb.data.qvel[sb._trunk_vadr + 3 : sb._trunk_vadr + 6].astype(np.float32).copy()
         q15 = sb.data.qpos[sb._qadr].astype(np.float32).copy()
         dq15 = sb.data.qvel[sb._dadr].astype(np.float32).copy()
 
-    im = Image.open(io.BytesIO(eye_jpg)).convert("RGB").resize((IMG_W, IMG_H))
+    if raw_rgb is not None:
+        im = Image.fromarray(raw_rgb, mode="RGB").resize((IMG_W, IMG_H), Image.BILINEAR)
+    else:
+        im = Image.open(io.BytesIO(eye_jpg)).convert("RGB").resize((IMG_W, IMG_H), Image.BILINEAR)
     rgb = np.asarray(im, dtype=np.float32).transpose(2, 0, 1) / 255.0
     rmat = np.zeros(9, dtype=np.float64)
     mujoco.mju_quat2Mat(rmat, quat)
     grav = (rmat.reshape(3, 3).T @ np.array([0.0, 0.0, -1.0])).astype(np.float32)
     prop = np.concatenate([gyro, grav, q15, dq15], axis=0).astype(np.float32)
     return rgb, prop
+
+
+class ActSoccerController:
+    """50 Hz ONNX Runtime adapter for `headcam_act_soccer_policy_v4.onnx` with TemporalActionEnsembler."""
+
+    def __init__(self, onnx_path: Path | str, *, k_decay: float = 0.08) -> None:
+        import onnxruntime as ort
+
+        self.onnx_path = Path(onnx_path)
+        if not self.onnx_path.is_file():
+            raise FileNotFoundError(f"ACT soccer ONNX policy not found: {self.onnx_path}")
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        self._sess = ort.InferenceSession(str(self.onnx_path), opts, providers=["CPUExecutionProvider"])
+        self._ensembler = TemporalActionEnsembler(chunk_size=CHUNK_SIZE_SOCCER, act_dim=ACT_DIM_SOCCER, k_decay=k_decay)
+
+    def reset(self) -> None:
+        self._ensembler.reset()
+
+    def step(self, rgb_chw: np.ndarray, proprio_36: np.ndarray, *, sim_tick: int | None = None) -> np.ndarray:
+        rgb_in = np.asarray(rgb_chw, dtype=np.float32).reshape(1, 3, IMG_H, IMG_W)
+        prop_in = np.asarray(proprio_36, dtype=np.float32).reshape(1, PROPRIO_DIM_SOCCER)
+        chunk = np.asarray(self._sess.run(None, {"rgb": rgb_in, "proprio": prop_in})[0][0], dtype=np.float32)
+        return self._ensembler.push_and_query(chunk, sim_tick=sim_tick)
 
 
 def collect_dagger_rollout_episode(

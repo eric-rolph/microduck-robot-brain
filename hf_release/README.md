@@ -17,6 +17,7 @@ library_name: onnxruntime
 Pretrained ONNX motion-tracking policies and held-out evaluation banks for the **Pollen Robotics Microduck biped** (Dec 2026 `15-DOF mouth-v1` with actuated beak and `14-DOF` legacy). A single `521 KiB`–`5.03 MiB` policy tracks unseen `.bvh` files, human `.mp4` videos, and multi-clip sequences at 50 Hz on BAM M6 actuator physics without per-clip RL retraining.
 
 - **Interactive Showcase & Benchmark Explorer:** https://huggingface.co/spaces/SilentMrE/microduck-universal-duckmotion-showcase
+- **Interactive 3D Browser Twin:** https://silentmre-microduck-universal-duckmotion-showcase.static.hf.space/twin.html
 - **Source Code, Duck Brain v2 & Local Sandbox:** https://github.com/eric-rolph/microduck-robot-brain
 - **Gradio Space Template (Duplicate to Run):** https://huggingface.co/spaces/SilentMrE/microduck-duckmotion-live
 
@@ -91,7 +92,7 @@ print(f"50 Hz target ready (done={done}, dof={len(target_q15)}, frames={plan.tra
 
 ## Simulation & Interactive Studio Views
 
-Run the local **Microduck Interactive Studio** (`microduck-sandbox --port 8767`) to test policies across 4 MuJoCo arenas with a live Sim2Real perturbation twin, 3-channel 50 Hz oscilloscope, 15-DOF XL330 diagnostics, Bayesian 2D occupancy map with click-to-navigate A*, an optional AI Human Scene Partner, and 50 Hz CSV/JSON export. For physical hardware deployment on Raspberry Pi CM4, calibrate IMU bias and joint trims with `microduck-calibrate --live` and deploy via `./scripts/deploy_to_cm4.sh`.
+Run the local **Microduck Interactive Studio** (`microduck-sandbox --port 8767`) to test policies across built-in and custom `.obj` MuJoCo arenas with a live Sim2Real perturbation twin, Pollen-compatible audio-synced emotions, 3-channel 50 Hz oscilloscope, 15-DOF XL330 diagnostics, Bayesian 2D occupancy map with click-to-navigate A*, an optional AI Human Scene Partner, and 50 Hz CSV/JSON export. For physical hardware deployment on factory Rockchip RK3566 or custom Raspberry Pi CM4/CM5 boards, calibrate IMU bias and joint trims with `microduck-calibrate --live`, verify C++20/ONNX golden vectors with `./build/robotd --verify-golden`, and deploy via `./scripts/deploy_to_rk3566.sh` or `./scripts/deploy_to_cm4.sh`.
 
 <p align="center">
   <img src="media/interactive_studio_lab.png" alt="Microduck Interactive Studio Research Lab with 50 Hz oscilloscope, 15-DOF XL330 bars, Bayesian 2D spatial map, and Eye Cam detections" width="760" />
@@ -116,6 +117,7 @@ Run the local **Microduck Interactive Studio** (`microduck-sandbox --port 8767`)
 | `v3_5k` | `120-D` | `14-D` | `[gyro(3), grav(3), qpos_rel(14), qvel(14), last_act(14), lookahead_q(56), grav_ref(6), root_vel_ref(6), foot_z_ref(4)]` |
 | `v4_mouth_v1` / `v4_pi_fast` | `124-D` | `15-D` | Adds actuated beak (`mouth`) joint position, velocity, last action, and mouth command target for Dec 2026 `mouth-v1` CAD |
 | `v5_expressive` | `126-D` | `15-D` | Appends 2-D binary `foot_contact_ref` targets for swing-foot clearance |
+| `v7_pi_fast` (Colab pipeline) | `330-D` | `15-D` | 5-tick proprioception history (`5 × 51-D`) + `75-D` dual-horizon mocap & contact lookahead |
 
 ## Attribution & Licenses
 

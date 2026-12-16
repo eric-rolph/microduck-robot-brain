@@ -92,7 +92,10 @@ def resolve_safe_world_dir(raw_path: str | Path, *, allowed_roots: tuple[Path, .
         resolved = c.resolve()
         for r_res in resolved_roots:
             try:
-                resolved.relative_to(r_res)
+                rel = resolved.relative_to(r_res)
+                # Reject selecting the container root itself (e.g. raw_path=".")!
+                if str(rel) in ("", "."):
+                    continue
                 if resolved.is_dir():
                     return resolved
             except ValueError:
@@ -125,8 +128,25 @@ def _write_box_obj(path: Path, cx: float, cy: float, cz: float, hx: float, hy: f
     path.write_text("".join(lines), encoding="utf-8")
 
 
-def ensure_builtin_custom_worlds(worlds_dir: Path = DEFAULT_WORLDS_DIR) -> None:
-    """Create two sample custom `.obj` + `world.json` worlds matching `microduck-duck-worlds` layout."""
+def ensure_builtin_custom_worlds(worlds_dir: Path = DEFAULT_WORLDS_DIR) -> Path:
+    """Create two sample custom `.obj` + `world.json` worlds matching `microduck-duck-worlds` layout.
+
+    Returns the effective directory (falling back to a writable temp cache on read-only installs).
+    """
+    target_dir = worlds_dir
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        _write_builtin_worlds_into(target_dir)
+        return target_dir
+    except OSError:
+        import tempfile
+        fallback = Path(tempfile.gettempdir()) / "microduck_brain_assets" / "worlds"
+        fallback.mkdir(parents=True, exist_ok=True)
+        _write_builtin_worlds_into(fallback)
+        return fallback
+
+
+def _write_builtin_worlds_into(worlds_dir: Path) -> None:
     cf = worlds_dir / "candy_factory"
     if not (cf / "meshes" / "chocolate_vat.obj").is_file():
         _write_box_obj(cf / "meshes" / "chocolate_vat.obj", 0.72, 0.56, 0.14, 0.14, 0.14, 0.14)
@@ -307,11 +327,11 @@ def load_custom_world(world_dir: Path | str) -> dict[str, Any]:
 
 def discover_custom_worlds(worlds_dir: Path = DEFAULT_WORLDS_DIR) -> dict[str, dict[str, Any]]:
     """Ensure built-in worlds exist and return `{key: arena_config}` for all valid custom worlds."""
-    ensure_builtin_custom_worlds(worlds_dir)
+    eff_dir = ensure_builtin_custom_worlds(worlds_dir)
     out: dict[str, dict[str, Any]] = {}
-    if not worlds_dir.is_dir():
+    if not eff_dir.is_dir():
         return out
-    for sub in sorted(worlds_dir.iterdir()):
+    for sub in sorted(eff_dir.iterdir()):
         if not sub.is_dir():
             continue
         try:

@@ -21,8 +21,8 @@ python scripts/export_rknn_detector.py --out-dir output/rk3566_export
 ```
 
 This generates:
-- `head_camera_detector_sim2real_s_int8.onnx` (quantized INT8 ONNX calibrated on rendered MuJoCo head-camera frames with `bbox_l1_px`, `class_score_mae`, and `top1_conf_drift` parity verification)
-- `convert_to_rknn_rk3566.py` (turnkey `rknn-toolkit2` script targeting `rk3566` asymmetric INT8 NPU)
+- `head_camera_detector_sim2real_s_int8.onnx` (weight-only QUInt8 ONNX via `quantize_dynamic` for compact storage, verified on rendered MuJoCo head-camera frames for `bbox_l1_px`, `class_score_mae`, and `top1_conf_drift`)
+- `convert_to_rknn_rk3566.py` + `calib_images.txt` + `calib/*.jpg` (turnkey x86_64 host `rknn-toolkit2` conversion package targeting full activation-calibrated asymmetric INT8 execution on the RK3566 0.8 TOPS NPU)
 - `rk3566_detector_manifest.json`
 
 ## 2. Build and deploy the RK3566 bundle
@@ -37,4 +37,4 @@ python scripts/build_cm4_bundle.py --target rk3566 --output output/microduck_rk3
 
 ## 3. Connect to Pollen `robotd` JSON-RPC
 
-`microduck_brain.rk3566_support.PollenRobotdContract` validates `robot.status` payloads (`battery_volts`, `safety.{fallen,limp}`, `14/15`-DOF `joint_positions`) and maps canonical `15-DOF mouth-v1` commands cleanly onto `/run/robotd.sock`.
+`microduck_brain.rk3566_support.PollenRobotdContract` and `PollenJsonRpcClient` speak Pollen's native `robotd` JSON-RPC 2.0 protocol (`robot.health`, `robot.subscribe`, `robot.move` with `vx/vy/vyaw`, `robot.do`, `robot.stop`, `robot.sound`), validate `battery` / `safety.{fallen,limp}` / `14/15`-DOF `joint_positions` payloads, and support `/run/robotd.sock`, `host:port`, and `tcp://host:port` endpoints.

@@ -113,9 +113,9 @@ run("tar -xzf /content/microduck_colab_overlay.tar.gz -C /content/repo && rm -f 
 if not Path("/content/microduck_rl").exists():
     run("git clone --depth 1 https://github.com/pollen-robotics/microduck_rl.git /content/microduck_rl")
 run("uv sync --frozen || uv sync", cwd="/content/microduck_rl")
-run("uv pip install -q onnx onnxruntime onnxscript huggingface_hub", cwd="/content/microduck_rl")
+run("uv pip install --python .venv/bin/python -q onnx onnxruntime onnxscript huggingface_hub scipy", cwd="/content/microduck_rl")
 iters = os.environ.get("V7_ITERS", "25000")
-run(f"PYTHONPATH=/content/repo:/content/microduck_rl uv run python /content/repo/scripts/colab_universal_duckmotion_v7_pi_fast.py --iters {iters}", cwd="/content/microduck_rl")
+run(f"PYTHONPATH=/content/repo:/content/microduck_rl .venv/bin/python /content/repo/scripts/colab_universal_duckmotion_v7_pi_fast.py --iters {iters}", cwd="/content/microduck_rl")
 '@
 
 $DaggerBootstrapPy = @'
@@ -144,7 +144,7 @@ run("nvidia-smi")
 if not Path("/content/repo").exists():
     run("git clone --depth 1 https://github.com/eric-rolph/microduck-robot-brain.git /content/repo")
 run("tar -xzf /content/microduck_colab_overlay.tar.gz -C /content/repo && rm -f /content/microduck_colab_overlay.tar.gz")
-run("pip install -q mujoco onnx onnxruntime onnxscript pillow huggingface_hub && pip install -q --no-deps -e /content/repo", cwd="/content/repo")
+run("pip install -q mujoco scipy onnx onnxruntime onnxscript pillow huggingface_hub && pip install -q --no-deps -e /content/repo", cwd="/content/repo")
 rounds = os.environ.get("DAGGER_ROUNDS", "5")
 run(f"python3 scripts/colab_dagger_act_soccer_v4.py --rounds {rounds} --upload-hf", cwd="/content/repo")
 '@
@@ -171,7 +171,7 @@ try {
             if (Test-Path $HfTokPath) { Invoke-Checked "upload hf_tok" { & $ColabBin upload -s dagger-soccer-v4 $HfTokPath /content/.hf_tok } }
             Invoke-Checked "upload overlay" { & $ColabBin upload -s dagger-soccer-v4 $OverlayTar /content/microduck_colab_overlay.tar.gz }
             Invoke-ColabPythonFile -SessionName "dagger-soccer-v4" -PyCode $DaggerBootstrapPy -EnvPairs @("DAGGER_ROUNDS=$DaggerRounds")
-            Invoke-Checked "download dagger onnx" { & $ColabBin download -s dagger-soccer-v4 /content/repo/output/dagger_soccer_v4/headcam_soccer_policy_v4.onnx output/headcam_soccer_policy_v4.onnx }
+            Invoke-Checked "download dagger onnx" { & $ColabBin download -s dagger-soccer-v4 /content/repo/output/dagger_soccer_v4/headcam_act_soccer_policy_v4.onnx output/headcam_act_soccer_policy_v4.onnx }
             Invoke-Checked "download dagger summary" { & $ColabBin download -s dagger-soccer-v4 /content/repo/output/dagger_soccer_v4/dagger_act_soccer_v4_summary.json output/dagger_act_soccer_v4_summary.json }
         } finally {
             & $ColabBin stop -s dagger-soccer-v4

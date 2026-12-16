@@ -253,14 +253,16 @@ class AutonomousMicroduckRuntime:
 
     def step_tick(self, obs: RobotObservation) -> RuntimeTickResult:
         """Execute ONE deterministic 50 Hz sense -> reason -> act cycle."""
-        # 0. Apply optional physical hardware calibration (IMU alignment + servo zero offsets)
+        # 0. Apply optional physical hardware calibration (IMU alignment, gyro bias, servo zero offsets)
         if self.calibration is not None:
             obs = RobotObservation(
                 qpos_15=self.calibration.apply_to_qpos(obs.qpos_15),
                 qvel_15=obs.qvel_15,
-                gyro_3=obs.gyro_3,
+                gyro_3=self.calibration.apply_to_gyro(obs.gyro_3),
                 grav_3=self.calibration.apply_to_gravity(obs.grav_3),
                 now_s=obs.now_s,
+                in_stance=obs.in_stance,
+                body_vel_xy=obs.body_vel_xy,
             )
 
         # 1. Update WorldState orientation + integrate IMU yaw odometry into SpatialObjectMemory!

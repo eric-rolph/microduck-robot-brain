@@ -138,22 +138,27 @@ STUDIO_ENVIRONMENTS: dict[str, dict[str, Any]] = {
 }
 
 
+_STUDIO_ENVS_LOCK = threading.RLock()
+
+
 def register_custom_worlds_into_studio() -> list[str]:
     """Load custom `.obj` / `world.json` arenas (microduck-duck-worlds compatible) into STUDIO_ENVIRONMENTS."""
     added: list[str] = []
     for k, wcfg in discover_custom_worlds().items():
         fr = wcfg.get("floor_rgba", [0.42, 0.48, 0.44, 1.0])
-        STUDIO_ENVIRONMENTS[k] = {
-            "label": wcfg["label"],
-            "subtitle": wcfg["description"][:48],
-            "floor_rgb1": [float(fr[0]), float(fr[1]), float(fr[2])],
-            "floor_rgb2": [max(0.0, float(fr[0]) - 0.06), max(0.0, float(fr[1]) - 0.06), max(0.0, float(fr[2]) - 0.06)],
-            "wall_rgba": list(wcfg.get("wall_rgba", [0.82, 0.84, 0.86, 1.0])),
-            "ball_xy": tuple(wcfg.get("ball_xy", (0.38, 0.0))),
-            "tower_xy": tuple(wcfg.get("tower_xy", (0.95, 0.0))),
-            "custom_obstacles": list(wcfg.get("obstacles", [])),
-            "source_dir": wcfg.get("source_dir", ""),
-        }
+        with _STUDIO_ENVS_LOCK:
+            STUDIO_ENVIRONMENTS[k] = {
+                "label": wcfg["label"],
+                "subtitle": wcfg["description"][:48],
+                "floor_rgb1": [float(fr[0]), float(fr[1]), float(fr[2])],
+                "floor_rgb2": [max(0.0, float(fr[0]) - 0.06), max(0.0, float(fr[1]) - 0.06), max(0.0, float(fr[2]) - 0.06)],
+                "wall_rgba": list(wcfg.get("wall_rgba", [0.82, 0.84, 0.86, 1.0])),
+                "ball_xy": tuple(wcfg.get("ball_xy", (0.38, 0.0))),
+                "tower_xy": tuple(wcfg.get("tower_xy", (0.95, 0.0))),
+                "custom_obstacles": list(wcfg.get("obstacles", [])),
+                "obstacle_footprints_2d": list(wcfg.get("obstacle_footprints_2d", [])),
+                "source_dir": wcfg.get("source_dir", ""),
+            }
         added.append(k)
     return added
 
@@ -729,6 +734,7 @@ class LiveMicroduckSandbox:
         self._last_tof_matrix = np.full((8, 8), 2.0, dtype=np.float32)
         self._last_arena_jpg: bytes = b""
         self._last_eyecam_jpg: bytes = b""
+        self._last_eyecam_raw_rgb: Optional[np.ndarray] = None
         self._last_eyecam_caption: str = "scanning"
         self._last_arena_rgb: Optional[np.ndarray] = None
         self._last_tick_res: Any = None
@@ -1128,18 +1134,19 @@ class LiveMicroduckSandbox:
         wcfg = load_custom_world(target_dir)
         fr = wcfg.get("floor_rgba", [0.42, 0.48, 0.44, 1.0])
         key = wcfg["key"]
-        STUDIO_ENVIRONMENTS[key] = {
-            "label": wcfg["label"],
-            "subtitle": wcfg["description"][:48],
-            "floor_rgb1": [float(fr[0]), float(fr[1]), float(fr[2])],
-            "floor_rgb2": [max(0.0, float(fr[0]) - 0.06), max(0.0, float(fr[1]) - 0.06), max(0.0, float(fr[2]) - 0.06)],
-            "wall_rgba": list(wcfg.get("wall_rgba", [0.82, 0.84, 0.86, 1.0])),
-            "ball_xy": tuple(wcfg.get("ball_xy", (0.38, 0.0))),
-            "tower_xy": tuple(wcfg.get("tower_xy", (0.95, 0.0))),
-            "custom_obstacles": list(wcfg.get("obstacles", [])),
-            "obstacle_footprints_2d": list(wcfg.get("obstacle_footprints_2d", [])),
-            "source_dir": wcfg.get("source_dir", ""),
-        }
+        with _STUDIO_ENVS_LOCK:
+            STUDIO_ENVIRONMENTS[key] = {
+                "label": wcfg["label"],
+                "subtitle": wcfg["description"][:48],
+                "floor_rgb1": [float(fr[0]), float(fr[1]), float(fr[2])],
+                "floor_rgb2": [max(0.0, float(fr[0]) - 0.06), max(0.0, float(fr[1]) - 0.06), max(0.0, float(fr[2]) - 0.06)],
+                "wall_rgba": list(wcfg.get("wall_rgba", [0.82, 0.84, 0.86, 1.0])),
+                "ball_xy": tuple(wcfg.get("ball_xy", (0.38, 0.0))),
+                "tower_xy": tuple(wcfg.get("tower_xy", (0.95, 0.0))),
+                "custom_obstacles": list(wcfg.get("obstacles", [])),
+                "obstacle_footprints_2d": list(wcfg.get("obstacle_footprints_2d", [])),
+                "source_dir": wcfg.get("source_dir", ""),
+            }
         sw = self.switch_environment(key)
         return {**sw, "obstacles": len(wcfg.get("obstacles", [])), "mesh_count": wcfg.get("mesh_count", 0)}
 
@@ -1719,6 +1726,8 @@ class LiveMicroduckSandbox:
             eye_full = self._ren_arena.render().copy()
             eye_pil = Image.fromarray(eye_full).resize((384, 216), Image.BILINEAR)
             eye_rgb = np.asarray(eye_pil, dtype=np.uint8)
+        # Preserve pristine pre-overlay RGB so pixel-only visuomotor policies (DAgger+ACT) never see UI boxes!
+        self._last_eyecam_raw_rgb = eye_rgb.copy()
 
         draw = ImageDraw.Draw(eye_pil)
 
@@ -1982,21 +1991,35 @@ class LiveMicroduckSandbox:
                             self.emotions.trigger(inferred_emo)
                         if self.human_partner.avatar.enabled:
                             self.human_partner.record_duck_reply(vr.reply_text, res.decision.mood, self.sim_time_s)
-            # Apply balance-guarded closed-loop emotion micro-expressions using CURRENT tick's causal tilt.
+            # Apply balance-guarded closed-loop emotion micro-expressions using CURRENT tick's calibrated IMU tilt.
             # Save clean expert motor target BEFORE emotion micro-expressions so DAgger labels are never contaminated!
             self.last_expert_ctrl_15 = ctrl_target.copy()
-            live_arrest = (meas_tilt_deg >= 25.0) or bool(
+            grav_eff = (
+                self.runtime.calibration.apply_to_gravity(grav_meas)
+                if self.runtime.calibration is not None
+                else grav_meas
+            )
+            eff_tilt_deg = math.degrees(math.acos(float(np.clip(-float(grav_eff[2]), -1.0, 1.0))))
+            live_arrest = (eff_tilt_deg >= 25.0) or bool(
                 self._active_motion is None and self._last_tick_res is not None and self._last_tick_res.balance_arrest_active
             )
             ctrl_target = self.emotions.apply(
                 ctrl_target,
                 dt_s=DT_CTRL,
-                tilt_deg=float(meas_tilt_deg),
+                tilt_deg=float(eff_tilt_deg),
                 balance_arrest=live_arrest,
             )
             self.last_cmd_ctrl_15 = ctrl_target.copy()
             if override_ctrl_15 is not None:
                 ctrl_target = np.asarray(override_ctrl_15, dtype=np.float64).reshape(15).copy()
+                # Sync runtime's causal action history so next tick's expert policy sees the actual executed action!
+                exec_uncal = (
+                    self.runtime.calibration.apply_to_qpos(ctrl_target)
+                    if self.runtime.calibration is not None
+                    else ctrl_target
+                )
+                self.runtime._prev_applied_tgt = exec_uncal.copy()
+                self.runtime._last_action = (exec_uncal - self.runtime.default_q).astype(np.float32)
             self._last_policy_ms = round((time.perf_counter() - t_pol0) * 1000.0, 3)
 
             # Sim-to-Real perturbation twin: CM4 Dynamixel bus latency + XL330 gear backlash hysteresis

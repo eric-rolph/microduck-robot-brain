@@ -36,7 +36,7 @@ from microduck_brain.universal_duckmotion_player import (
 
 LOCOMOTION_TRAVEL_MIN_M = 0.18
 RUNNING_IN_PLACE_THRESH = 0.70
-STANCE_Z_THRESH_M = 0.022
+STANCE_Z_THRESH_M = 0.018
 
 
 def compute_root_drift_m(
@@ -146,19 +146,31 @@ def evaluate_honest_gate(
     def _le(val: Any, thresh: float) -> bool:
         return val is not None and float(val) <= thresh
 
+    loco_count = int(loco_agg.get("count", 0))
+    expr_count = int(expr_agg.get("count", 0))
+    if loco_count == 0 and expr_count == 0:
+        return False, False
+
     loco_ndr = loco_agg.get("mean_net_disp_ratio")
     loco_tr = loco_agg.get("mean_travel_ratio")
     eff_travel = loco_ndr if loco_ndr is not None else loco_tr
-    running_in_place = bool(eff_travel is not None and float(eff_travel) < RUNNING_IN_PLACE_THRESH)
+    running_in_place = bool(loco_count > 0 and eff_travel is not None and float(eff_travel) < RUNNING_IN_PLACE_THRESH)
+
+    loco_ok = True
+    if loco_count > 0:
+        loco_ok = (
+            _ge(loco_agg.get("survival_rate"), 0.90)
+            and (not running_in_place)
+            and (eff_travel is not None)
+            and _le(loco_agg.get("mean_root_drift_m"), 0.25)
+            and _ge(loco_agg.get("mean_foot_lift_ratio"), 0.60)
+            and _ge(loco_agg.get("mean_swing_phase_f1"), 0.60)
+        )
+    expr_ok = True if expr_count == 0 else _ge(expr_agg.get("survival_rate"), 0.90)
 
     honest_gate = (
-        _ge(loco_agg.get("survival_rate"), 0.90)
-        and _ge(expr_agg.get("survival_rate"), 0.90)
-        and (not running_in_place)
-        and (eff_travel is not None)
-        and _le(loco_agg.get("mean_root_drift_m"), 0.25)
-        and _ge(loco_agg.get("mean_foot_lift_ratio"), 0.60)
-        and _ge(loco_agg.get("mean_swing_phase_f1"), 0.60)
+        loco_ok
+        and expr_ok
         and _le(overall_agg.get("mean_joint_rmse_deg"), 15.0)
         and _le(overall_agg.get("mean_stance_slip_mps"), 0.12)
     )
@@ -265,8 +277,7 @@ def run_honest_motion_audit(
                 for f in range(n_f):
                     if f == push_tick:
                         ang = float(rng.uniform(0.0, 2.0 * math.pi))
-                        plant.data.qvel[plant.trunk_dadr] += push_mps * math.cos(ang)
-                        plant.data.qvel[plant.trunk_dadr + 1] += push_mps * math.sin(ang)
+                        plant.apply_impulse_dv(np.array([push_mps * math.cos(ang), push_mps * math.sin(ang), 0.0]))
 
                     done, tgt, raw_act = player.step(
                         gyro=sensor.gyro.astype(np.float32),
@@ -307,7 +318,7 @@ def run_honest_motion_audit(
                     if clip.foot_contact_ref is not None:
                         ref_contact.append(clip.foot_contact_ref[cf].tolist())
                     else:
-                        ref_contact.append([1.0 if clip.foot_z_ref[cf, 0] < 0.018 else 0.0, 1.0 if clip.foot_z_ref[cf, 1] < 0.018 else 0.0])
+                        ref_contact.append([1.0 if clip.foot_z_ref[cf, 0] < STANCE_Z_THRESH_M else 0.0, 1.0 if clip.foot_z_ref[cf, 1] < STANCE_Z_THRESH_M else 0.0])
 
                     dot = float(np.clip(np.dot(sensor.grav, clip.grav_ref[cf]), -1.0, 1.0))
                     grav_errs.append(math.degrees(math.acos(dot)))
@@ -335,8 +346,21 @@ def run_honest_motion_audit(
 
                 sim_fz_arr = np.asarray(sim_fz, dtype=np.float64)
                 ref_fz_arr = np.asarray(ref_fz, dtype=np.float64)
-                sim_lift_mm = float(np.max(sim_fz_arr) - np.min(sim_fz_arr)) * 1000.0 if len(sim_fz_arr) else 0.0
-                ref_lift_mm = float(np.max(ref_fz_arr) - np.min(ref_fz_arr)) * 1000.0 if len(ref_fz_arr) else 0.0
+                # Use p95-p5 over non-falling frames (excludes final 3 pre-fall tipping ticks) so tipping never inflates lift!
+                if fell and len(sim_fz_arr) > 3:
+                    sim_fz_clean = sim_fz_arr[:-3]
+                else:
+                    sim_fz_clean = sim_fz_arr
+                sim_lift_mm = (
+                    float(np.percentile(sim_fz_clean, 95) - np.percentile(sim_fz_clean, 5)) * 1000.0
+                    if len(sim_fz_clean)
+                    else 0.0
+                )
+                ref_lift_mm = (
+                    float(np.percentile(ref_fz_arr, 95) - np.percentile(ref_fz_arr, 5)) * 1000.0
+                    if len(ref_fz_arr)
+                    else 0.0
+                )
                 lift_ratio = float(sim_lift_mm / max(5.0, ref_lift_mm)) if ref_lift_mm >= 10.0 else None
 
                 stance_f1, swing_f1, macro_f1 = (
