@@ -53,8 +53,8 @@ function New-ColabSessionWithFallback {
     try { & $ColabBin stop -s $SessionName 2>$null | Out-Null } catch {}
     $order = @($PreferredGpu) + ($Fallbacks | Where-Object { $_ -ne $PreferredGpu })
     foreach ($g in $order) {
-        Write-Host "[launcher] Requesting Colab session '$SessionName' on GPU $g..." -ForegroundColor Cyan
-        & $ColabBin new -s $SessionName --gpu $g
+        Write-Host "[launcher] Requesting Colab session '$SessionName' on GPU $g (high-mem)..." -ForegroundColor Cyan
+        & $ColabBin new -s $SessionName --gpu $g --high-mem
         if ($LASTEXITCODE -eq 0) {
             Write-Host "[launcher] Allocated '$SessionName' on $g!" -ForegroundColor Green
             return $g
@@ -70,7 +70,7 @@ function Invoke-ColabExecWithRetry {
         [string]$PyCode,
         [string[]]$EnvPairs = @(),
         [int]$MaxAttempts = 5,
-        [int]$TimeoutSec = 120,
+        [int]$TimeoutSec = 45,
         [switch]$CaptureOutput
     )
     $tmpPy = Join-Path $env:TEMP ("colab_exec_" + [guid]::NewGuid().ToString("N") + ".py")
@@ -82,21 +82,33 @@ function Invoke-ColabExecWithRetry {
                 $argsList += @("--env", $ep)
             }
             $argsList += @("-f", $tmpPy)
-            if ($CaptureOutput) {
-                $out = & $ColabBin @argsList 2>&1
-                if ($LASTEXITCODE -eq 0) {
-                    return ($out -join "`n")
+
+            # Enforce a real client-side process timeout because colab-cli's initial os.chdir()
+            # handshake has timeout=None and can hang indefinitely on a cold-booting kernel!
+            $outFile = Join-Path $env:TEMP ("colab_out_" + [guid]::NewGuid().ToString("N") + ".txt")
+            $errFile = Join-Path $env:TEMP ("colab_err_" + [guid]::NewGuid().ToString("N") + ".txt")
+            try {
+                $proc = Start-Process -FilePath $ColabBin -ArgumentList $argsList -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+                $exited = $proc.WaitForExit(($TimeoutSec + 15) * 1000)
+                if (-not $exited) {
+                    try { $proc.Kill() } catch {}
+                    $errTail = "client timeout after ${TimeoutSec}s (cold kernel hang)"
+                } else {
+                    $stdoutTxt = if (Test-Path $outFile) { Get-Content $outFile -Raw -ErrorAction SilentlyContinue } else { "" }
+                    $stderrTxt = if (Test-Path $errFile) { Get-Content $errFile -Raw -ErrorAction SilentlyContinue } else { "" }
+                    if ($proc.ExitCode -eq 0) {
+                        if ($CaptureOutput) { return ($stdoutTxt + "`n" + $stderrTxt).Trim() }
+                        if ($stdoutTxt) { Write-Host $stdoutTxt.TrimEnd() }
+                        return ""
+                    }
+                    $errTail = "exit=$($proc.ExitCode)"
                 }
-                $errTail = ($out | Select-Object -Last 6) -join " | "
-            } else {
-                & $ColabBin @argsList
-                if ($LASTEXITCODE -eq 0) {
-                    return ""
-                }
-                $errTail = "exit=$LASTEXITCODE"
+            } finally {
+                if (Test-Path $outFile) { Remove-Item -Force $outFile }
+                if (Test-Path $errFile) { Remove-Item -Force $errFile }
             }
             if ($attempt -lt $MaxAttempts) {
-                $waitS = 5 * $attempt
+                $waitS = 6 * $attempt
                 Write-Host "[launcher] Transient Colab WebSocket/kernel drop (attempt $attempt/${MaxAttempts}: $errTail); retrying in ${waitS}s..." -ForegroundColor DarkYellow
                 Start-Sleep -Seconds $waitS
             }
