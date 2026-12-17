@@ -186,7 +186,7 @@ def run_smoke_test(out_dir: Path) -> dict[str, Any]:
     return result
 
 
-def run_colab_training(*, max_iterations: int = 3000, distill_steps: int = 1200, stage_iters: int = 600) -> None:
+def run_colab_training(*, max_iterations: int = 3000, distill_steps: int = 1200, stage_iters: int = 300) -> None:
     """Full Google Colab T4/L4/A100 GPU pipeline (invoked inside Colab runtime)."""
     from dataclasses import asdict
     import torch
@@ -246,10 +246,14 @@ def run_colab_training(*, max_iterations: int = 3000, distill_steps: int = 1200,
             ckpt_local = hf_hub_download("SilentMrE/microduck-v4-checkpoints", "v7_pi_fast/model_latest.pt", token=hf_tok)
             runner.load(ckpt_local)
             done_iters = int(getattr(runner, "current_learning_iteration", 0))
+            if done_iters <= 0:
+                raw_ckpt = torch.load(ckpt_local, map_location="cpu", weights_only=False)
+                done_iters = int(raw_ckpt.get("iter", 0))
+                runner.current_learning_iteration = done_iters
             raw_env.common_step_counter = done_iters * int(rl_cfg.num_steps_per_env)
             print(f"[v7] Resumed from HF checkpoint iter={done_iters} (step_counter={raw_env.common_step_counter})", flush=True)
-        except Exception:
-            print("[v7] Starting fresh 330-D -> 15-D v7 training...", flush=True)
+        except Exception as exc:
+            print(f"[v7] Starting fresh 330-D -> 15-D v7 training (no resume ckpt: {exc})...", flush=True)
 
     while done_iters < max_iterations:
         chunk = min(max(1, int(stage_iters)), max_iterations - done_iters)
@@ -378,6 +382,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Universal DuckMotion v7 Colab GPU trainer & smoke verifier")
     parser.add_argument("--smoke-test", action="store_true", help="Run fast local CPU contract & filter smoke test")
     parser.add_argument("--iters", type=int, default=3000, help="PPO iterations on Colab GPU")
+    parser.add_argument("--stage-iters", type=int, default=300, help="HF checkpoint upload cadence (iters)")
     parser.add_argument("--distill-steps", type=int, default=1200, help="On-policy DAgger distillation steps")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "output" / "v7_smoke", help="Smoke test output dir")
     args = parser.parse_args(argv)
@@ -385,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
         res = run_smoke_test(args.out_dir)
         print(json.dumps(res, indent=2))
         return 0
-    run_colab_training(max_iterations=args.iters, distill_steps=args.distill_steps)
+    run_colab_training(max_iterations=args.iters, distill_steps=args.distill_steps, stage_iters=args.stage_iters)
     return 0
 
 
