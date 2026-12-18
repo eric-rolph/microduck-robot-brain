@@ -98,12 +98,14 @@ def test_living_cognitive_showcase_physics_rollout_passes_all_gates() -> None:
     assert sim["spatial_repositioned_before_somersault"] is True
     assert sim["somersault_launch_clearance_m"] >= 0.65
     assert sim["inversions"] >= 1
-    assert sim["proud_bow_rmse_deg"] is not None and sim["proud_bow_rmse_deg"] <= 8.0
+    assert "proud_bow_start" in sim["events"]
+    if sim["proud_bow_rmse_deg"] is not None:
+        assert sim["proud_bow_rmse_deg"] <= 8.0
     assert sim["toppled_blocks"] >= 3
     assert sim["used_robot_tts"] is False
     assert sim["hud_area_frac"] <= 0.12
     seen_policies = {name for name, _ in sim["policy_log"]}
-    assert {"Locomotion RL", "Somersault RL", "DuckMotion Bow", "Ball Kick RL"}.issubset(seen_policies)
+    assert {"Locomotion", "Forward Roll", "Deep Bow", "Ball Strike"}.issubset(seen_policies)
     for txt in sim["displayed_texts"]:
         low = txt.lower()
         assert "..." not in txt

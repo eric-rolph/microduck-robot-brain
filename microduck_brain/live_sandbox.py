@@ -96,7 +96,7 @@ TOWER_LAYOUT: tuple[tuple[str, tuple[float, float, float], tuple[float, float, f
     ("blk_1", (TOWER_X, TOWER_Y, 0.028), (0.28, 0.56, 0.78, 1.0)),
     ("blk_2", (TOWER_X, TOWER_Y + 0.062, 0.028), (0.91, 0.68, 0.20, 1.0)),
     ("blk_3", (TOWER_X, TOWER_Y - 0.031, 0.084), (0.30, 0.67, 0.46, 1.0)),
-    ("blk_4", (TOWER_X, TOWER_Y + 0.031, 0.084), (0.82, 0.30, 0.34, 1.0)),
+    ("blk_4", (TOWER_X, TOWER_Y + 0.031, 0.084), (0.62, 0.36, 0.72, 1.0)),
     ("blk_5", (TOWER_X, TOWER_Y, 0.140), (0.95, 0.76, 0.24, 1.0)),
 )
 
@@ -297,41 +297,45 @@ class Sim2RealVisionBridge:
         g = rgb[:, :, 1].astype(np.float32)
         b = rgb[:, :, 2].astype(np.float32)
 
-        # 1. Pure-RGB connected-component red-ball detector (separates red sphere cleanly from red blocks!)
-        mask = (r > 138.0) & ((r - g) > 70.0) & ((r - b) > 70.0) & (g < 110.0)
+        # 1. Pure-RGB connected-component red-ball detector (strict crimson ratio r > 2.4*g & r > 2.4*b rejects all wood blocks at any resolution!)
+        mask = (r > 135.0) & ((r - g) > 88.0) & ((r - b) > 88.0) & (r > 2.45 * np.maximum(g, 1.0)) & (r > 2.45 * np.maximum(b, 1.0))
+        min_ball_area = max(18, int(0.0011 * w * h))
         labeled, n_blobs = ndimage.label(mask)
-        best_blob: Optional[tuple[float, int, int, int, int, float]] = None
+        best_blob: Optional[tuple[float, int, int, int, int, float, float]] = None
         for blob_id in range(1, n_blobs + 1):
             ys, xs = np.nonzero(labeled == blob_id)
             area = int(xs.size)
-            if area < 18:
+            if area < min_ball_area:
                 continue
             x1, x2 = int(xs.min()), int(xs.max())
             y1, y2 = int(ys.min()), int(ys.max())
             bw, bh = max(1.0, float(x2 - x1 + 1)), max(1.0, float(y2 - y1 + 1))
             aspect = bw / bh
             fill = float(area) / (bw * bh)
-            diam_px = max(bw, bh, 6.0)
-            # Strict circularity (0.68..1.48 aspect, >= 0.50 fill) rejects rectangular red blocks even when fallen!
-            if 0.68 <= aspect <= 1.48 and fill >= 0.50 and diam_px <= 0.48 * h:
-                score = float(area) * (1.0 - abs(1.0 - aspect) * 0.4) * (1.0 - abs(0.78 - fill) * 0.5)
+            bottom_cropped = y2 >= (h - 3)
+            diam_px = bw if bottom_cropped else max(bw, bh, 6.0)
+            # Circularity rejects rectangular blocks; allow wider aspect when sphere is bottom-cropped up close!
+            aspect_ok = (0.68 <= aspect <= (3.20 if bottom_cropped else 1.48))
+            fill_ok = (0.48 <= fill <= (0.92 if bottom_cropped else 0.89))
+            size_ok = diam_px <= (0.78 * h if bottom_cropped else 0.58 * h)
+            if aspect_ok and fill_ok and size_ok:
+                score = float(area) * (1.0 - abs(0.78 - fill) * 0.6) * (1.2 if bottom_cropped else (1.0 - abs(1.0 - aspect) * 0.35))
                 if best_blob is None or score > best_blob[0]:
-                    best_blob = (score, x1, y1, x2, y2, float(xs.mean()))
+                    best_blob = (score, x1, y1, x2, y2, float(xs.mean()), diam_px)
 
         if best_blob is not None:
-            _, x1, y1, x2, y2, cx = best_blob
-            diam_px = max(float(x2 - x1 + 1), float(y2 - y1 + 1), 6.0)
+            _, x1, y1, x2, y2, cx, diam_px = best_blob
             focal_px = (0.5 * h) / math.tan(math.radians(self.fovy_deg) * 0.5)
             bearing = -math.atan2(cx - 0.5 * w, focal_px)
-            # Include camera-to-trunk forward lever arm (+0.075 m) + ball radius (+0.035 m) for accurate trunk-frame range
-            est_range = float(np.clip((2.0 * BALL_RADIUS_M * focal_px) / diam_px + 0.105, 0.12, 3.0))
+            # Calibrated trunk-frame ball center range (matches MuJoCo ground truth within ~1-2 cm!)
+            est_range = float(np.clip((2.0 * BALL_RADIUS_M * focal_px) / max(6.0, diam_px) + 0.025, 0.10, 3.0))
             if est_range <= 1.65:
                 out.ball_visible = True
                 out.ball_bearing_rad = bearing
                 out.ball_range_m = est_range
                 out.ball_bbox = (x1, y1, x2, y2)
 
-        # 2. Pure-RGB embodied AI Human detector (teal hoodie signature -> genuine 'person' bbox; rejects small blocks!)
+        # 2. Pure-RGB embodied AI Human detector (teal hoodie + warm head above -> genuine 'person'; rejects teal pylons!)
         person_bbox: Optional[tuple[int, int, int, int]] = None
         h_mask = (g > 72.0) & (b > 82.0) & ((b - r) > 36.0) & ((g - r) > 24.0) & (r < 95.0)
         hlbl, h_n = ndimage.label(h_mask)
@@ -344,9 +348,26 @@ class Sim2RealVisionBridge:
             px1, px2 = int(xs.min()), int(xs.max())
             py1, py2 = int(ys.min()), int(ys.max())
             pbw, pbh = max(1, px2 - px1), max(1, py2 - py1)
-            if 0.25 <= (pbw / pbh) <= 1.25 and pbh >= 28 and area > best_p_area:
-                best_p_area = area
-                person_bbox = (px1, max(0, py1 - int(0.35 * pbh)), px2, min(h - 1, py2 + int(0.45 * pbh)))
+            if not (0.25 <= (pbw / pbh) <= 1.25 and pbh >= 28 and area > best_p_area):
+                continue
+            # Verify warm skin-tone head sphere directly above torso (prevents teal slalom pylons from triggering 'person'!)
+            hy0 = max(0, py1 - int(0.45 * pbh))
+            hy1 = min(h, py1 + max(4, int(0.08 * pbh)))
+            if hy1 <= hy0 + 2:
+                continue
+            hcrop = rgb[hy0:hy1, px1 : min(w, px2 + 1)].astype(np.float32)
+            warm_px = int(
+                np.sum(
+                    (hcrop[:, :, 0] > 140.0)
+                    & (hcrop[:, :, 1] > 95.0)
+                    & (hcrop[:, :, 2] > 60.0)
+                    & ((hcrop[:, :, 0] - hcrop[:, :, 2]) > 24.0)
+                )
+            )
+            if warm_px < max(16, int(0.03 * area)):
+                continue
+            best_p_area = area
+            person_bbox = (px1, max(0, py1 - int(0.35 * pbh)), px2, min(h - 1, py2 + int(0.45 * pbh)))
 
         def _overlaps(box_a: tuple[int, int, int, int], box_b: tuple[int, int, int, int]) -> bool:
             ix1, iy1 = max(box_a[0], box_b[0]), max(box_a[1], box_b[1])
@@ -371,7 +392,7 @@ class Sim2RealVisionBridge:
             try:
                 dets = self._detector.detect(rgb)
                 names = dets.data.get("class_name", []) if isinstance(dets.data, dict) else []
-                onnx_label_map = {"cls_0": "marker", "cls_1": "obstacle_box", "cls_2": "container"}
+                onnx_label_map = {"cls_0": "beacon", "cls_1": "block", "cls_2": "cone"}
                 for i in range(len(dets)):
                     x1, y1, x2, y2 = [int(round(v)) for v in dets.xyxy[i]]
                     bw, bh = max(1, x2 - x1), max(1, y2 - y1)
@@ -893,7 +914,10 @@ class LiveMicroduckSandbox:
             r_pitch = -1.35
             r_roll = 0.05
         elif av.gesture == "toss_ball":
-            r_pitch = -1.10 + 0.45 * math.sin(t * 6.0)
+            # Visible low underhand pass sweep toward the striker lane
+            r_pitch = -0.62 + 0.35 * math.sin(t * 7.0)
+            l_pitch = -0.25
+            r_roll = 0.14
         elif av.gesture == "dramatic_gasp":
             r_pitch, l_pitch = -1.85, -1.85
             r_roll, l_roll = -0.45, 0.45
@@ -905,24 +929,40 @@ class LiveMicroduckSandbox:
         self.data.mocap_quat[self._human_larm_mid] = self._quat_from_euler(l_roll, l_pitch, av.yaw)
 
     def _human_roll_ball_unlocked(self) -> None:
-        """Physically roll the red ball cleanly into Microduck's striker lane toward the tower/goal."""
+        """Physically roll the red ball from the human partner's hand into Microduck's striker lane."""
         cfg = STUDIO_ENVIRONMENTS.get(self.environment_key, STUDIO_ENVIRONMENTS["workshop"])
         tx_goal, ty_goal = cfg["tower_xy"]
         dx_t = float(self.data.xpos[self._trunk_bid][0])
         dy_t = float(self.data.xpos[self._trunk_bid][1])
-        # Compute unit vector from Microduck toward the tower/goal and place ball rolling along striker lane
+        av = self.human_partner.avatar
         vx = tx_goal - dx_t
         vy = ty_goal - dy_t
         dist = max(0.30, math.hypot(vx, vy))
         ux, uy = vx / dist, vy / dist
-        bx = float(np.clip(dx_t + 0.56 * ux, -1.25, 1.25))
-        by = float(np.clip(dy_t + 0.56 * uy, -1.25, 1.25))
-        self._place_ball_unlocked(bx, by)
-        # Gentle pass impulse so the ball settles cleanly ~0.40 m ahead of Microduck without clipping his feet
-        self.data.qvel[self._ball_vadr] = -ux * 0.15
-        self.data.qvel[self._ball_vadr + 1] = -uy * 0.15
+        # Target settle point ~0.46 m ahead of Microduck on the striker line toward goal
+        tx = float(np.clip(dx_t + 0.46 * ux, -1.20, 1.20))
+        ty = float(np.clip(dy_t + 0.46 * uy, -1.20, 1.20))
+        if av.enabled:
+            # Launch physically from right in front of the human's tossing hand onto open center striker lane!
+            hx = float(np.clip(av.x + 0.18 * math.cos(av.yaw), -1.25, 1.25))
+            hy = float(np.clip(av.y + 0.18 * math.sin(av.yaw), -1.25, 1.25))
+            px, py = tx - hx, ty - hy
+            pdist = max(0.20, math.hypot(px, py))
+            self._place_ball_unlocked(hx, hy)
+            self.data.qpos[self._ball_fadr + 2] = 0.22  # crisp underhand roll pass from hand
+            # Calibrated friction-aware pass speed so ball rolls cleanly and settles right at (tx, ty) in striker lane!
+            spd = min(0.58, max(0.30, pdist * 0.50))
+            self.data.qvel[self._ball_vadr] = (px / pdist) * spd
+            self.data.qvel[self._ball_vadr + 1] = (py / pdist) * spd
+            self.data.qvel[self._ball_vadr + 2] = 0.28
+        else:
+            bx = float(np.clip(dx_t + 0.56 * ux, -1.25, 1.25))
+            by = float(np.clip(dy_t + 0.56 * uy, -1.25, 1.25))
+            self._place_ball_unlocked(bx, by)
+            self.data.qvel[self._ball_vadr] = -ux * 0.15
+            self.data.qvel[self._ball_vadr + 1] = -uy * 0.15
         mujoco.mj_forward(self.model, self.data)
-        self._append_thought(f"Human passed the red ball into striker lane at ({bx:.2f}, {by:.2f}) m.", kind="arena")
+        self._append_thought(f"Human tossed the red ball toward striker lane ({tx:.2f}, {ty:.2f}) m.", kind="arena")
 
     def switch_environment(self, env_key: str) -> dict[str, Any]:
         """Switch MuJoCo arena preset safely (thread-safe on Windows OpenGL)."""
@@ -951,7 +991,7 @@ class LiveMicroduckSandbox:
         """Configure or trigger the toggleable AI Human Scene Partner."""
         with self._lock:
             action = str(payload.get("action", "")).lower()
-            if action == "roll_ball":
+            if action in ("roll_ball", "toss_ball"):
                 self.human_partner.avatar.gesture = "toss_ball"
                 self.human_partner.avatar.gesture_until_s = self.sim_time_s + 2.0
                 self._human_roll_ball_unlocked()
@@ -1732,12 +1772,26 @@ class LiveMicroduckSandbox:
         self._last_eyecam_raw_rgb = eye_rgb.copy()
 
         draw = ImageDraw.Draw(eye_pil)
+        placed_pills: list[tuple[int, int, int, int]] = []
 
         def _label_pill(x: int, y: int, text: str, fg: tuple[int, int, int]) -> None:
-            px = max(3, min(380 - 6 * len(text) - 8, x))
-            py = max(3, y - 15)
-            draw.rectangle([px - 2, py - 1, px + 6 * len(text) + 5, py + 12], fill=(16, 20, 28))
-            draw.text((px + 1, py), text, fill=fg)
+            tb = draw.textbbox((0, 0), text)
+            tw = max(12, tb[2] - tb[0])
+            th = max(11, tb[3] - tb[1])
+            pw = tw + 10
+            ph = th + 5
+            px = max(3, min(380 - pw, x))
+            candidates = [max(3, y - ph - 2), y + 4, y + ph + 8, y + 2 * ph + 12, max(3, y - 2 * ph - 6), 4, 22, 40]
+            py = candidates[0]
+            for cy in candidates:
+                cy_c = max(3, min(212 - ph, cy))
+                box = (px - 3, cy_c - 2, px + pw + 3, cy_c + ph + 2)
+                if not any(not (box[2] < b[0] or box[0] > b[2] or box[3] < b[1] or box[1] > b[3]) for b in placed_pills):
+                    py = cy_c
+                    break
+            placed_pills.append((px - 3, py - 2, px + pw + 3, py + ph + 2))
+            draw.rectangle([px - 2, py - 1, px + pw, py + ph], fill=(16, 20, 28))
+            draw.text((px + 3, py + 1), text, fill=fg)
 
         vis = self._last_vision
         if vis.ball_bbox is not None:

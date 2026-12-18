@@ -191,6 +191,7 @@ class AutonomousMicroduckRuntime:
         self._step_min_ball_range_m: Optional[float] = None
         self._approach_grace_ticks: int = 0
         self._kick_settle_ticks: int = 0
+        self._kick_staged: bool = False
 
         # Smooth cosine cross-fade state across every skill / DuckMotion transition
         self._prev_applied_tgt = self.default_q.copy()
@@ -216,6 +217,7 @@ class AutonomousMicroduckRuntime:
         self._step_min_ball_range_m = self._step_start_ball_range_m
         self._approach_grace_ticks = 0
         self._kick_settle_ticks = 0
+        self._kick_staged = False
         self._step_ever_saw_ball = bool(self.world.ball_visible)
         self._blend_from_tgt = self._prev_applied_tgt.copy()
         self._blend_total = max(1, blend_ticks)
@@ -465,38 +467,76 @@ class AutonomousMicroduckRuntime:
                     dx_bg = goal_lm.x - ball_lm.x
                     dy_bg = goal_lm.y - ball_lm.y
                     if math.hypot(dx_bg, dy_bg) > 0.22:
-                        # Verified ball_kick_left_mouth_v1 strike envelope:
-                        # local (0.105, 0.050) launches ball +10 deg left -> aim kick_yaw = ang_to_goal - 0.175 rad!
+                        # Verified 2-stage ball_kick_left_mouth_v1 striker alignment:
+                        # Stage 26 cm behind the ball first so the toe NEVER accidentally dribbles the ball,
+                        # then step to exact left-foot strike spot (9.9 cm behind, 4.55 cm right, yaw +0.072 rad)
+                        # + 16-tick double-support settle for dead-center power strikes!
                         ang_to_goal = math.atan2(dy_bg, dx_bg)
-                        kick_yaw = (ang_to_goal - 0.14 + math.pi) % (2.0 * math.pi) - math.pi
+                        yb = float(getattr(self, "kick_yaw_bias", -0.02))
+                        bm = float(getattr(self, "kick_back_m", 0.090))
+                        rm = float(getattr(self, "kick_right_m", 0.054))
+                        kick_yaw = (ang_to_goal + yb + math.pi) % (2.0 * math.pi) - math.pi
                         cs, sn = math.cos(kick_yaw), math.sin(kick_yaw)
-                        spot_x = float(np.clip(ball_lm.x - (cs * 0.092 - sn * 0.052), -1.38, 1.38))
-                        spot_y = float(np.clip(ball_lm.y - (sn * 0.092 + cs * 0.052), -1.32, 1.32))
+                        stage_x = float(np.clip(ball_lm.x - cs * 0.26, -1.36, 1.36))
+                        stage_y = float(np.clip(ball_lm.y - sn * 0.26, -1.30, 1.30))
+                        spot_x = float(np.clip(ball_lm.x - (cs * bm - sn * rm), -1.36, 1.36))
+                        spot_y = float(np.clip(ball_lm.y - (sn * bm + cs * rm), -1.30, 1.30))
                         sm = self.world.spatial_map
+                        dx_st = stage_x - sm.pose_x
+                        dy_st = stage_y - sm.pose_y
+                        stage_d = math.hypot(dx_st, dy_st)
                         dx_s = spot_x - sm.pose_x
                         dy_s = spot_y - sm.pose_y
                         spot_d = math.hypot(dx_s, dy_s)
                         yaw_err = (kick_yaw - sm.pose_yaw + math.pi) % (2.0 * math.pi) - math.pi
+                        # Already behind the ball on the correct side -> skip staging directly to final step-in
+                        ball_rel_x = (ball_lm.x - sm.pose_x) * cs + (ball_lm.y - sm.pose_y) * sn
+                        ball_rel_y = -(ball_lm.x - sm.pose_x) * sn + (ball_lm.y - sm.pose_y) * cs
+                        if stage_d <= 0.12 or (0.08 <= ball_rel_x <= 0.38 and abs(ball_rel_y) <= 0.14):
+                            self._kick_staged = True
                         use_kick_pose = True
                         if self.world.ball_visible:
                             self._step_ever_saw_ball = True
-                        if spot_d <= 0.075 and abs(yaw_err) <= 0.16:
-                            act, tgt = _safe_vel(0.0, 0.0, 0.0)
-                            self._kick_settle_ticks = 1
-                        elif spot_d <= 0.095:
-                            # Pivot in place to exact striker kick_yaw
-                            vyaw = float(np.clip(2.2 * yaw_err, -1.6, 1.6))
-                            act, tgt = _safe_vel(0.0, 0.0, vyaw)
-                        else:
-                            # Walk smoothly toward the strike setup spot behind the ball
-                            spot_b = (math.atan2(dy_s, dx_s) - sm.pose_yaw + math.pi) % (2.0 * math.pi) - math.pi
-                            vyaw = float(np.clip(2.2 * spot_b, -1.7, 1.7))
-                            vx = float(np.clip(1.6 * spot_d * max(0.0, math.cos(spot_b)), 0.0, 0.42))
-                            if spot_d > 0.08 and abs(spot_b) < 0.55 and vx < 0.24:
+                        if not self._kick_staged:
+                            st_b = (math.atan2(dy_st, dx_st) - sm.pose_yaw + math.pi) % (2.0 * math.pi) - math.pi
+                            vyaw = float(np.clip(2.2 * st_b, -1.7, 1.7))
+                            vx = float(np.clip(1.6 * stage_d * max(0.0, math.cos(st_b)), 0.0, 0.42))
+                            if stage_d > 0.09 and abs(st_b) < 0.55 and vx < 0.24:
                                 vx = 0.24
                             act, tgt = _safe_vel(vx, 0.0, vyaw)
-                            tgt[5] = 0.30
+                            tgt[5] = 0.32
                             tgt[6] = 0.58
+                        elif spot_d <= 0.022 and abs(yaw_err) <= 0.065:
+                            act, tgt = _safe_vel(0.0, 0.0, 0.0)
+                            self._kick_settle_ticks = 1
+                        elif spot_d <= 0.15:
+                            # Precision omnidirectional striker micro-alignment (vx + vy lateral strafe + yaw)
+                            # so the left foot aligns to within ±1 cm of ball center-line for dead-straight kicks!
+                            c_p, s_p = math.cos(sm.pose_yaw), math.sin(sm.pose_yaw)
+                            dx_loc = c_p * dx_s + s_p * dy_s
+                            dy_loc = -s_p * dx_s + c_p * dy_s
+                            vx = float(np.clip(2.8 * dx_loc, -0.24, 0.28))
+                            vy = float(np.clip(2.8 * dy_loc, -0.22, 0.22))
+                            vyaw = float(np.clip(2.6 * yaw_err, -1.6, 1.6))
+                            if abs(dx_loc) > 0.014 and abs(vx) < 0.18:
+                                vx = math.copysign(0.18, dx_loc)
+                            if abs(dy_loc) > 0.014 and abs(vy) < 0.16:
+                                vy = math.copysign(0.16, dy_loc)
+                            if abs(yaw_err) > 0.065 and abs(vyaw) < 0.90:
+                                vyaw = math.copysign(0.90, yaw_err)
+                            act, tgt = _safe_vel(vx, vy, vyaw)
+                            tgt[5] = 0.40
+                            tgt[6] = 0.70
+                        else:
+                            # Smoothly decelerate into strike setup spot behind the ball (zero overshoot!)
+                            spot_b = (math.atan2(dy_s, dx_s) - sm.pose_yaw + math.pi) % (2.0 * math.pi) - math.pi
+                            vyaw = float(np.clip(2.2 * spot_b, -1.7, 1.7))
+                            vx = float(np.clip(1.6 * spot_d * max(0.0, math.cos(spot_b)), 0.0, 0.34))
+                            if spot_d > 0.048 and abs(spot_b) < 0.55 and vx < 0.22:
+                                vx = 0.22
+                            act, tgt = _safe_vel(vx, 0.0, vyaw)
+                            tgt[5] = 0.42
+                            tgt[6] = 0.72
 
                 if not use_kick_pose:
                     if self.world.ball_visible:

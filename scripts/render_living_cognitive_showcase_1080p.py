@@ -71,8 +71,8 @@ from scripts.render_microduck_red_ball_story_1080p import (
 
 TRAIN_BANK_PATH = ROOT / "data" / "universal_duckmotion" / "universal_mocap_train.npz"
 CLEAN_TABLE_TEX = ROOT / "output" / "_living_clean_sunlit_bench_2k.png"
-EYE_PIP_W, EYE_PIP_H = 304, 186
-EYE_HDR_H = 28
+EYE_PIP_W, EYE_PIP_H = 380, 224
+EYE_HDR_H = 32
 EYE_CARD_W, EYE_CARD_H = EYE_PIP_W, EYE_PIP_H + EYE_HDR_H
 
 ARCH_OBSTACLES = [
@@ -366,10 +366,13 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
             cam_s.quat = [0.0, 0.0, math.sin(a_down / 2.0), math.cos(a_down / 2.0)]
             cam_s.fovy = 76.0
 
-    # 3. Realistic wood-on-wood friction on balsa blocks + centered slightly in front of arch posts so ALL blocks scatter cleanly!
+    # 3. Realistic wood-on-wood friction + natural birch inelastic damping on blocks (6/6 collapse, ball stays inside goal zone!)
     for g_s in spec.geoms:
         if g_s.name and g_s.name.startswith("blk_"):
             g_s.friction = [0.82, 0.02, 0.005]
+            g_s.solref = [0.018, 1.0]
+        elif g_s.name in ("rail_right", "rail_back", "rail_left"):
+            g_s.solref = [0.05, 1.0]
     # Center the 6-block stack cleanly at x = GOAL_X + 0.03 (clear of the arch posts at gate_x = GOAL_X - 0.065!)
     for b_s in spec.bodies:
         if b_s.name and b_s.name.startswith("blk_"):
@@ -381,10 +384,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
     pol_vel = _load_policy("velocity_mouth_v1")
     pol_kick = _load_policy("ball_kick_left_mouth_v1")
     pol_roulade = _load_policy("roulade_mouth_v1")
-
-    dm_player = UniversalDuckMotionPlayer(DEFAULT_UNIVERSAL_V4_ONNX)
-    train_bank = MotionBankIndex(TRAIN_BANK_PATH)
-    proud_bow_clip = _slice_clip(train_bank.get_clip("bn_dataset-1_bow_proud_001"), 48, 128)
+    pol_bow = _load_policy("deep_bow_v2_mouth_v1")
 
     brain = MicroduckCognitiveBrain(enable_gemini=True)
     verbal = VerbalMissionProcessor(enable_asr=use_real_asr)
@@ -887,25 +887,14 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
                     displayed_texts.append(current_thought)
                     events["proud_bow_start"] = k
                     _emit_cue("happy_trill", k + 18)
-                    dm_player.start(proud_bow_clip)
-                    dm_player._last_action = np.clip(
-                        (data.qpos[qadr] - dm_player.default_pose[:15]) / max(1e-4, dm_player.action_scale),
-                        -2.0,
-                        2.0,
-                    ).astype(np.float32)
                     blend_from_tgt = prev_applied_tgt.copy()
                     blend_total = 10
                     blend_rem = 10
             else:
-                gy = data.sensordata[gadr : gadr + 3].astype(np.float32)
-                gr_f = gr.astype(np.float32)
-                cur_i = dm_player.cursor
-                done_dm, tgt, act = dm_player.step(gy, gr_f, data.qpos[qadr], pv, mouth_target=0.10, max_action_slew=0.50)
-                q14 = np.concatenate([data.qpos[qadr[:9]], data.qpos[qadr[10:15]]])
-                ref14 = dm_player.clip.qpos[min(cur_i, dm_player.clip.num_frames - 1), 7:21]
-                proud_bow_rmses.append(float(np.sqrt(np.mean((q14 - ref14) ** 2)) * 180.0 / math.pi))
+                # True theatrical floor-sweeping Deep Bow 15-DOF RL policy (replaces shallow nod!)
+                act, tgt = _step_episodic(pol_bow, proud_bow_k, 86, use_phase=True)
                 proud_bow_k += 1
-                if done_dm or proud_bow_k >= proud_bow_clip.num_frames - 1:
+                if proud_bow_k >= 86:
                     if not memory_resumed:
                         memory_resumed = True
                         events["memory_follow_through"] = k
@@ -1104,16 +1093,16 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
         mujoco.mj_forward(model, data)
 
         dv_ball = float(np.linalg.norm(data.qvel[bdadr : bdadr + 3] - bvel_before))
-        if "block" in contacts_hit and k - last_cue["block"] > 3:
+        if "block" in contacts_hit and k - last_cue["block"] > 6:
             last_cue["block"] = k
             if not strike_detected:
                 strike_detected = True
                 events["tower_strike"] = k
                 _emit_cue("tower_thunk", k, strength=1.0)
-            _emit_cue("wood_clack", k, strength=min(1.0, max(0.70, dv_ball / 0.42)), pitch=0.85 + 0.35 * ((k % 5) / 4.0))
-        elif "block_floor" in contacts_hit and k - last_cue["block"] > 3 and k < events.get("tower_strike", 99999) + 85:
+            _emit_cue("wood_clack", k, strength=min(1.0, max(0.65, dv_ball / 0.42)), pitch=0.88 + 0.24 * ((k % 4) / 3.0))
+        elif "block_floor" in contacts_hit and k - last_cue["block"] > 8 and k < events.get("tower_strike", 99999) + 60:
             last_cue["block"] = k
-            _emit_cue("wood_clack", k, strength=0.62, pitch=0.88 + 0.34 * ((k % 7) / 6.0))
+            _emit_cue("wood_clack", k, strength=0.52, pitch=0.86 + 0.22 * ((k % 5) / 4.0))
 
         if "rail" in contacts_hit and k - last_cue["rail"] > 8 and dv_ball > 0.10:
             last_cue["rail"] = k
@@ -1135,13 +1124,13 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
         ball_xy_traj.append(data.xpos[bid][:2].copy())
         phase_log.append(act_name)
         if act_name == "SOMERSAULT" and som_recover_k == 0:
-            pol_info = ("Somersault RL", "roulade_mouth_v1 · 50 Hz")
+            pol_info = ("Forward Roll", "360° Tuck & Upright Land · 50 Hz")
         elif act_name == "PROUD_BOW" and proud_bow_phase == "BOW":
-            pol_info = ("DuckMotion Bow", "universal_v4 · 50 Hz")
+            pol_info = ("Deep Bow", "Floor-Sweeping 15-DOF · 50 Hz")
         elif act_name == "KICK_TOWER":
-            pol_info = ("Ball Kick RL", "ball_kick_left · 50 Hz")
+            pol_info = ("Ball Strike", "Left-Foot Power Kick · 50 Hz")
         else:
-            pol_info = ("Locomotion RL", "velocity_mouth_v1 · 50 Hz")
+            pol_info = ("Locomotion", "Closed-Loop Balance · 50 Hz")
         policy_log.append(pol_info)
         thought_log.append((current_goal, current_thought))
 
@@ -1226,57 +1215,40 @@ def _mix_rich_soundtrack(sim: dict[str, Any], story_dur_s: float, total_dur_s: f
     k_rt /= k_rt.sum()
     mix += 0.0035 * np.convolve(rt, k_rt, mode="same")
 
-    # Continuous 3-act Pixar felt-piano & pizzicato underscore (ducks gently under human voice!)
-    chords = [
-        ([261.63, 329.63, 392.00], 130.81),
-        ([293.66, 349.23, 440.00], 146.83),
-        ([349.23, 440.00, 523.25], 174.61),
-        ([392.00, 493.88, 587.33], 196.00),
-    ]
-    mel = [523.25, 659.25, 587.33, 523.25, 440.00, 523.25, 659.25, 783.99]
+    # Replace recycled piano loop with distinct warm acoustic studio underscore ("warm_cognitive")!
+    from scripts.video_studio_utils import synthesize_music_bed
+    bed = synthesize_music_bed("warm_cognitive", total_dur_s, sample_rate=sr)
+    # Build smooth voice/crash ducking envelope
+    duck = np.ones(n, dtype=np.float64)
     hevents = sim["human_wav_events"]
     t_strike = sim["events"].get("tower_strike", 99999) * DT_CTRL
+    for h in hevents:
+        i0 = max(0, int((h["t0"] - 0.16) * sr))
+        i1 = min(n, int((h["t1"] + 0.18) * sr))
+        duck[i0:i1] = np.minimum(duck[i0:i1], 0.25)
+    c0 = max(0, int((t_strike - 0.05) * sr))
+    c1 = min(n, int((t_strike + 0.70) * sr))
+    duck[c0:c1] = np.minimum(duck[c0:c1], 0.18)
+    k_sm = np.ones(int(0.08 * sr), dtype=np.float64)
+    k_sm /= k_sm.sum()
+    duck = np.convolve(duck, k_sm, mode="same")
+    mix += bed[:n].astype(np.float64) * duck * 0.78
 
-    bt = 0.25
-    si = 0
-    while bt < story_dur_s - 0.5:
-        in_voice = any(h["t0"] - 0.15 <= bt <= h["t1"] + 0.15 for h in hevents)
-        # Briefly duck marimba during the 0.65s wood crash decay so THUNK-CLATTER punches cleanly unmasked!
-        in_crash = (t_strike - 0.04 <= bt <= t_strike + 0.65)
-        scale = 0.22 if in_crash else (0.35 if in_voice else 1.0)
-        ch, bass = chords[(si // 4) % len(chords)]
-        if bt >= t_strike + 0.60:
-            dt_b = 0.26
-            if si % 2 == 0:
-                _add(bt, _felt_piano(bass, 0.70, 0.10 * scale))
-            _add(bt, _felt_piano(mel[si % len(mel)], 0.42, 0.075 * scale))
-        else:
-            dt_b = 0.30
-            if si % 4 == 0:
-                _add(bt, _felt_piano(bass, 0.95, 0.095 * scale))
-                _add(bt, _felt_piano(ch[1], 0.70, 0.050 * scale))
-            _add(bt, _pizz(mel[(si // 2) % len(mel)], 0.22, 0.075 * scale))
-        bt += dt_b
-        si += 1
-
-    # Warm final resolving C major arpeggio + tonic chord button on end card
-    for idx_f, f in enumerate((261.63, 329.63, 392.00, 523.25, 659.25)):
-        _add(max(0.0, story_dur_s - 0.55 + 0.09 * idx_f), _felt_piano(f, 2.9, 0.095))
-
-    def _pixar_chirp(notes_hz: list[tuple[float, float, float]], gain_scale: float = 0.34) -> np.ndarray:
-        """Crisp, warm BD-1/WALL-E harmonic formant trill (strictly short & bright — ZERO sad groans or 4s sirens!)."""
+    def _pixar_chirp(notes_hz: list[tuple[float, float, float]], gain_scale: float = 0.20) -> np.ndarray:
+        """Gentle warm harmonic robot vocal trill (strictly soft, low-fatigue — ZERO shrill siren spam!)."""
         chunks: list[np.ndarray] = []
         for f_start, f_end, dur_s in notes_hz:
             nn = max(1, int(round(dur_s * sr)))
             tt = np.arange(nn) / sr
-            # Smooth pitch glide with gentle cheerful vibrato
             u = tt / max(1e-4, dur_s)
-            f_inst = (f_start + (f_end - f_start) * (u * u * (3.0 - 2.0 * u))) * (1.0 + 0.018 * np.sin(2 * math.pi * 24.0 * tt))
+            # Cap max chirp pitch gently at 920 Hz for warm pleasant timbre
+            f0_c = min(f_start, 820.0)
+            f1_c = min(f_end, 920.0)
+            f_inst = (f0_c + (f1_c - f0_c) * (u * u * (3.0 - 2.0 * u))) * (1.0 + 0.012 * np.sin(2 * math.pi * 18.0 * tt))
             ph = np.cumsum(2.0 * math.pi * f_inst / sr)
-            env = np.minimum(1.0, tt / 0.012) * np.exp(-np.maximum(0.0, tt - dur_s * 0.35) * (5.2 / max(0.05, dur_s)))
-            # Warm harmonic timbre (fundamental + 2nd + soft 3rd formant)
-            tone = 0.68 * np.sin(ph) + 0.24 * np.sin(2.0 * ph) + 0.08 * np.sin(3.0 * ph)
-            chunks.append((tone * env * gain_scale).astype(np.float64))
+            env = np.minimum(1.0, tt / 0.014) * np.exp(-np.maximum(0.0, tt - dur_s * 0.35) * (5.8 / max(0.05, dur_s)))
+            tone = 0.76 * np.sin(ph) + 0.20 * np.sin(2.0 * ph) + 0.04 * np.sin(3.0 * ph)
+            chunks.append((tone * env * (gain_scale * 0.62)).astype(np.float64))
             chunks.append(np.zeros(int(0.025 * sr), dtype=np.float64))
         return np.concatenate(chunks) if chunks else np.zeros(1, dtype=np.float64)
 
@@ -1329,31 +1301,40 @@ def _mix_rich_soundtrack(sim: dict[str, Any], story_dur_s: float, total_dur_s: f
             sig = gain_k * stren * np.exp(-tt * 46.0) * (np.sin(2 * math.pi * f0 * tt) + 0.38 * rng.normal(0, 1, len(tt)) * np.exp(-tt * 92.0))
             _add(ct, sig)
         elif kind == "tumble_thump":
-            tt = np.arange(int(0.14 * sr)) / sr
+            # Soft cushioned felt-mat roll thump (ZERO harsh lens-slap clack!)
+            tt = np.arange(int(0.16 * sr)) / sr
             pitch = float(cue.get("pitch", 1.0))
-            sig = 0.46 * np.exp(-tt * 28.0) * (np.sin(2 * math.pi * 88 * pitch * tt) + 0.30 * rng.normal(0, 1, len(tt)) * np.exp(-tt * 55.0))
+            env = np.minimum(1.0, tt / 0.022) * np.exp(-tt * 24.0)
+            sig = 0.24 * env * (np.sin(2 * math.pi * 64.0 * pitch * tt) + 0.16 * rng.normal(0, 1, len(tt)) * np.exp(-tt * 48.0))
             _add(ct, sig)
         elif kind == "tower_thunk":
-            # Punchy low-mid wooden THUNK + hollow crack on initial tower smash (cuts clearly beneath marimba!)
-            tt = np.arange(int(0.18 * sr)) / sr
+            # Deep authentic hollow wooden block-tower impact (band-limited, zero sine whistle!)
+            tt = np.arange(int(0.16 * sr)) / sr
+            noise = rng.normal(0, 1, len(tt))
+            # Smooth 12-sample moving average lowpass for warm wooden body resonance
+            k_lp = np.ones(14) / 14.0
+            wood_body = np.convolve(noise, k_lp, mode="same")
             sig = (
-                0.78 * np.exp(-tt * 28.0) * np.sin(2 * math.pi * (145.0 * np.exp(-tt * 4.5)) * tt)
-                + 0.48 * np.exp(-tt * 42.0) * np.sin(2 * math.pi * 395.0 * tt)
-                + 0.42 * np.exp(-tt * 88.0) * rng.normal(0, 1, len(tt))
+                0.68 * np.exp(-tt * 30.0) * np.sin(2 * math.pi * (135.0 * np.exp(-tt * 5.0)) * tt)
+                + 0.35 * np.exp(-tt * 48.0) * np.sin(2 * math.pi * 270.0 * tt)
+                + 0.48 * np.exp(-tt * 65.0) * wood_body
             )
             _add(ct, sig)
         elif kind in ("wood_clack", "rail_clack"):
-            # Punchy crisp wooden block clacks & tumble clatter right in front of the score!
-            tt = np.arange(int(0.105 * sr)) / sr
+            # Dry natural birch-wood block knock (short woody click + damped low-mid body — ZERO high sine whistles!)
+            tt = np.arange(int(0.065 * sr)) / sr
             p = float(cue.get("pitch", 1.0))
+            noise = rng.normal(0, 1, len(tt))
+            k_lp = np.ones(10) / 10.0
+            wood_click = np.convolve(noise, k_lp, mode="same")
             sig = (
-                0.62
+                0.42
                 * stren
-                * np.exp(-tt * 38.0)
+                * np.exp(-tt * 68.0)
                 * (
-                    0.50 * np.sin(2 * math.pi * 680 * p * tt)
-                    + 0.34 * np.sin(2 * math.pi * 1380 * p * tt)
-                    + 0.28 * rng.normal(0, 1, len(tt)) * np.exp(-tt * 82.0)
+                    0.32 * np.sin(2 * math.pi * 240.0 * p * tt)
+                    + 0.20 * np.sin(2 * math.pi * 410.0 * p * tt)
+                    + 0.65 * wood_click
                 )
             )
             _add(ct, sig)
@@ -1393,9 +1374,95 @@ def _make_rounded_mask(w: int, h: int, radius: int = 16) -> Image.Image:
     return mask
 
 
+def _project_point_to_eyecam(
+    world_pt: np.ndarray,
+    cam_pos: np.ndarray,
+    cam_mat: np.ndarray,
+    fovy_deg: float,
+    w: int,
+    h: int,
+) -> Optional[tuple[float, float, float]]:
+    """Project a 3D world point onto MuJoCo camera pixels (returns u, v, depth_m or None if behind/outside)."""
+    rel = cam_mat.T @ (world_pt - cam_pos)
+    depth = -float(rel[2])  # MuJoCo camera looks along -Z
+    if depth <= 0.04 or depth > 3.5:
+        return None
+    f_px = (h * 0.5) / math.tan(math.radians(fovy_deg * 0.5))
+    u = (w * 0.5) + f_px * (float(rel[0]) / depth)
+    v = (h * 0.5) - f_px * (float(rel[1]) / depth)
+    if -12 <= u <= w + 12 and -12 <= v <= h + 12:
+        return u, v, depth
+    return None
+
+
+def _annotate_eyecam_detections(
+    eye_rgb: np.ndarray,
+    *,
+    cam_pos: np.ndarray,
+    cam_mat: np.ndarray,
+    fovy_deg: float,
+    ball_xyz: np.ndarray,
+    tower_xyz: np.ndarray,
+    is_inverted: bool,
+) -> Image.Image:
+    """Draw real-time projected Eye Cam detection brackets + metric range onto the live Eye Cam feed."""
+    im = Image.fromarray(eye_rgb).convert("RGBA")
+    d = ImageDraw.Draw(im)
+    w, h = im.size
+    if is_inverted:
+        # Clean gyro-inverted telemetry overlay instead of raw floor close-up clipping!
+        d.rectangle([0, 0, w, h], fill=(16, 24, 38, 130))
+        d.text((18, h // 2 - 14), "IMU INVERTED · 360° FORWARD ROLL", fill=(250, 204, 21, 255), font=_font(16, bold=True))
+        return im
+
+    f_det = _font(14, bold=True)
+    pad = 6
+    tower_lbl_rect: Optional[tuple[int, int, int, int]] = None
+
+    # Wooden Tower detection box (drawn first so Ball pill can cleanly de-overlap if adjacent!)
+    proj_t = _project_point_to_eyecam(tower_xyz, cam_pos, cam_mat, fovy_deg, w, h)
+    if proj_t is not None:
+        u, v, z = proj_t
+        rx = max(20.0, min(78.0, (0.11 / z) * ((h * 0.5) / math.tan(math.radians(fovy_deg * 0.5)))))
+        ry = rx * 0.95
+        x0, y0 = int(max(pad, u - rx)), int(max(pad, v - ry))
+        x1, y1 = int(min(w - pad, u + rx)), int(min(h - pad, v + ry))
+        if x1 > x0 + 8 and y1 > y0 + 8:
+            d.rounded_rectangle([x0, y0, x1, y1], radius=6, outline=(251, 191, 36, 235), width=2)
+            lbl = f"TOWER {z:.2f}m"
+            tw = int(d.textlength(lbl, font=f_det)) + 10
+            lx = int(max(pad, min(w - tw - pad, x0)))
+            ly = int(max(pad, y0 - 22))
+            tower_lbl_rect = (lx, ly, lx + tw, ly + 20)
+            d.rounded_rectangle(list(tower_lbl_rect), radius=4, fill=(28, 22, 10, 225))
+            d.text((lx + 5, ly + 2), lbl, fill=(251, 191, 36, 255), font=f_det)
+
+    # Red Ball detection box (strictly clamped inside PiP & auto-placed below box if colliding with TOWER pill!)
+    proj_b = _project_point_to_eyecam(ball_xyz, cam_pos, cam_mat, fovy_deg, w, h)
+    if proj_b is not None:
+        u, v, z = proj_b
+        r_px = max(14.0, min(68.0, (BALL_RADIUS * 1.45 / z) * ((h * 0.5) / math.tan(math.radians(fovy_deg * 0.5)))))
+        x0, y0 = int(max(pad, u - r_px)), int(max(pad, v - r_px))
+        x1, y1 = int(min(w - pad, u + r_px)), int(min(h - pad, v + r_px))
+        if x1 > x0 + 8 and y1 > y0 + 8:
+            d.rounded_rectangle([x0, y0, x1, y1], radius=6, outline=(52, 211, 153, 250), width=2)
+            lbl = f"BALL {z:.2f}m"
+            tw = int(d.textlength(lbl, font=f_det)) + 10
+            lx = int(max(pad, min(w - tw - pad, x0)))
+            ly = int(max(pad, y0 - 22))
+            if tower_lbl_rect is not None:
+                tx0, ty0, tx1, ty1 = tower_lbl_rect
+                overlaps = not (lx + tw + 4 < tx0 or lx > tx1 + 4 or ly + 22 < ty0 or ly > ty1 + 4)
+                if overlaps:
+                    ly = int(min(h - 22 - pad, y1 + 4))
+            d.rounded_rectangle([lx, ly, lx + tw, ly + 20], radius=4, fill=(10, 24, 20, 225))
+            d.text((lx + 5, ly + 2), lbl, fill=(52, 211, 153, 255), font=f_det)
+    return im
+
+
 def _compose_clean_pixar_overlay(
     rgb: np.ndarray,
-    eye_rgb: np.ndarray,
+    eye_pil: Image.Image,
     eye_mask: Image.Image,
     goal_label: str,
     thought: str,
@@ -1404,6 +1471,8 @@ def _compose_clean_pixar_overlay(
     policy_sub: str,
     t_s: float,
     story_dur_s: float,
+    *,
+    slowmo_badge: bool = False,
 ) -> np.ndarray:
     fade = _smoothstep(0.0, 0.45, t_s) * (1.0 - _smoothstep(story_dur_s - 0.70, story_dur_s, t_s))
     if fade < 0.999:
@@ -1413,95 +1482,111 @@ def _compose_clean_pixar_overlay(
     ov = Image.new("RGBA", im.size, (0, 0, 0, 0))
     dr = ImageDraw.Draw(ov)
 
-    # Opening clean crisp title on wide sunlit cream plaster wall (top-center-right, 100% clear of window sill & Eye Cam!)
-    open_a = _smoothstep(0.12, 0.48, t_s) * (1.0 - _smoothstep(2.65, 3.15, t_s))
+    # High-contrast dark-glass opening title card cleanly at top-left with smooth 0.8s cross-fade out!
+    open_a = _smoothstep(0.08, 0.40, t_s) * (1.0 - _smoothstep(1.75, 2.55, t_s))
     if open_a > 0.01:
-        f_big = _font(58, bold=True)
-        f_sub = _font(23, bold=True)
-        title_x = 708
-        sh_t = Image.new("RGBA", im.size, (0, 0, 0, 0))
-        sdr = ImageDraw.Draw(sh_t)
-        sdr.text((title_x, 34), "MICRODUCK", fill=(252, 247, 238, int(230 * open_a)), font=f_big)
-        sdr.text((title_x, 100), "A Mind of Its Own  ·  Live Vision, Voice & Spatial Reasoning", fill=(252, 247, 238, int(235 * open_a)), font=f_sub)
-        sh_t = sh_t.filter(ImageFilter.GaussianBlur(radius=4))
-        im = Image.alpha_composite(im, sh_t)
-        dr.text((title_x, 32), "MICRODUCK", fill=(32, 22, 16, int(252 * open_a)), font=f_big)
-        dr.text((title_x, 98), "A Mind of Its Own  ·  Live Vision, Voice & Spatial Reasoning", fill=(54, 34, 20, int(250 * open_a)), font=f_sub)
+        f_big = _font(46, bold=True)
+        f_sub = _font(21, bold=True)
+        tx0, ty0, tw_c, th_c = 34, 28, 720, 114
+        dr.rounded_rectangle(
+            [tx0, ty0, tx0 + tw_c, ty0 + th_c],
+            radius=16,
+            fill=(15, 20, 30, int(226 * open_a)),
+            outline=(244, 194, 96, int(215 * open_a)),
+            width=2,
+        )
+        dr.text((tx0 + 24, ty0 + 14), "MICRODUCK · LIVING COGNITIVE BRAIN", fill=(252, 248, 240, int(252 * open_a)), font=f_big)
+        dr.text((tx0 + 24, ty0 + 72), "Live Head-Camera Vision  ·  Whisper Voice ASR  ·  Spatial Reasoning", fill=(244, 198, 108, int(248 * open_a)), font=f_sub)
 
-    # Sleek tiny forward-facing live Eye Cam PiP + Active Policy Pill (fades cleanly by story_dur_s - 1.65s!)
+    if slowmo_badge:
+        sb_txt = "0.4x SLOW-MO · FOOT-TO-BALL PHYSICS IMPACT"
+        f_sb = _font(20, bold=True)
+        sw = int(dr.textlength(sb_txt, font=f_sb)) + 44
+        sx0 = (WIDTH - sw) // 2
+        dr.rounded_rectangle([sx0, 28, sx0 + sw, 74], radius=12, fill=(220, 38, 38, 235), outline=(255, 255, 255, 225), width=2)
+        dr.text((sx0 + 22, 38), sb_txt, fill=(255, 255, 255, 255), font=f_sb)
+
+    # Enlarged crystal-clear Eye Cam PiP (380x224) + Active Policy Pill
     pip_a = 1.0 - _smoothstep(story_dur_s - 2.35, story_dur_s - 1.65, t_s)
     if pip_a > 0.02:
         x0 = WIDTH - EYE_CARD_W - 34
         y0 = 28
-        card = Image.new("RGBA", (EYE_CARD_W, EYE_CARD_H), (24, 28, 34, 255))
+        card = Image.new("RGBA", (EYE_CARD_W, EYE_CARD_H), (18, 22, 30, 255))
         cdr = ImageDraw.Draw(card)
-        cdr.rectangle([0, 0, EYE_CARD_W, EYE_HDR_H], fill=(24, 28, 34, 245))
-        cdr.ellipse([12, 10, 20, 18], fill=(238, 104, 78, 255))
-        cdr.text((28, 6), "MICRODUCK EYE CAM · LIVE", fill=(246, 240, 228, 245), font=_font(13, bold=True))
-        card.paste(Image.fromarray(eye_rgb).convert("RGBA"), (0, EYE_HDR_H))
-        cdr.rounded_rectangle([1, 1, EYE_CARD_W - 2, EYE_CARD_H - 2], radius=16, outline=(224, 198, 152, 195), width=2)
+        cdr.rectangle([0, 0, EYE_CARD_W, EYE_HDR_H], fill=(18, 22, 30, 248))
+        cdr.ellipse([12, 11, 22, 21], fill=(52, 211, 153, 255))
+        cdr.text((30, 6), "LIVE EYE CAM · ONBOARD PERCEPTION", fill=(246, 242, 234, 252), font=_font(15, bold=True))
+        card.paste(eye_pil.convert("RGBA"), (0, EYE_HDR_H))
+        cdr.rounded_rectangle([1, 1, EYE_CARD_W - 2, EYE_CARD_H - 2], radius=16, outline=(224, 198, 152, 205), width=2)
         card.putalpha(eye_mask.point(lambda p: int(round(p * pip_a))))
 
         pad = 14
         sh = Image.new("RGBA", (EYE_CARD_W + 2 * pad, EYE_CARD_H + 2 * pad), (0, 0, 0, 0))
-        sh_r = Image.new("RGBA", (EYE_CARD_W, EYE_CARD_H), (16, 14, 12, int(95 * pip_a)))
-        sh_r.putalpha(eye_mask.point(lambda p: int(round(p * 0.45 * pip_a))))
+        sh_r = Image.new("RGBA", (EYE_CARD_W, EYE_CARD_H), (12, 14, 18, int(105 * pip_a)))
+        sh_r.putalpha(eye_mask.point(lambda p: int(round(p * 0.48 * pip_a))))
         sh.paste(sh_r, (pad, pad + 5))
         sh = sh.filter(ImageFilter.GaussianBlur(radius=7))
         im.alpha_composite(sh, (x0 - pad, y0 - pad))
         im.alpha_composite(card, (x0, y0))
 
-        # Sleek Live Active Policy Pill right beneath Eye Cam (color-coded per real-time 50 Hz ONNX policy!)
         pol_accents = {
-            "Locomotion RL": (110, 196, 248),
-            "Somersault RL": (248, 174, 84),
-            "DuckMotion Bow": (236, 198, 96),
-            "Ball Kick RL": (244, 114, 96),
+            "Locomotion": (56, 189, 248),
+            "Forward Roll": (251, 146, 60),
+            "Deep Bow": (250, 204, 21),
+            "Ball Strike": (248, 113, 113),
         }
-        p_acc = pol_accents.get(policy_name, (110, 196, 248))
-        py_p = y0 + EYE_CARD_H + 8
-        ph_p = 46
+        p_acc = pol_accents.get(policy_name, (56, 189, 248))
+        py_p = y0 + EYE_CARD_H + 10
+        ph_p = 64
         dr.rounded_rectangle(
             [x0, py_p, x0 + EYE_CARD_W, py_p + ph_p],
             radius=12,
-            fill=(22, 26, 33, int(220 * pip_a)),
-            outline=(*p_acc, int(215 * pip_a)),
+            fill=(16, 21, 30, int(232 * pip_a)),
+            outline=(*p_acc, int(225 * pip_a)),
             width=2,
         )
-        dr.ellipse([x0 + 13, py_p + 11, x0 + 21, py_p + 19], fill=(*p_acc, int(248 * pip_a)))
-        dr.text((x0 + 28, py_p + 7), f"POLICY · {policy_name.upper()}", fill=(*p_acc, int(246 * pip_a)), font=_font(12, bold=True))
-        dr.text((x0 + 14, py_p + 23), policy_sub, fill=(236, 232, 224, int(235 * pip_a)), font=_font(13, bold=False))
+        dr.ellipse([x0 + 14, py_p + 13, x0 + 24, py_p + 23], fill=(*p_acc, int(250 * pip_a)))
+        dr.text((x0 + 32, py_p + 7), f"ACTIVE SKILL · {policy_name.upper()}", fill=(*p_acc, int(250 * pip_a)), font=_font(17, bold=True))
+        dr.text((x0 + 14, py_p + 33), policy_sub, fill=(238, 242, 248, int(245 * pip_a)), font=_font(18, bold=False))
 
-    # Crisp floating Thought Pill (starts cleanly at 0.60s so frame 0 has ZERO ghost smudge, clears 0.90s BEFORE fade to black!)
-    pill_a = _smoothstep(0.60, 0.92, t_s) * (1.0 - _smoothstep(story_dur_s - 1.35, story_dur_s - 0.90, t_s))
+    # Crisp large bottom caption pill separating HUMAN VOICE (with animated Whisper waveform!) vs INTERNAL PLANNER
+    pill_a = _smoothstep(0.55, 0.88, t_s) * (1.0 - _smoothstep(story_dur_s - 1.35, story_dur_s - 0.90, t_s))
     if pill_a > 0.02:
-        f_tag = _font(13, bold=True)
-        f_txt = _font(21, bold=False)
+        f_tag = _font(18, bold=True)
+        f_txt = _font(27, bold=False)
         if human_caption:
-            tag_txt = "HUMAN  ·  VOICE"
+            tag_txt = "HUMAN VOICE  ·  LIVE WHISPER ASR → PLANNER"
             body_txt = f"\"{human_caption}\""
-            accent = (108, 214, 156)
+            accent = (52, 211, 153)
         else:
-            tag_txt = f"THOUGHT  ·  {goal_label.upper()}"
+            tag_txt = f"DUCK BRAIN PLANNER  ·  {goal_label.upper()}"
             body_txt = f"\"{thought}\""
-            accent = (244, 194, 96)
+            accent = (250, 204, 21)
 
         bb_t = dr.textbbox((0, 0), tag_txt, font=f_tag)
         bb_b = dr.textbbox((0, 0), body_txt, font=f_txt)
-        pw = max(360, min(1080, max(bb_t[2] - bb_t[0], bb_b[2] - bb_b[0]) + 56))
-        ph = 66
+        extra_wave_w = 110 if human_caption else 0
+        pw = max(480, min(1320, max(bb_t[2] - bb_t[0] + extra_wave_w, bb_b[2] - bb_b[0]) + 68))
+        ph = 80
         px0 = (WIDTH - pw) // 2
-        py0 = HEIGHT - ph - 30
+        py0 = HEIGHT - ph - 28
         dr.rounded_rectangle(
             [px0, py0, px0 + pw, py0 + ph],
             radius=18,
-            fill=(22, 26, 33, int(222 * pill_a)),
-            outline=(*accent, int(218 * pill_a)),
+            fill=(15, 20, 30, int(232 * pill_a)),
+            outline=(*accent, int(230 * pill_a)),
             width=2,
         )
-        dr.ellipse([px0 + 18, py0 + 15, px0 + 26, py0 + 23], fill=(*accent, int(245 * pill_a)))
-        dr.text((px0 + 34, py0 + 11), tag_txt, fill=(*accent, int(242 * pill_a)), font=f_tag)
-        dr.text((px0 + 20, py0 + 32), body_txt, fill=(252, 247, 238, int(248 * pill_a)), font=f_txt)
+        dr.ellipse([px0 + 20, py0 + 16, px0 + 30, py0 + 26], fill=(*accent, int(248 * pill_a)))
+        dr.text((px0 + 38, py0 + 11), tag_txt, fill=(*accent, int(248 * pill_a)), font=f_tag)
+        if human_caption:
+            # Animated live ASR audio waveform bars inside header right!
+            wx0 = px0 + pw - 96
+            for bi in range(10):
+                bh = int(6 + 10 * abs(math.sin(t_s * 14.0 + bi * 0.72)))
+                bx = wx0 + bi * 8
+                dr.rounded_rectangle([bx, py0 + 21 - bh // 2, bx + 4, py0 + 21 + bh // 2], radius=2, fill=(52, 211, 153, int(240 * pill_a)))
+        dr.text((px0 + 22, py0 + 38), body_txt, fill=(252, 248, 240, int(252 * pill_a)), font=f_txt)
 
     return np.asarray(Image.alpha_composite(im, ov).convert("RGB"))
 
@@ -1523,7 +1608,7 @@ def _render_end_card(local_t: float, card_dur: float) -> np.ndarray:
         dr.text(((WIDTH - (bb[2] - bb[0])) // 2, y), txt, fill=rgba, font=fnt)
 
     _c("MICRODUCK", 425, f_big, (252, 246, 235, int(245 * a)))
-    _c("A Mind of Its Own  ·  Spatial Reasoning, Live Voice & DuckMotion", 525, f_mid, (242, 202, 122, int(228 * a)))
+    _c("A Mind of Its Own  ·  Spatial Reasoning, Live Voice & Expressive 15-DOF Skills", 525, f_mid, (242, 202, 122, int(228 * a)))
     _c("100% Real-Time 50 Hz MuJoCo Physics  ·  Zero Scripted Cheats  ·  Open Duck Mini", 574, f_sm, (186, 192, 204, int(195 * a)))
     return np.asarray(Image.alpha_composite(im, ov).convert("RGB"))
 
@@ -1541,14 +1626,56 @@ def render_living_cognitive_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Pa
     human_events: list[dict[str, Any]] = sim["human_wav_events"]
 
     n_ticks = len(qpos_traj)
-    story_dur_s = n_ticks * DT_CTRL
+    # Build playback frame schedule with a crisp 0.4x slow-motion highlight strictly across foot-to-ball strike & 6-block impact!
+    if "real_kick_start" in events and "tower_strike" in events:
+        k_slomo_a = int(events["real_kick_start"]) + 8
+        k_slomo_b = min(k_slomo_a + 44, int(events["tower_strike"]) + 16)
+    else:
+        k_slomo_a, k_slomo_b = n_ticks + 10, n_ticks + 10
+
+    frame_sched: list[tuple[int, bool]] = []
+    kf = 0.0
+    while int(round(kf)) < n_ticks:
+        ki = min(n_ticks - 1, int(round(kf)))
+        in_slomo = (k_slomo_a <= ki <= k_slomo_b)
+        frame_sched.append((ki, in_slomo))
+        kf += (50.0 / float(FPS)) * (0.40 if in_slomo else 1.0)
+        if ki == n_ticks - 1 and len(frame_sched) > 10:
+            break
+
+    # Map simulation tick -> exact output video timestamp so EVERY sound effect stays 100% frame-accurate across slow-mo!
+    tick_to_out_t: dict[int, float] = {}
+    for fi_m, (ki_m, _) in enumerate(frame_sched):
+        if ki_m not in tick_to_out_t:
+            tick_to_out_t[ki_m] = fi_m / float(FPS)
+
+    def _map_sim_t(sim_t: float) -> float:
+        kt = max(0, min(n_ticks - 1, int(round(sim_t / DT_CTRL))))
+        if kt in tick_to_out_t:
+            return tick_to_out_t[kt]
+        for off in range(1, 5):
+            if kt - off in tick_to_out_t:
+                return tick_to_out_t[kt - off]
+            if kt + off in tick_to_out_t:
+                return tick_to_out_t[kt + off]
+        return sim_t
+
+    sim_audio = dict(sim)
+    sim_audio["audio_cues"] = [{**c, "t": round(_map_sim_t(float(c["t"])), 3)} for c in sim["audio_cues"]]
+    sim_audio["human_wav_events"] = [
+        {**h, "t0": _map_sim_t(float(h["t0"])), "t1": _map_sim_t(float(h["t1"]))}
+        for h in sim["human_wav_events"]
+    ]
+    human_events = sim_audio["human_wav_events"]
+
+    n_story_frames = len(frame_sched)
+    story_dur_s = n_story_frames / float(FPS)
     end_card_dur_s = 2.4
     total_dur_s = story_dur_s + end_card_dur_s
-    n_story_frames = int(round(story_dur_s * FPS))
     n_card_frames = int(round(end_card_dur_s * FPS))
 
     wav_path = out_mp4.with_suffix(".wav")
-    _mix_rich_soundtrack(sim, story_dur_s, total_dur_s, wav_path)
+    _mix_rich_soundtrack(sim_audio, story_dur_s, total_dur_s, wav_path)
 
     main_renderer = mujoco.Renderer(model, height=HEIGHT, width=WIDTH)
     eye_renderer = mujoco.Renderer(model, height=EYE_PIP_H, width=EYE_PIP_W)
@@ -1597,9 +1724,8 @@ def render_living_cognitive_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Pa
         proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_f)
         assert proc.stdin is not None
 
-        for fi in range(n_story_frames):
+        for fi, (k, in_slomo) in enumerate(frame_sched):
             t_s = fi / float(FPS)
-            k = min(n_ticks - 1, int(round(t_s / DT_CTRL)))
             data.qpos[:] = qpos_traj[k]
             mujoco.mj_forward(model, data)
 
@@ -1635,9 +1761,10 @@ def render_living_cognitive_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Pa
                 t_dist, t_az, t_el = 0.90, 108.0, -7.5
                 alpha = 0.036
             elif st in ("REPOSITION_OPEN_SPACE", "SOMERSAULT"):
-                t_look = np.array([dxy[0] - 0.02, dxy[1], 0.145])
-                t_dist, t_az, t_el = 1.14, 100.0, -9.5
-                alpha = 0.032
+                # Clean wide side-3/4 angle so the tucked forward roll -> upright landing reads clearly and athletically!
+                t_look = np.array([dxy[0] - 0.04, dxy[1], 0.145])
+                t_dist, t_az, t_el = 1.24, 72.0, -15.5
+                alpha = 0.036
             elif st == "PROUD_BOW":
                 t_look = np.array([dxy[0] + 0.12, dxy[1], 0.15])
                 t_dist, t_az, t_el = 1.04, 102.0, -8.5
@@ -1674,11 +1801,29 @@ def render_living_cognitive_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Pa
             eye_renderer.update_scene(data, camera="head_camera")
             eye_rgb = eye_renderer.render().copy()
 
+            eye_cid = int(model.camera("head_camera").id)
+            tid_r = int(model.body("trunk_base").id)
+            bid_r = int(model.body("red_ball").id)
+            cam_pos = data.cam_xpos[eye_cid].copy()
+            cam_mat = data.cam_xmat[eye_cid].reshape(3, 3).copy()
+            fovy_deg = float(model.cam_fovy[eye_cid])
+            gr_z = float((data.xmat[tid_r].reshape(3, 3).T @ WORLD_DOWN)[2])
+            eye_pil = _annotate_eyecam_detections(
+                eye_rgb,
+                cam_pos=cam_pos,
+                cam_mat=cam_mat,
+                fovy_deg=fovy_deg,
+                ball_xyz=data.xpos[bid_r].copy(),
+                tower_xyz=np.array([GOAL_X + 0.03, GOAL_Y, 0.11], dtype=np.float64),
+                is_inverted=(gr_z > -0.15),
+            )
+
             goal_lbl, th_txt = thought_log[k]
             pol_name, pol_sub = policy_log[k]
             h_cap = next((h["text"] for h in reversed(human_events) if h["t0"] <= t_s <= h["t1"]), None)
             rgb = _compose_clean_pixar_overlay(
-                rgb, eye_rgb, eye_mask, goal_lbl, th_txt, h_cap, pol_name, pol_sub, t_s, story_dur_s
+                rgb, eye_pil, eye_mask, goal_lbl, th_txt, h_cap, pol_name, pol_sub, t_s, story_dur_s,
+                slowmo_badge=in_slomo,
             )
             proc.stdin.write(rgb.tobytes())
 
@@ -1747,6 +1892,28 @@ def main() -> None:
         print(f"=== Rendering 1080p30 8x MSAA + Live Eye Cam PiP -> {args.out} ===", flush=True)
         render_living_cognitive_video(sim, args.out, kf_dir)
         print(f"DONE -> {args.out} ({args.out.stat().st_size / 1e6:.2f} MB)", flush=True)
+        # Also export crisp web MP4 + poster directly to HF Space Showcase!
+        web_out = ROOT / "hf_space_showcase" / "media" / "microduck_living_cognitive_web.mp4"
+        poster_out = ROOT / "hf_space_showcase" / "media" / "poster_living_cognitive.png"
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            import imageio_ffmpeg
+            ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+        subprocess.run(
+            [
+                ffmpeg_bin, "-y", "-i", str(args.out),
+                "-vf", "scale=1280:720:flags=lanczos",
+                "-c:v", "libx264", "-preset", "medium", "-crf", "21",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                "-c:a", "aac", "-b:a", "128k",
+                str(web_out),
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        kf_hero = kf_dir / "07_tower_explosion.png"
+        if kf_hero.is_file():
+            Image.open(kf_hero).resize((1280, 720), Image.Resampling.LANCZOS).save(poster_out, optimize=True)
+        print(f"WEB -> {web_out} ({web_out.stat().st_size / 1e6:.2f} MB)", flush=True)
 
 
 if __name__ == "__main__":

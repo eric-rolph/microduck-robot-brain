@@ -3,10 +3,10 @@
 const FILMS = {
   v4_vs_v7: {
     title: "Universal DuckMotion v4 vs v7 Real-Physics Comparison",
-    metric: "50 Hz BAM M6 · 1.0 deg Total (+/-0.5 deg) Backlash & 0.15 m/s Push",
+    metric: "50 Hz MuJoCo · 1.0 deg Total (+/-0.5 deg) Backlash & 0.15 m/s Push",
     src: "media/microduck_v4_vs_v7_web.mp4",
     poster: "media/poster_v4_vs_v7.png",
-    desc: "Head-to-head 50 Hz BAM M6 MuJoCo evaluation from identical starting states: v4 stateless (left) stays pinned near the origin while v7 History-5 330-D (right, 819 KiB) executes real bipedal foot clearance and horizontal travel across held-out locomotion and bow clips.",
+    desc: "Head-to-head 50 Hz MuJoCo evaluation from identical starting states: stateless v4 (left) stays pinned near the start line while 5-tick history v7 (right, 819 KiB) clears the 18 mm swing gate and strides cleanly across unseen forward walk, athletic run, curved turn, and push-recovery clips.",
   },
   studio: {
     title: "Interactive Research Studio & Sim-to-Real Lab",
@@ -27,7 +27,7 @@ const FILMS = {
     metric: "Zero-Shot · Synchronized Human Reference",
     src: "media/microduck_duckmotion_story_pip_web.mp4",
     poster: "media/poster_duckmotion_pip.png",
-    desc: "Reference human motion-capture footage shown in Picture-in-Picture alongside Microduck tracking expressive gaits and gestures zero-shot on 50 Hz BAM M6 MuJoCo physics without per-clip RL training.",
+    desc: "Reference unseen human motion capture shown in matched-azimuth Picture-in-Picture alongside Microduck executing forward stride, athletic run, curved turn, and expressive bow zero-shot at 50 Hz without per-clip RL training.",
   },
   red_ball: {
     title: "Continuous Skill Chaining & Ball Physics",
@@ -41,7 +41,7 @@ const FILMS = {
     metric: "5 / 5 Official Events · 0 Falls",
     src: "media/microduck_pollen_arena_web.mp4",
     poster: "media/poster_pollen_arena.png",
-    desc: "Runs across all five official pollen-robotics/microduck-arena events on BAM M6 physics: tug-of-war (+144.0 cm), sock-heist-6m (10.105 s), hill-climb-1m5 (4.690 s), sprint-2m (4.188 s), and roller-sprint-2m (3.037 s).",
+    desc: "Runs across all five official pollen-robotics/microduck-arena events plus pixel-only Vision Soccer: sprint-2m (4.19 s), roller-sprint-2m (3.31 s), sock-heist-6m (6.66 m / 0 red-light penalties), hill-climb-1m5 (4.69 s), tug-of-war (5/5 pit knockouts), and 75% goals from raw 64x64 RGB pixels.",
   },
 };
 
