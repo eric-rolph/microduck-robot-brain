@@ -1,13 +1,13 @@
-"""100%-Colab Turnkey GPU Runner: Universal DuckMotion v7_pi_fast (330-D -> 15-D, ~730 KiB).
+"""100%-Colab Turnkey GPU Runner: Universal DuckMotion v7_pi_fast (330-D -> 15-D, ~819 KiB).
 
 Fixes every weakness exposed by our physics audit:
   1. Runs `bank_physics_filter.py` to strip physically infeasible human clips and apply
      Froude-bounded linear velocity scaling (0.52 m/s Microduck stride ceiling).
-  2. Trains the v7 Teacher (1024-768-512, default 25,000 PPO iters on Colab L4/A100)
-     with hard root-drift early termination (> 0.22 m), anchor-frame root tracking,
-     stance-foot slip penalty, and 5-tick proprioception history (330-D obs).
-  3. Distills with on-policy DAgger rollouts into a compact 256-256-128 Pi-Fast student
-     (~730 KiB ONNX, > 20 kHz single-thread CPU).
+  2. Trains the v7 Teacher (1024-768-512, 345-D Markov critic) with hard root-drift early
+     termination (> 0.28 m after 50-tick warmup), anchor-frame root tracking, stance-foot
+     slip penalty, 5-tick proprioception history (330-D actor obs), and full sim-to-real DR.
+  3. Distills with on-policy DAgger rollouts (default 2,500 steps) into a compact 320-224-128
+     Pi-Fast student (819 KiB ONNX, 84.1 kHz C++20 / 64.9 kHz 1-thread Python).
   4. Evaluates with honest split Locomotion vs Expressive metrics (survival, root travel %,
      foot-lift ratio, contact F1, stance slip, joint RMSE) and uploads to Hugging Face.
 
@@ -47,31 +47,41 @@ MOUTH_V1_DEFAULT_15 = (
 )
 
 
-def build_v7_pi_fast_student(obs_dim: int = OBS_DIM_V7, act_dim: int = ACT_DIM_V7) -> Any:
-    """Construct the compact 330-D -> 256 -> 256 -> 128 -> 15 Pi-Fast student module."""
+def build_v7_pi_fast_student(
+    obs_dim: int = OBS_DIM_V7,
+    act_dim: int = ACT_DIM_V7,
+    *,
+    stateless_ablation: bool = False,
+) -> Any:
+    """Construct the compact 330-D -> 320 -> 224 -> 128 -> 15 (819 KiB) Pi-Fast student module."""
     import torch
     import torch.nn as nn
 
     class PiFastStudentV7(nn.Module):
-        def __init__(self, in_dim: int, out_dim: int) -> None:
+        def __init__(self, in_dim: int, out_dim: int, stateless: bool) -> None:
             super().__init__()
+            self.stateless = bool(stateless)
             self.register_buffer("obs_mean", torch.zeros(in_dim, dtype=torch.float32))
             self.register_buffer("obs_std", torch.ones(in_dim, dtype=torch.float32))
             self.net = nn.Sequential(
-                nn.Linear(in_dim, 256),
+                nn.Linear(in_dim, 320),
                 nn.ELU(),
-                nn.Linear(256, 256),
+                nn.Linear(320, 224),
                 nn.ELU(),
-                nn.Linear(256, 128),
+                nn.Linear(224, 128),
                 nn.ELU(),
                 nn.Linear(128, out_dim),
             )
 
         def forward(self, obs: torch.Tensor) -> torch.Tensor:
-            x = (obs - self.obs_mean) / torch.clamp(self.obs_std, min=1e-4)
+            if self.stateless:
+                # Controlled History-1 stateless ablation: mask historical ticks [0..3] with current tick [4]
+                cur_p = obs[:, 204:255]
+                obs = torch.cat([cur_p, cur_p, cur_p, cur_p, cur_p, obs[:, 255:]], dim=-1)
+            x = (obs - self.obs_mean) / torch.clamp(self.obs_std, min=1e-6)
             return self.net(x)
 
-    return PiFastStudentV7(obs_dim, act_dim)
+    return PiFastStudentV7(obs_dim, act_dim, stateless_ablation)
 
 
 def export_v7_student_onnx(student: Any, out_path: Path, *, extra_meta: dict[str, str] | None = None) -> int:
@@ -186,14 +196,25 @@ def run_smoke_test(out_dir: Path) -> dict[str, Any]:
     return result
 
 
-def run_colab_training(*, max_iterations: int = 3000, distill_steps: int = 1200, stage_iters: int = 300) -> None:
+def run_colab_training(
+    *,
+    max_iterations: int = 2400,
+    distill_steps: int = 2500,
+    stage_iters: int = 100,
+    ckpt_prefix: str = "v7_r14_unified",
+    init_from_prefix: str = "",
+    stateless_ablation: bool = False,
+) -> None:
     """Full Google Colab T4/L4/A100 GPU pipeline (invoked inside Colab runtime)."""
+    if stateless_ablation:
+        os.environ["V7_STATELESS_ABLATION"] = "1"
     from dataclasses import asdict
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
     from huggingface_hub import HfApi, hf_hub_download
 
+    ckpt_prefix = ckpt_prefix.strip("/")
     work_dir = Path("/content/universal_duckmotion_v7_work")
     work_dir.mkdir(parents=True, exist_ok=True)
     log_dir = work_dir / "logs"
@@ -205,7 +226,11 @@ def run_colab_training(*, max_iterations: int = 3000, distill_steps: int = 1200,
     gpu_name = torch.cuda.get_device_name(0)
     default_envs = 6144 if vram_gb >= 36.0 else (4096 if vram_gb >= 20.0 else 2048)
     num_envs = int(os.environ.get("V7_NUM_ENVS", str(default_envs)))
-    print(f"[v7] GPU={gpu_name} ({vram_gb:.1f} GB) -> num_envs={num_envs}, max_iters={max_iterations}", flush=True)
+    print(
+        f"[v7] GPU={gpu_name} ({vram_gb:.1f} GB) -> num_envs={num_envs}, "
+        f"max_iters={max_iterations}, stage_iters={stage_iters}, prefix={ckpt_prefix}",
+        flush=True,
+    )
     train_raw = Path(
         hf_hub_download("SilentMrE/microduck-v4-checkpoints", "bank_5k/universal_mocap_5k_train.npz", token=hf_tok)
     )
@@ -242,8 +267,9 @@ def run_colab_training(*, max_iterations: int = 3000, distill_steps: int = 1200,
 
     done_iters = 0
     if hf_tok:
+        resumed_own = False
         try:
-            ckpt_local = hf_hub_download("SilentMrE/microduck-v4-checkpoints", "v7_pi_fast/model_latest.pt", token=hf_tok)
+            ckpt_local = hf_hub_download("SilentMrE/microduck-v4-checkpoints", f"{ckpt_prefix}/model_latest.pt", token=hf_tok)
             runner.load(ckpt_local)
             done_iters = int(getattr(runner, "current_learning_iteration", 0))
             if done_iters <= 0:
@@ -251,9 +277,71 @@ def run_colab_training(*, max_iterations: int = 3000, distill_steps: int = 1200,
                 done_iters = int(raw_ckpt.get("iter", 0))
                 runner.current_learning_iteration = done_iters
             raw_env.common_step_counter = done_iters * int(rl_cfg.num_steps_per_env)
-            print(f"[v7] Resumed from HF checkpoint iter={done_iters} (step_counter={raw_env.common_step_counter})", flush=True)
+            resumed_own = True
+            print(f"[v7] Resumed from HF {ckpt_prefix}/model_latest.pt iter={done_iters} (step_counter={raw_env.common_step_counter})", flush=True)
         except Exception as exc:
-            print(f"[v7] Starting fresh 330-D -> 15-D v7 training (no resume ckpt: {exc})...", flush=True)
+            print(f"[v7] No existing resume ckpt under {ckpt_prefix} ({exc}); checking warm-start...", flush=True)
+
+        if (not resumed_own) and init_from_prefix.strip():
+            init_pfx = init_from_prefix.strip("/")
+            init_local = hf_hub_download("SilentMrE/microduck-v4-checkpoints", f"{init_pfx}/model_latest.pt", token=hf_tok)
+            try:
+                runner.load(init_local, load_optimizer=False)
+                print(f"[v7] Exact warm-start from HF {init_pfx}/model_latest.pt", flush=True)
+            except Exception as load_exc:
+                # Zero-init column extension when critic input dim grows (e.g. 333-D -> 345-D Markov critic)
+                print(f"[v7] Exact load differed ({load_exc}); applying zero-init critic column extension...", flush=True)
+                raw_ckpt = torch.load(init_local, map_location="cuda:0", weights_only=False)
+                _alg = getattr(runner, "alg", None)
+
+                def _copy_with_extend(mod: Any, sd: dict[str, Any], label: str) -> None:
+                    if mod is None or not isinstance(sd, dict):
+                        return
+                    cur = mod.state_dict()
+                    loaded_exact, extended = 0, 0
+                    with torch.no_grad():
+                        for k, v in sd.items():
+                            if k not in cur:
+                                continue
+                            dst = cur[k]
+                            src = v.to(device=dst.device, dtype=dst.dtype)
+                            if dst.shape == src.shape:
+                                dst.copy_(src)
+                                loaded_exact += 1
+                            elif dst.ndim == src.ndim and dst.shape[:-1] == src.shape[:-1] and src.shape[-1] < dst.shape[-1]:
+                                old_d = src.shape[-1]
+                                if "_std" in k or "_var" in k:
+                                    dst.fill_(1.0)
+                                else:
+                                    dst.zero_()
+                                dst[..., :old_d].copy_(src)
+                                extended += 1
+                    mod.load_state_dict(cur, strict=False)
+                    print(f"[v7 warm-start] {label}: exact={loaded_exact}, zero-extended={extended}", flush=True)
+
+                if "actor_state_dict" in raw_ckpt:
+                    _copy_with_extend(getattr(_alg, "actor", None), raw_ckpt["actor_state_dict"], "actor")
+                if "critic_state_dict" in raw_ckpt:
+                    _copy_with_extend(getattr(_alg, "critic", None), raw_ckpt["critic_state_dict"], "critic")
+                if "model_state_dict" in raw_ckpt:
+                    _copy_with_extend(getattr(_alg, "policy", None), raw_ckpt["model_state_dict"], "policy")
+            done_iters = 0
+            runner.current_learning_iteration = 0
+            raw_env.common_step_counter = 0
+            # Clamp rsl_rl v5 GaussianDistribution std_param (AND legacy std) to <= 0.22 for warm-start exploration without collapse!
+            _alg = getattr(runner, "alg", None)
+            _act = getattr(_alg, "actor", None) or getattr(getattr(_alg, "policy", None), "actor", None)
+            _clamped_std = []
+            for _holder in (_act, getattr(_act, "distribution", None)):
+                if _holder is None:
+                    continue
+                for _attr in ("std_param", "std"):
+                    _t = getattr(_holder, _attr, None)
+                    if isinstance(_t, torch.Tensor):
+                        with torch.no_grad():
+                            _t.clamp_(min=0.10, max=0.22)
+                        _clamped_std.append(f"{_attr}->{float(_t.mean().item()):.3f}")
+            print(f"[v7] Warm-started weights from HF {init_pfx}/model_latest.pt -> fresh polish schedule (done_iters=0, clamped={_clamped_std})", flush=True)
 
     while done_iters < max_iterations:
         chunk = min(max(1, int(stage_iters)), max_iterations - done_iters)
@@ -264,84 +352,96 @@ def run_colab_training(*, max_iterations: int = 3000, distill_steps: int = 1200,
         if api is not None:
             api.upload_file(
                 path_or_fileobj=str(ckpt_path),
-                path_in_repo="v7_pi_fast/model_latest.pt",
+                path_in_repo=f"{ckpt_prefix}/model_latest.pt",
                 repo_id="SilentMrE/microduck-v4-checkpoints",
                 repo_type="model",
-                commit_message=f"Universal DuckMotion v7 checkpoint iter {done_iters}",
+                commit_message=f"Universal DuckMotion {ckpt_prefix} checkpoint iter {done_iters}",
             )
 
     # On-policy DAgger distillation into compact 330-D -> 15-D v7_pi_fast student
     alg = getattr(runner, "alg", None)
     policy_mod = getattr(alg, "policy", None)
     actor_sub = getattr(alg, "actor", None) or getattr(policy_mod, "actor", None)
-
-    class _TeacherWrap(nn.Module):
-        def __init__(self, mod: nn.Module) -> None:
-            super().__init__()
-            self.obs_norm = getattr(mod, "obs_normalizer", nn.Identity())
-            self.mlp = getattr(mod, "mlp", mod)
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return self.mlp(self.obs_norm(x))
-
-    teacher_fn: Any
-    if actor_sub is not None and hasattr(actor_sub, "mlp"):
-        teacher_fn = _TeacherWrap(actor_sub).eval().to("cuda:0")
-    else:
-        teacher_fn = runner.get_inference_policy(device="cuda:0")
-    student = build_v7_pi_fast_student().to("cuda:0")
-
-    def _extract_actor_obs(raw_obs: Any) -> torch.Tensor:
-        if isinstance(raw_obs, tuple):
-            raw_obs = raw_obs[0]
-        if hasattr(raw_obs, "keys") and "actor" in raw_obs:
-            return raw_obs["actor"]
-        return raw_obs
-
-    # Copy teacher obs normalizer stats (checks alg.actor first for microduck_rl rsl_rl, then policy.actor)
     obs_norm = (
         getattr(actor_sub, "obs_normalizer", None)
         or getattr(policy_mod, "actor_obs_normalizer", None)
         or getattr(policy_mod, "obs_normalizer", None)
     )
-    if obs_norm is not None and hasattr(obs_norm, "_mean") and hasattr(obs_norm, "_std"):
-        raw_std = obs_norm._std.detach().reshape(-1)[:OBS_DIM_V7].to("cuda:0")
-        student.obs_mean.copy_(obs_norm._mean.detach().reshape(-1)[:OBS_DIM_V7].to("cuda:0"))
-        student.obs_std.copy_(torch.where(raw_std < 1e-2, torch.ones_like(raw_std), raw_std))
-    else:
-        obs_init = _extract_actor_obs(env.get_observations())
-        raw_std = obs_init.std(dim=0)
-        student.obs_mean.copy_(obs_init.mean(dim=0))
-        student.obs_std.copy_(torch.where(raw_std < 1e-2, torch.ones_like(raw_std), raw_std))
 
-    opt = torch.optim.AdamW(student.parameters(), lr=2e-3, weight_decay=1e-4)
-    raw_obs = env.get_observations()
-    obs = _extract_actor_obs(raw_obs)
+    class _TeacherWrap(nn.Module):
+        def __init__(self, mean_t: torch.Tensor, std_t: torch.Tensor, mlp_mod: nn.Module) -> None:
+            super().__init__()
+            self.register_buffer("obs_mean", mean_t.detach().reshape(-1)[:OBS_DIM_V7].float().clone())
+            self.register_buffer("obs_std", torch.clamp(std_t.detach().reshape(-1)[:OBS_DIM_V7].float().clone(), min=1e-6))
+            self.mlp = mlp_mod
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.mlp((x - self.obs_mean) / self.obs_std)
+
+    def _extract_actor_obs(raw_obs: Any) -> torch.Tensor:
+        if isinstance(raw_obs, tuple):
+            raw_obs = raw_obs[0]
+        if hasattr(raw_obs, "keys") and "actor" in raw_obs.keys():
+            return raw_obs["actor"]
+        return raw_obs
+
+    student = build_v7_pi_fast_student(stateless_ablation=stateless_ablation).to("cuda:0")
+    if obs_norm is not None and hasattr(obs_norm, "_mean") and hasattr(obs_norm, "_std"):
+        raw_mean = obs_norm._mean.detach().reshape(-1)[:OBS_DIM_V7].to("cuda:0").float()
+        raw_std = torch.clamp(obs_norm._std.detach().reshape(-1)[:OBS_DIM_V7].to("cuda:0").float(), min=1e-6)
+    else:
+        obs_init = _extract_actor_obs(env.get_observations()).float()
+        raw_mean = obs_init.mean(dim=0)
+        raw_std = torch.clamp(obs_init.std(dim=0), min=1e-6)
+    student.obs_mean.copy_(raw_mean)
+    student.obs_std.copy_(raw_std)
+
+    teacher_fn: Any
+    if actor_sub is not None and hasattr(actor_sub, "mlp"):
+        teacher_fn = _TeacherWrap(raw_mean, raw_std, actor_sub.mlp).eval().to("cuda:0")
+    else:
+        teacher_fn = runner.get_inference_policy(device="cuda:0")
+
+    # Cosine LR schedule + multi-epoch minibatch updates per rollout tick for ultra-crisp distillation
+    opt = torch.optim.AdamW(student.parameters(), lr=2.5e-3, weight_decay=1e-5)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, distill_steps), eta_min=8e-5)
+    with torch.inference_mode():
+        raw_obs = env.get_observations()
+    obs = _extract_actor_obs(raw_obs).detach().clone().float()
     try:
         for step_i in range(distill_steps):
             with torch.no_grad():
-                try:
-                    t_act = teacher_fn(obs)
-                except (TypeError, KeyError, AttributeError):
-                    t_act = teacher_fn(raw_obs)
-            s_act = student(obs)
-            loss = F.mse_loss(s_act, t_act)
-            opt.zero_grad()
-            loss.backward()
-            opt.step()
+                t_act = teacher_fn(obs).detach().clone()
+            # 2 gradient steps per 4096-env batch drives student->teacher MSE < 0.002 quickly!
+            for _ in range(2):
+                s_act = student(obs)
+                loss = F.mse_loss(s_act, t_act) + 0.10 * F.l1_loss(s_act, t_act)
+                opt.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(student.parameters(), 2.0)
+                opt.step()
+            sched.step()
             beta = max(0.05, 1.0 - step_i / max(1, distill_steps))
-            act_exec = t_act if (np.random.rand() < beta) else s_act.detach()
-            step_out = env.step(act_exec)
-            raw_obs = step_out[0]
-            obs = _extract_actor_obs(raw_obs)
-            if step_i % 200 == 0 or step_i == distill_steps - 1:
-                print(f"[v7 distill] step={step_i}/{distill_steps} mse={loss.item():.5f}", flush=True)
+            act_exec = t_act if (np.random.rand() < beta) else s_act.detach().clone()
+            # mjlab env tensors are mutated inside inference_mode during PPO; keep env.step inside inference_mode!
+            with torch.inference_mode():
+                step_out = env.step(act_exec)
+                raw_obs = step_out[0]
+            obs = _extract_actor_obs(raw_obs).detach().clone().float()
+            if step_i % 250 == 0 or step_i == distill_steps - 1:
+                print(f"[v7 distill] step={step_i}/{distill_steps} loss={loss.item():.5f}", flush=True)
     finally:
         env.close()
 
+    # Export both compact Pi-Fast student ONNX AND teacher ONNX for exact teacher-vs-student parity verification
     onnx_out = work_dir / "universal_duckmotion_v7_pi_fast.onnx"
-    n_bytes = export_v7_student_onnx(student, onnx_out, extra_meta={"trained_iterations": str(max_iterations)})
-    print(f"[v7] Exported {onnx_out} ({n_bytes / 1024.0:.1f} KiB)", flush=True)
+    n_bytes = export_v7_student_onnx(student, onnx_out, extra_meta={"trained_iterations": str(done_iters), "ckpt_prefix": ckpt_prefix, "role": "pi_fast_student"})
+    print(f"[v7] Exported student {onnx_out} ({n_bytes / 1024.0:.1f} KiB)", flush=True)
+
+    teacher_onnx_out = work_dir / "universal_duckmotion_v7_teacher.onnx"
+    if isinstance(teacher_fn, nn.Module):
+        t_bytes = export_v7_student_onnx(teacher_fn, teacher_onnx_out, extra_meta={"trained_iterations": str(done_iters), "role": "teacher", "ckpt_prefix": ckpt_prefix})
+        print(f"[v7] Exported teacher {teacher_onnx_out} ({t_bytes / 1024.0:.1f} KiB)", flush=True)
 
     # Mandatory honest multi-seed split evaluation post-export (Locomotion vs Expressive)
     from microduck_brain.benchmark.motion_audit import run_honest_motion_audit
@@ -356,41 +456,63 @@ def run_colab_training(*, max_iterations: int = 3000, distill_steps: int = 1200,
     audit_path = work_dir / "v7_honest_motion_audit.json"
     audit_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
     print(
-        f"[v7 honest audit] loco_travel={audit['locomotion'].get('mean_net_disp_ratio')} "
-        f"swing_f1={audit['locomotion'].get('mean_swing_phase_f1')} gate={audit['honest_gate_passed']}",
+        f"[v7 student honest audit] loco_net_disp={audit['locomotion'].get('mean_net_disp_ratio')} "
+        f"loco_lift={audit['locomotion'].get('mean_foot_lift_ratio')} "
+        f"loco_swF1={audit['locomotion'].get('mean_swing_phase_f1')} "
+        f"surv={audit['overall'].get('survival_rate')} "
+        f"rmse={audit['overall'].get('mean_joint_rmse_deg')} "
+        f"gate_passed={audit.get('honest_gate_passed')}",
         flush=True,
     )
 
     if api is not None:
         api.upload_file(
             path_or_fileobj=str(onnx_out),
-            path_in_repo="v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx",
+            path_in_repo=f"{ckpt_prefix}/universal_duckmotion_v7_pi_fast.onnx",
             repo_id="SilentMrE/microduck-v4-checkpoints",
             repo_type="model",
-            commit_message=f"Upload Universal DuckMotion v7_pi_fast ({max_iterations} iters)",
+            commit_message=f"Upload Universal DuckMotion {ckpt_prefix} student ({max_iterations} iters)",
         )
+        if teacher_onnx_out.is_file():
+            api.upload_file(
+                path_or_fileobj=str(teacher_onnx_out),
+                path_in_repo=f"{ckpt_prefix}/universal_duckmotion_v7_teacher.onnx",
+                repo_id="SilentMrE/microduck-v4-checkpoints",
+                repo_type="model",
+                commit_message=f"Upload Universal DuckMotion {ckpt_prefix} teacher ({max_iterations} iters)",
+            )
         api.upload_file(
             path_or_fileobj=str(audit_path),
-            path_in_repo="v7_pi_fast/v7_honest_motion_audit.json",
+            path_in_repo=f"{ckpt_prefix}/v7_honest_motion_audit.json",
             repo_id="SilentMrE/microduck-v4-checkpoints",
             repo_type="model",
-            commit_message="Upload honest multi-seed audit for Universal DuckMotion v7_pi_fast",
+            commit_message=f"Upload honest multi-seed audit for Universal DuckMotion {ckpt_prefix}",
         )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Universal DuckMotion v7 Colab GPU trainer & smoke verifier")
     parser.add_argument("--smoke-test", action="store_true", help="Run fast local CPU contract & filter smoke test")
-    parser.add_argument("--iters", type=int, default=3000, help="PPO iterations on Colab GPU")
-    parser.add_argument("--stage-iters", type=int, default=300, help="HF checkpoint upload cadence (iters)")
-    parser.add_argument("--distill-steps", type=int, default=1200, help="On-policy DAgger distillation steps")
+    parser.add_argument("--iters", type=int, default=2400, help="PPO iterations on Colab GPU")
+    parser.add_argument("--stage-iters", type=int, default=100, help="HF checkpoint upload cadence (iters)")
+    parser.add_argument("--distill-steps", type=int, default=2500, help="On-policy DAgger distillation steps")
+    parser.add_argument("--ckpt-prefix", type=str, default="v7_r16_unified", help="HF checkpoint namespace prefix")
+    parser.add_argument("--init-from-prefix", type=str, default="", help="Optional HF checkpoint prefix to warm-start weights from")
+    parser.add_argument("--stateless-ablation", action="store_true", help="Train controlled History-1 stateless ablation under identical v7 task/bank/DR")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "output" / "v7_smoke", help="Smoke test output dir")
     args = parser.parse_args(argv)
     if args.smoke_test:
         res = run_smoke_test(args.out_dir)
         print(json.dumps(res, indent=2))
         return 0
-    run_colab_training(max_iterations=args.iters, distill_steps=args.distill_steps, stage_iters=args.stage_iters)
+    run_colab_training(
+        max_iterations=args.iters,
+        distill_steps=args.distill_steps,
+        stage_iters=args.stage_iters,
+        ckpt_prefix=args.ckpt_prefix,
+        init_from_prefix=args.init_from_prefix,
+        stateless_ablation=args.stateless_ablation,
+    )
     return 0
 
 

@@ -23,8 +23,12 @@ param(
     [ValidateSet("L4", "A100", "T4", "G4", "H100")]
     [string]$Gpu = "L4",
     [string[]]$FallbackGpus = @("A100", "L4", "G4", "T4"),
-    [int]$V7Iters = 3000,
-    [int]$DaggerRounds = 5,
+    [int]$V7Iters = 2400,
+    [string]$CkptPrefix = "v7_r14_unified",
+    [string]$InitFromPrefix = "",
+    [string]$V7SessionName = "duckmotion-v7",
+    [switch]$StatelessAblation,
+    [int]$DaggerRounds = 6,
     [int]$PollSeconds = 15,
     [switch]$Detach
 )
@@ -47,19 +51,65 @@ function Invoke-Checked {
     }
 }
 
+function Backup-ColabSessionEntry {
+    param([string]$SessionName)
+    $src = Join-Path $env:USERPROFILE ".config\colab-cli\sessions.json"
+    if (Test-Path $src) {
+        $bak = Join-Path $env:TEMP "colab_session_backup_${SessionName}.json"
+        Copy-Item -Force $src $bak -ErrorAction SilentlyContinue
+    }
+}
+
+function Restore-ColabSessionEntryIfPruned {
+    param([string]$SessionName)
+    $src = Join-Path $env:USERPROFILE ".config\colab-cli\sessions.json"
+    $bak = Join-Path $env:TEMP "colab_session_backup_${SessionName}.json"
+    if (-not (Test-Path $bak)) { return }
+    try {
+        $curTxt = if (Test-Path $src) { Get-Content $src -Raw -ErrorAction SilentlyContinue } else { "{}" }
+        if ($curTxt -and ($curTxt -match [regex]::Escape("`"$SessionName`""))) { return }
+        Copy-Item -Force $bak $src -ErrorAction SilentlyContinue
+        Write-Host "[launcher] Restored pruned local session entry for '$SessionName' from backup." -ForegroundColor DarkYellow
+    } catch {}
+}
+
 function New-ColabSessionWithFallback {
     param([string]$SessionName, [string]$PreferredGpu, [string[]]$Fallbacks)
     # Clean up any stale stopped/orphaned session with the same name first
     try { & $ColabBin stop -s $SessionName 2>$null | Out-Null } catch {}
     $order = @($PreferredGpu) + ($Fallbacks | Where-Object { $_ -ne $PreferredGpu })
     foreach ($g in $order) {
-        Write-Host "[launcher] Requesting Colab session '$SessionName' on GPU $g (high-mem)..." -ForegroundColor Cyan
-        & $ColabBin new -s $SessionName --gpu $g --high-mem
-        if ($LASTEXITCODE -eq 0) {
+        Write-Host "[launcher] Requesting Colab session '$SessionName' on GPU $g..." -ForegroundColor Cyan
+        $argsNew = @("new", "-s", $SessionName, "--gpu", $g)
+        if ($g -in @("A100", "T4")) { $argsNew += "--high-mem" }
+        $outF = Join-Path $env:TEMP ("colab_new_out_" + [guid]::NewGuid().ToString("N") + ".txt")
+        $errF = Join-Path $env:TEMP ("colab_new_err_" + [guid]::NewGuid().ToString("N") + ".txt")
+        $ec = 1
+        try {
+            $p = Start-Process -FilePath $ColabBin -ArgumentList $argsNew -NoNewWindow -PassThru -RedirectStandardOutput $outF -RedirectStandardError $errF
+            if ($p.WaitForExit(75000)) {
+                $ec = $p.ExitCode
+            } else {
+                Write-Host "[launcher] Allocation on $g timed out after 75 s; cancelling and trying next fallback..." -ForegroundColor DarkYellow
+                try { $p.Kill(); $p.WaitForExit(3000) | Out-Null } catch {}
+                try { & $ColabBin stop -s $SessionName 2>$null | Out-Null } catch {}
+                $ec = 124
+            }
+            foreach ($f in @($outF, $errF)) {
+                if (Test-Path $f) {
+                    $t = Get-Content $f -Raw -ErrorAction SilentlyContinue
+                    if ($t) { Write-Host $t.TrimEnd() }
+                }
+            }
+        } finally {
+            Remove-Item -Force $outF, $errF -ErrorAction SilentlyContinue
+        }
+        if ($ec -eq 0) {
+            Backup-ColabSessionEntry -SessionName $SessionName
             Write-Host "[launcher] Allocated '$SessionName' on $g!" -ForegroundColor Green
             return $g
         }
-        Write-Host "[launcher] GPU $g unavailable (exit=$LASTEXITCODE); trying next fallback..." -ForegroundColor DarkYellow
+        Write-Host "[launcher] GPU $g unavailable (exit=$ec); trying next fallback..." -ForegroundColor DarkYellow
     }
     throw "Could not allocate Colab session '$SessionName' on any GPU in: $($order -join ', ')"
 }
@@ -77,6 +127,7 @@ function Invoke-ColabExecWithRetry {
     Write-Utf8NoBom -Path $tmpPy -Text $PyCode
     try {
         for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+            Restore-ColabSessionEntryIfPruned -SessionName $SessionName
             $argsList = @("exec", "-s", $SessionName, "--timeout", "$TimeoutSec")
             foreach ($ep in $EnvPairs) {
                 $argsList += @("--env", $ep)
@@ -91,7 +142,7 @@ function Invoke-ColabExecWithRetry {
                 $proc = Start-Process -FilePath $ColabBin -ArgumentList $argsList -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
                 $exited = $proc.WaitForExit(($TimeoutSec + 15) * 1000)
                 if (-not $exited) {
-                    try { $proc.Kill() } catch {}
+                    try { $proc.Kill(); $proc.WaitForExit(3000) | Out-Null } catch {}
                     $errTail = "client timeout after ${TimeoutSec}s (cold kernel hang)"
                 } else {
                     $stdoutTxt = if (Test-Path $outFile) { Get-Content $outFile -Raw -ErrorAction SilentlyContinue } else { "" }
@@ -104,8 +155,9 @@ function Invoke-ColabExecWithRetry {
                     $errTail = "exit=$($proc.ExitCode)"
                 }
             } finally {
-                if (Test-Path $outFile) { Remove-Item -Force $outFile }
-                if (Test-Path $errFile) { Remove-Item -Force $errFile }
+                try { $proc.Dispose() } catch {}
+                if (Test-Path $outFile) { Remove-Item -Force $outFile -ErrorAction SilentlyContinue }
+                if (Test-Path $errFile) { Remove-Item -Force $errFile -ErrorAction SilentlyContinue }
             }
             if ($attempt -lt $MaxAttempts) {
                 $waitS = 6 * $attempt
@@ -193,12 +245,17 @@ pid_p = Path("/content/run_track.pid")
 
 chunk = ""
 new_off = off
+rc_str = exit_p.read_text().strip() if exit_p.is_file() else ""
 if log_p.is_file():
     data = log_p.read_bytes()
-    new_off = len(data)
-    if new_off > off:
-        # Cap each poll print to 32 KiB to keep WebSocket frames tiny
-        slice_bytes = data[off:min(new_off, off + 32768)]
+    total_len = len(data)
+    if rc_str != "" and total_len > off:
+        # Process finished: always deliver the tail (up to 32 KiB) so final logs/tracebacks are never cut off!
+        tail_start = max(off, total_len - 32768)
+        chunk = data[tail_start:total_len].decode("utf-8", errors="replace")
+        new_off = total_len
+    elif total_len > off:
+        slice_bytes = data[off:min(total_len, off + 32768)]
         new_off = off + len(slice_bytes)
         chunk = slice_bytes.decode("utf-8", errors="replace")
 
@@ -210,7 +267,6 @@ if pid_p.is_file():
     except Exception:
         alive = False
 
-rc_str = exit_p.read_text().strip() if exit_p.is_file() else ""
 print(f"__META__|{new_off}|{1 if alive else 0}|{rc_str}", flush=True)
 if chunk:
     print(chunk, end="", flush=True)
@@ -275,13 +331,14 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 New-Item -ItemType Directory -Force -Path "output" | Out-Null
-$HfTokPath = Join-Path $env:TEMP "microduck_hf_tok.txt"
+$SafeSessTag = ($V7SessionName -replace '[^a-zA-Z0-9_-]', '_')
+$HfTokPath = Join-Path $env:TEMP "microduck_hf_tok_${SafeSessTag}.txt"
 $HfTok = python -c "from huggingface_hub import get_token; print(get_token() or '')"
 if ($HfTok) { Write-Utf8NoBom -Path $HfTokPath -Text $HfTok.Trim() }
 
-# Pack a compact source overlay archive (~790 KiB) so EVERY local sibling module in microduck_brain/
-# and duckmotion_factory/ is synced identically to Colab (zero unpushed-module skew!).
-$OverlayTar = Join-Path $env:TEMP "microduck_colab_overlay.tar.gz"
+# Pack a compact session-unique source overlay archive (~790 KiB) so parallel Colab launchers
+# never race on temp files and EVERY local sibling module is synced identically to Colab.
+$OverlayTar = Join-Path $env:TEMP "microduck_colab_overlay_${SafeSessTag}.tar.gz"
 if (Test-Path $OverlayTar) { Remove-Item -Force $OverlayTar }
 Invoke-Checked "pack overlay tar" {
     tar --exclude="__pycache__" --exclude="*.pyc" --exclude="*.stl" -czf $OverlayTar microduck_brain duckmotion_factory scripts/colab_universal_duckmotion_v7_pi_fast.py scripts/colab_dagger_act_soccer_v4.py assets/emotions assets/worlds
@@ -317,8 +374,13 @@ if not Path("/content/microduck_rl").exists():
     run("git clone --depth 1 https://github.com/pollen-robotics/microduck_rl.git /content/microduck_rl")
 run("uv sync --frozen || uv sync", cwd="/content/microduck_rl")
 run("uv pip install --python .venv/bin/python -q onnx onnxruntime onnxscript huggingface_hub scipy", cwd="/content/microduck_rl")
-iters = os.environ.get("V7_ITERS", "3000")
-run(f"PYTHONPATH=/content/repo:/content/microduck_rl .venv/bin/python /content/repo/scripts/colab_universal_duckmotion_v7_pi_fast.py --iters {iters}", cwd="/content/microduck_rl")
+iters = os.environ.get("V7_ITERS", "800")
+ckpt_prefix = os.environ.get("V7_CKPT_PREFIX", "v7_r14_unified")
+distill_steps = os.environ.get("V7_DISTILL_STEPS", "2500")
+init_pfx = os.environ.get("V7_INIT_FROM_PREFIX", "").strip()
+init_flag = f" --init-from-prefix {init_pfx}" if init_pfx else ""
+stateless_flag = " --stateless-ablation" if os.environ.get("V7_STATELESS_ABLATION", "0").strip() == "1" else ""
+run(f"PYTHONPATH=/content/repo:/content/microduck_rl .venv/bin/python /content/repo/scripts/colab_universal_duckmotion_v7_pi_fast.py --iters {iters} --distill-steps {distill_steps} --ckpt-prefix {ckpt_prefix}{init_flag}{stateless_flag}", cwd="/content/microduck_rl")
 '@
 
 $DaggerTrackPy = @'
@@ -327,6 +389,15 @@ from pathlib import Path
 
 os.environ["PYTHONUNBUFFERED"] = "1"
 os.environ["MUJOCO_GL"] = "egl"
+# Register NVIDIA hardware EGL ICD on Colab so MuJoCo uses GPU EGL instead of 38x slower CPU Mesa llvmpipe!
+nv_egl = Path("/usr/lib64-nvidia/libEGL_nvidia.so.0")
+if nv_egl.is_file():
+    egl_dir = Path("/usr/share/glvnd/egl_vendor.d")
+    egl_dir.mkdir(parents=True, exist_ok=True)
+    (egl_dir / "10_nvidia.json").write_text(
+        '{"file_format_version":"1.0.0","ICD":{"library_path":"/usr/lib64-nvidia/libEGL_nvidia.so.0"}}\n',
+        encoding="utf-8",
+    )
 
 tok_p = Path("/content/.hf_tok")
 if tok_p.is_file():
@@ -342,26 +413,36 @@ run("nvidia-smi")
 if not Path("/content/repo").exists():
     run("git clone --depth 1 https://github.com/eric-rolph/microduck-robot-brain.git /content/repo")
 run("tar -xzf /content/microduck_colab_overlay.tar.gz -C /content/repo && rm -f /content/microduck_colab_overlay.tar.gz")
-run("pip install -q mujoco scipy onnx onnxruntime onnxscript pillow huggingface_hub && pip install -q --no-deps -e /content/repo", cwd="/content/repo")
+run("pip install -q mujoco scipy onnx onnxruntime onnxscript pillow huggingface_hub supervision opencv-python-headless && pip install -q --no-deps -e /content/repo", cwd="/content/repo")
 rounds = os.environ.get("DAGGER_ROUNDS", "5")
 run(f"python3 scripts/colab_dagger_act_soccer_v4.py --rounds {rounds} --upload-hf", cwd="/content/repo")
 '@
 
 try {
     if ($Track -in @("v7", "both")) {
-        Write-Host "`n=== Launching Track 1: Universal DuckMotion v7_pi_fast (preferred=$Gpu, $V7Iters iters) ===" -ForegroundColor Yellow
-        $usedGpu = New-ColabSessionWithFallback -SessionName "duckmotion-v7" -PreferredGpu $Gpu -Fallbacks $FallbackGpus
+        Write-Host "`n=== Launching Track 1: Universal DuckMotion $CkptPrefix (session=$V7SessionName, preferred=$Gpu, $V7Iters iters, stateless=$StatelessAblation) ===" -ForegroundColor Yellow
+        $usedGpu = New-ColabSessionWithFallback -SessionName $V7SessionName -PreferredGpu $Gpu -Fallbacks $FallbackGpus
         try {
-            if (Test-Path $HfTokPath) { Invoke-Checked "upload hf_tok" { & $ColabBin upload -s duckmotion-v7 $HfTokPath /content/.hf_tok } }
-            Invoke-Checked "upload overlay" { & $ColabBin upload -s duckmotion-v7 $OverlayTar /content/microduck_colab_overlay.tar.gz }
-            Invoke-ColabDetachedTrack -SessionName "duckmotion-v7" -TrackScriptPy $V7TrackPy -EnvPairs @("V7_ITERS=$V7Iters") | Out-Null
+            if (Test-Path $HfTokPath) { Invoke-Checked "upload hf_tok" { & $ColabBin upload -s $V7SessionName $HfTokPath /content/.hf_tok } }
+            Invoke-Checked "upload overlay" { & $ColabBin upload -s $V7SessionName $OverlayTar /content/microduck_colab_overlay.tar.gz }
+            $v7Envs = @("V7_ITERS=$V7Iters", "V7_CKPT_PREFIX=$CkptPrefix")
+            if ($InitFromPrefix) { $v7Envs += "V7_INIT_FROM_PREFIX=$InitFromPrefix" }
+            if ($StatelessAblation) { $v7Envs += "V7_STATELESS_ABLATION=1" }
+            Invoke-ColabDetachedTrack -SessionName $V7SessionName -TrackScriptPy $V7TrackPy -EnvPairs $v7Envs | Out-Null
             if (-not $Detach) {
-                Invoke-Checked "download v7 onnx" { & $ColabBin download -s duckmotion-v7 /content/universal_duckmotion_v7_work/universal_duckmotion_v7_pi_fast.onnx output/universal_duckmotion_v7_pi_fast.onnx }
-                Invoke-Checked "download v7 audit" { & $ColabBin download -s duckmotion-v7 /content/universal_duckmotion_v7_work/v7_honest_motion_audit.json output/v7_honest_motion_audit.json }
+                Restore-ColabSessionEntryIfPruned -SessionName $V7SessionName
+                $outOnnx = if ($StatelessAblation) { "output/${CkptPrefix}.onnx" } else { "output/universal_duckmotion_v7_pi_fast.onnx" }
+                $outAudit = if ($StatelessAblation) { "output/${CkptPrefix}_audit.json" } else { "output/v7_honest_motion_audit.json" }
+                Invoke-Checked "download v7 onnx" { & $ColabBin download -s $V7SessionName /content/universal_duckmotion_v7_work/universal_duckmotion_v7_pi_fast.onnx $outOnnx }
+                if (-not $StatelessAblation) {
+                    try { & $ColabBin download -s $V7SessionName /content/universal_duckmotion_v7_work/universal_duckmotion_v7_teacher.onnx output/universal_duckmotion_v7_teacher.onnx } catch {}
+                }
+                Invoke-Checked "download v7 audit" { & $ColabBin download -s $V7SessionName /content/universal_duckmotion_v7_work/v7_honest_motion_audit.json $outAudit }
             }
         } finally {
             if (-not $Detach) {
-                & $ColabBin stop -s duckmotion-v7
+                Restore-ColabSessionEntryIfPruned -SessionName $V7SessionName
+                & $ColabBin stop -s $V7SessionName
             }
         }
     }
@@ -374,11 +455,13 @@ try {
             Invoke-Checked "upload overlay" { & $ColabBin upload -s dagger-soccer-v4 $OverlayTar /content/microduck_colab_overlay.tar.gz }
             Invoke-ColabDetachedTrack -SessionName "dagger-soccer-v4" -TrackScriptPy $DaggerTrackPy -EnvPairs @("DAGGER_ROUNDS=$DaggerRounds") | Out-Null
             if (-not $Detach) {
+                Restore-ColabSessionEntryIfPruned -SessionName "dagger-soccer-v4"
                 Invoke-Checked "download dagger onnx" { & $ColabBin download -s dagger-soccer-v4 /content/repo/output/dagger_soccer_v4/headcam_act_soccer_policy_v4.onnx output/headcam_act_soccer_policy_v4.onnx }
                 Invoke-Checked "download dagger summary" { & $ColabBin download -s dagger-soccer-v4 /content/repo/output/dagger_soccer_v4/dagger_act_soccer_v4_summary.json output/dagger_act_soccer_v4_summary.json }
             }
         } finally {
             if (-not $Detach) {
+                Restore-ColabSessionEntryIfPruned -SessionName "dagger-soccer-v4"
                 & $ColabBin stop -s dagger-soccer-v4
             }
         }

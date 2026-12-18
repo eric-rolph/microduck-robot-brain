@@ -29,7 +29,7 @@ User Voice / Text / Web Cockpit
           ┌─────────────────┴─────────────────┐
           ▼                                   ▼
 ┌────────────────────────────────┐   ┌─────────────────┐
-│ C++20 robotd (Core 3, FIFO 99) │   │ tofd            │
+│ C++20 robotd (Core 3, FIFO 80) │   │ tofd            │
 │  ├─ OnnxPolicyRunner (15-DOF)  │   │ /run/tofd/      │
 │  ├─ IMU bias + joint trim cal  │   │ tof.sock        │
 │  ├─ 25° balance arrest + slew  │   └─────────────────┘
@@ -69,20 +69,20 @@ cmake --build build --parallel
 
 # Benchmark 1,000 control steps (latency p50 / p95 / p99 in microseconds)
 ./build/robotd --benchmark 1000 \
-  --onnx models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx \
+  --onnx models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx \
   --calib config/hardware_calibration.json
 ```
 
 Runtime flags supported by `./build/robotd`:
-- `--onnx <path>`: Load a `15-DOF` ONNX policy into `OnnxPolicyRunner`
-- `--calib <path>`: Load IMU bias, joint zero trims, and servo direction masks from `hardware_calibration.json`
+- `--onnx <path>`: Load a `15-DOF` ONNX policy (`65-D` velocity or `330-D` Universal DuckMotion v7) into `OnnxPolicyRunner`
+- `--calib <path>`: Load IMU roll/pitch/gyro biases, joint zero trims, and brownout cutoff from `hardware_calibration.json`
 - `--max-slew <rad>`: Override max per-tick XL330 joint slew (default `0.24 rad/tick` at 50 Hz)
 - `--benchmark <N>`: Run `N` zero-allocation control ticks and print mean/p50/p95/p99 latency without binding hardware
-- `--verify-golden <json>` (`--require-onnx`, `--ort-lib <lib>`): Verify bit-level calibration, MuJoCo E2E, and 6-policy ONNX parity against Python reference vectors
+- `--verify-golden <json>` (`--require-onnx`, `--ort-lib <lib>`): Verify bit-level calibration, 65-D & 330-D MuJoCo E2E, SHA-256 integrity, and 7-policy ONNX parity against Python reference vectors
 
 ## Physical hardware calibration (`microduck-calibrate`)
 
-Before running untethered policies on a physical robot, measure the IMU roll/pitch/gyro resting bias, per-joint zero-pose offsets, and servo sign masks into `config/hardware_calibration.json`. Both Python `AutonomousRuntime` and C++20 `robotd` load the same JSON schema.
+Before running untethered policies on a physical robot, measure the IMU roll/pitch/gyro resting bias, per-joint zero-pose offsets, and battery cutoff thresholds into `config/hardware_calibration.json`. Both Python `AutonomousRuntime` and C++20 `robotd` load and bounds-check the same JSON schema.
 
 ```bash
 # 1. Measure live IMU bias and joint trims while Microduck stands still on a flat surface
@@ -97,8 +97,9 @@ microduck-calibrate --verify config/hardware_calibration.json
 
 `microduck-calibrate --verify` checks that:
 - All 15 `mouth-v1` joints match canonical ordering (`left_hip_yaw` through `mouth`).
-- Static IMU pitch/roll offsets stay within safe physical tolerances (`<= 15°`) and gyro drift is bounded.
-- Joint zero trims stay within `±0.35 rad` (`±20°`) and sign masks are strictly `+1` or `-1`.
+- Static IMU pitch/roll offsets stay within safe physical tolerances (`<= 8.0°`) and gyro drift is bounded.
+- Joint zero trims stay within `±15.0°` (warning above `±8.0°`) and mechanical backlash is `<= 3.0°`.
+- Battery open-circuit voltage is `>= 6.8 V` with internal resistance `<= 0.45 Ω`.
 
 ## Manual deployment modes
 
@@ -197,7 +198,7 @@ In interactive mode (`--interactive`), you can issue commands directly at the co
 
 ## Safety guardrails
 
-- **Brownout protection**: Monitored through a dual-threshold Schmitt trigger (`6.5 V` low, `6.8 V` high). If bus voltage sags below `6.5 V` under load, locomotion is halted immediately.
-- **Near-fall balance arrest & fall latch**: At 50 Hz, body tilt exceeding `25°` engages balance arrest and damps velocities; sustained tilt above `58°` (or `safety.fallen`) latches fallen state and aborts active plans.
-- **XL330 slew rate clamp & 250 ms IPC watchdog**: `robotd` clamps per-tick joint deltas (`0.18 rad/tick`) and smoothly returns to the calibrated neutral stance if Duck Brain heartbeat stalls for `> 250 ms`.
-- **CPU core isolation**: On the 4-core Raspberry Pi CM4 (`cores 0-3`), `systemd/robotd.service` pins the 50 Hz motor daemon to Core 3 (`CPUAffinity=3`, `CPUSchedulingPolicy=fifo`, `CPUSchedulingPriority=99`), OS housekeeping uses Cores `0-2` (`10-cpu-affinity.conf`), and Duck Brain runs on Cores `1-2` (`CPUAffinity=1,2`, `Nice=-5`).
+- **Brownout protection**: Monitored through a debounced dual-threshold Schmitt trigger (`4` consecutive ticks / `80 ms` below `6.5 V` to trip — preventing nuisance mid-stride trips on 20–40 ms current spikes — immediate 1-tick trip on hard collapse `< 5.8 V`, releasing at `>= 6.8 V`).
+- **Near-fall balance arrest & fall latch**: At 50 Hz, body tilt exceeding `25°` engages balance arrest and damps velocities (with hard neutral hold above `42°` in 330-D mode); sustained tilt above `58°` (or `safety.fallen`) latches fallen state and aborts active plans.
+- **XL330 slew rate clamp & 250 ms IPC watchdog**: `robotd` clamps per-tick joint deltas (`0.24 rad/tick` default for 65-D velocity; `0.50 rad/tick` recommended for agile 330-D PD-offset stepping). If the Duck Brain heartbeat stalls for `> 250 ms`, `robotd` holds zero-velocity active balance in 65-D mode or smoothly slews to the calibrated neutral stance in 330-D mode. *(Note: `DynamixelTransport` provides the CM4 TTL/UART HAL interface boundary pending final DynamixelSDK bus wiring when physical hardware arrives.)*
+- **CPU core isolation**: On the 4-core Raspberry Pi CM4 (`cores 0-3`), `systemd/robotd.service` pins the 50 Hz motor daemon to Core 3 (`CPUAffinity=3`, `CPUSchedulingPolicy=fifo`, `CPUSchedulingPriority=80`), OS housekeeping uses Cores `0-2` (`10-cpu-affinity.conf`), and Duck Brain runs on Cores `1-2` (`CPUAffinity=1,2`, `Nice=-5`).

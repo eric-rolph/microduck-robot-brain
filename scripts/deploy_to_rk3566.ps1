@@ -58,7 +58,7 @@ if command -v cmake >/dev/null 2>&1; then
   cmake --build build --parallel "$(nproc)"
   ORT_SO="$(python3 -c 'import onnxruntime, pathlib; c=sorted(p for p in (pathlib.Path(onnxruntime.__file__).parent / "capi").glob("libonnxruntime.so*") if "_providers_" not in p.name); print(c[0] if c else "")' 2>/dev/null || true)"
   GOLDEN_ARGS=(--verify-golden tests/golden_vectors/microduck_golden_vectors.json --require-onnx)
-  BENCH_ARGS=(--benchmark 1000 --onnx models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx)
+  BENCH_ARGS=(--benchmark 1000 --onnx models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx)
   if [ -n "${ORT_SO}" ]; then
     GOLDEN_ARGS+=(--ort-lib "${ORT_SO}")
     BENCH_ARGS+=(--ort-lib "${ORT_SO}")

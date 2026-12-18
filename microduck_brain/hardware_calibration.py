@@ -482,6 +482,12 @@ def run_live_calibration(
     volt_list: list[float] = []
 
     try:
+        # Place physical robot in static bench hold (disable active RL tilt compensation!) before sampling IMU bias
+        try:
+            client.enable(False)
+            time.sleep(0.15)
+        except Exception:
+            pass
         # Real Pollen robotd only streams `robot.state` after explicit `robot.subscribe`!
         client.subscribe_state(lambda _s: None, hz=50)
         wait_deadline = time.monotonic() + 2.5

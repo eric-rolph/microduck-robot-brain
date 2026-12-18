@@ -11,9 +11,9 @@
 An open-source control stack and universal ONNX motion controller for the **Pollen Robotics Microduck biped** (Dec 2026 `15-DOF mouth-v1` with actuated beak and `14-DOF` legacy).
 
 - **Duck Brain v2** handles voice input, object tracking, Bayesian 2D occupancy mapping, 8×8 Time-of-Flight obstacle clearance, Pollen-compatible audio-synced emotions (`ClosedLoopEmotionOverlay`), and multi-policy switching without running a language model inside the 50 Hz walking loop.
-- **Universal DuckMotion** tracks `5,102+` human mocap clips, arbitrary unseen `.bvh` files, and human `.mp4` videos zero-shot at 50 Hz using a single `521 KiB`–`5.03 MiB` ONNX model (with a `330-D` 5-tick history + root-anchor v7 training pipeline and physics-aware Froude bank filter).
-- **Microduck Interactive Studio & 3D Browser Twin** provides both a local 50 Hz MuJoCo workbench (4 built-in + custom `.obj` arenas, AI Human Scene Partner, drag-and-drop `.bvh`/`.npz`/`.mp4` testing, A* navigation, live Sim2Real perturbations, oscilloscope, 15-DOF XL330 bars) and a zero-install client-side 3D Browser Twin (`twin.html`).
-- **Dual-Hardware C++20 Real-Time Deployment** supports both factory **Rockchip RK3566** Microduck boards (INT8 detector export + RKNN toolkit package + native Pollen `robotd` JSON-RPC) and custom **Raspberry Pi CM4/CM5** builds, backed by bit-level Python/MuJoCo/C++20 ONNX golden-vector parity.
+- **Universal DuckMotion v7** tracks `5,102+` human mocap clips, arbitrary unseen `.bvh` files, and human `.mp4` videos zero-shot at 50 Hz using a single `819 KiB` 5-tick history-conditioned ONNX policy (`330-D -> 15-D`, `86.5 kHz` in C++20 `robotd` / `66.1 kHz` in 1-thread Python) trained with a 345-D Markov critic and full sim-to-real domain randomization (all-body `±15%` mass, CoM, friction, voltage sag, encoder bias, and sloped-floor forces). Physics-aware smooth-stride filtering is applied automatically on load for raw `.npz`/`.bvh` clips. Validated in 50 Hz BAM M6 MuJoCo simulation; physical hardware validation pending unit delivery.
+- **Microduck Interactive Studio & 3D Browser Twin** provides both a local 50 Hz MuJoCo workbench (4 built-in + custom `.obj` arenas, AI Human Scene Partner, drag-and-drop `.bvh`/`.npz`/`.mp4` testing, A* navigation, live Sim2Real perturbations, oscilloscope, 15-DOF XL330 bars) and a zero-install client-side 3D Browser Twin (`twin.html`) running live `v7_pi_fast` (`330-D`) WASM inference in the browser.
+- **Dual-Hardware C++20 Real-Time Deployment** supports both factory **Rockchip RK3566** Microduck boards (INT8 detector export + RKNN toolkit package + native Pollen `robotd` JSON-RPC) and custom **Raspberry Pi CM4/CM5** builds, backed by bit-level Python/MuJoCo/C++20 ONNX golden-vector parity across all 7 shipped policies (`max_err = 8.34e-6`) and closed-loop C++20 `330-D` `ProprioHistory5` MuJoCo HIL verification.
 
 <p align="center">
   <img src="docs/assets/microduck_hero.gif" alt="Microduck 50 Hz MuJoCo voice missions, human mocap retargeting, and unscripted ball physics" width="760" />
@@ -37,8 +37,12 @@ Processes spoken commands with Faster-Whisper off the audio callback thread (usi
   <img src="docs/assets/living_cognitive_strip.png" alt="Duck Brain v2 simulation showing Eye Cam view, active policy switching, autonomous bow, and ball strike" width="760" />
 </p>
 
-### 2. Zero-Shot Human Mocap Retargeting (Universal DuckMotion)
-Synchronized reference human motion-capture footage (Picture-in-Picture) tracked zero-shot by Microduck on 50 Hz BAM M6 physics without per-clip RL training.
+### 2. Zero-Shot Human Mocap Retargeting & Real Stepping Locomotion (Universal DuckMotion v7)
+Side-by-side 50 Hz BAM M6 MuJoCo evaluation under identical `1.0°` total (`±0.5°` half-deadband) stateful serial XL330 gear backlash and `0.15 m/s` mid-clip lateral pushes: stateless `v4_pi_fast` (left) stays pinned near the origin while 5-tick history-conditioned `v7_pi_fast` (`819 KiB`, `330-D -> 15-D`, right) lifts its feet cleanly in-phase and strides across the floor while preserving expressive bow tracking.
+
+<p align="center">
+  <img src="docs/assets/v4_vs_v7_breakthrough_strip.png" alt="Side-by-side 50 Hz MuJoCo comparison of Universal DuckMotion v4 stateless vs v7 330-D History-5 across walk-left, aiming walk, walk-back, and bow" width="760" />
+</p>
 
 <p align="center">
   <img src="docs/assets/duckmotion_story_pip_strip.png" alt="Side-by-side human mocap reference and 50 Hz Microduck tracking" width="760" />
@@ -56,24 +60,42 @@ End-to-end 4-tier Duck Brain rollout combining approach walking, deep bow, forwa
 ## Measured Benchmarks (50 Hz BAM M6 MuJoCo)
 
 ### Universal DuckMotion (`5,102` Clips -> 1 ONNX)
-Trained across **Bandai-Namco Motion Dataset 1 & 2**, **Ubisoft LAFAN1**, and **`exptech/g1-moves`** (`4,859` train clips across 41 categories; `85` strictly unseen zero-shot test clips with `0%` source-file overlap):
 
-| Model | Size | Obs -> Act | Hardware Profile | Unseen Zero-Shot | Push Stress (`0.25 m/s` + `±1°` Backlash) | 1-Thread CPU (`p50`) |
-| :--- | :---: | :---: | :--- | :---: | :---: | :---: |
-| **`universal_duckmotion_v4_pi_fast.onnx`** | **`521 KiB`** | `124-D -> 15-D` | Distilled `256-256-128` student for Raspberry Pi CM4 (`mouth-v1`) | `85/85` (`100.0%`), `5.74°` RMSE (`2.84°` beak) | `85/85` (`100.0%`), `5.87°` RMSE | `0.023 ms` (`41,099 Hz`) |
-| `universal_duckmotion_v4_mouth_v1.onnx` | `5.03 MiB` | `124-D -> 15-D` | `mouth-v1` + `±1°` backlash + metal-gear + voltage sag + push DR | `85/85` (`100.0%`), `5.70°` RMSE (`2.82°` beak) | `84/85` (`98.8%`), `5.90°` RMSE | `0.238 ms` (`4,223 Hz`) |
-| `universal_duckmotion_v5_expressive.onnx` | `5.03 MiB` | `126-D -> 15-D` | `mouth-v1` + explicit 2-D foot-contact phase targets | `27/27` (`100.0%`) dynamic unseen (`3.12°` beak) | `76–118 mm` peak unseen foot lifts | `0.24 ms` (`~4,100 Hz`) |
-| `universal_duckmotion_v3_5k.onnx` | `5.01 MiB` | `120-D -> 14-D` | Legacy 14-DOF BAM M6 (`4,859` train clips) | `84/85` (`98.8%`, `4.57°`) | — | — |
-| `universal_duckmotion_v1.onnx` | `2.31 MiB` | `98-D -> 14-D` | Legacy 14-DOF BAM M6 (`438` clips) | `40/40` (`100.0%`, `5.01°` v1 bench) | — | — |
+#### Comprehensive 78-Clip Held-Out, Full-DR Stress & Controlled Ablation Benchmark (`models/universal_duckmotion/v7_pi_fast/v7_panel_benchmark.json`)
+Evaluated in 50 Hz BAM M6 MuJoCo simulation with stateful serial XL330 gear backlash (90% reflected-rotor armature and 100% Stribeck friction decoupled inside the free-play band), exact `LocomotionMetricsComputer` convex-hull ICP / dynamic back-EMF torque / net-displacement CoT, and clip-level clustered 95% bootstrap CIs (`0%` source-file overlap with training; physical hardware validation pending unit delivery):
 
-- **Per-Dataset Zero-Shot (`v4_pi_fast`, `0.25 m/s` push + `±1°` backlash):** Bandai-Namco `36/36` (`100%`, `4.87°`) · G1-Moves `17/17` (`100%`, `5.57°`) · Ubisoft LAFAN1 `32/32` (`100%`, `7.16°`).
+| Suite / Policy (3 Seeds `[101, 202, 303]`) | Rollouts | Surv (All / Loco) | Loco Net Disp (`CI95`) | Signed Proj (`CI95`) | Lift Ratio | H-18mm / GRF-18mm F1 (`CI95`) | Overall RMSE (Loco / Expr) | XL330 Env Viol `All (Loco)` | Convex-Hull ICP (Loco / Expr) | Mech / Elec CoT |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v7_pi_fast` (`819 KiB`, Full 78 Held-Out)** | **`234`** | **`100.0%` / `100.0%`** | **`0.903` `[0.84, 0.98]`** | **`0.682` `[0.58, 0.78]`** | **`1.223×`** | **`0.578` `[0.54, 0.62]` / `0.535`** | **`12.84°` (`17.36°` / `5.99°`)** | **`2.2%` (`3.6%`)** | `47.7%` / **`97.3%`** | `6.33` / `76.4` |
+| **`v7_pi_fast` (Untouched 54 Held-Out)** | **`162`** | **`100.0%` / `100.0%`** | **`0.971` `[0.87, 1.08]`** | **`0.731` `[0.62, 0.83]`** | **`1.198×`** | **`0.584` `[0.53, 0.63]` / `0.514`** | **`12.03°` (`17.14°` / `5.65°`)** | **`1.5%` (`2.7%`)** | `48.7%` / **`98.4%`** | `5.76` / `68.4` |
+| **`v7_pi_fast` (`2.0°` Total / `±1.0°` Backlash)** | `72` | **`100.0%` / `100.0%`** | **`0.814` `[0.74, 0.87]`** | **`0.665` `[0.51, 0.80]`** | `1.244×` | **`0.557` / `0.564` `[0.52, 0.61]`** | `14.74°` (`17.85°` / `7.18°`) | `3.3%` (`4.7%`) | `45.1%` / `94.3%` | `7.10` / `85.1` |
+| **`v7_pi_fast` (Full Sim2Real DR, Flat)** | `72` | **`98.6%` / `98.0%`** | **`0.840` `[0.73, 0.96]`** | **`0.631` `[0.51, 0.73]`** | `1.211×` | **`0.543` / `0.557` `[0.52, 0.59]`** | `15.70°` (`18.93°` / `7.84°`) | `5.4%` (`7.5%`) | `47.8%` / `91.6%` | `7.95` / `97.2` |
+| **`v7_pi_fast` (Full DR + `±4°/±3°` Slopes)** | `72` | **`91.7%` / `90.2%`** | **`0.844` `[0.70, 1.04]`** | **`0.612` `[0.43, 0.85]`** | `1.306×` | **`0.521` / `0.521` `[0.48, 0.56]`** | `16.41°` (`19.62°` / `8.61°`) | `6.7%` (`9.0%`) | `46.0%` / `86.7%` | `6.83` / `73.7` |
+| **`v7_pi_fast` (Raw Bank via Auto-Filter)** | `72` | **`100.0%` / `100.0%`** | **`0.797` `[0.74, 0.84]`** | **`0.667` `[0.52, 0.78]`** | **`1.424×`** | **`0.615` `[0.56, 0.67]` / `0.589`** | `14.72°` (`20.52°` / `8.92°`) | `3.1%` (`6.1%`) | `32.1%` / `88.4%` | `7.00` / `76.3` |
+| `v7_teacher` (`5.97 MiB`, 1024-768-512) | `72` | `100.0%` / `100.0%` | `0.812` `[0.75, 0.86]` | `0.697` `[0.55, 0.80]` | `1.250×` | `0.574` / `0.573` `[0.53, 0.62]` | `14.58°` (`17.64°` / `7.16°`) | `3.3%` (`4.6%`) | `46.4%` / `94.0%` | `6.97` / `85.1` |
+| `v7_stateless_h1` (Matched 500-Iter H-1 Ablation: Nom / Flat DR / Sloped DR) | `72` | `100.0%` / `86.1%` / `83.3%` (`100.0%`/`80.4%`/`78.4%` loco) | `0.780` / `0.840` / `0.781` | `0.678` / `0.717` / `0.584` | `1.20–1.25×` | `0.622` / `0.605` (nom) | `13.94°` / `14.92°` / `15.78°` | `2.0%` (`2.8%`) nom / `5.8%` (`7.8%`) slope | `49.6%` / `95.2%` | `6.77` / `85.2` |
+| `v4_pi_fast` (`521 KiB`, Filtered / Raw) | `72` | `100.0%` / `100.0%` | `0.112` / `0.112` | `0.072` / `0.069` | `0.21×` | `0.000` / `0.147` | `6.83°` (`8.19°` / `3.53°`) | `2.0%` (`2.8%`) | `90.9%` / `99.5%` | `13.4` / `145` |
+| `v5_expressive` (`5.03 MiB`, Filtered / Raw) | `72` | `100.0%` / `100.0%` | `0.063` / `0.067` | `0.021` / `0.023` | `0.23×` | `0.000` / `0.142` | `7.73°` (`9.30°` / `3.91°`) | `0.3%` (`0.4%`) | `92.5%` / `99.4%` | `13.3` / `179` |
+
+#### Standard 72-Rollout `microduck-bench --motion-audit` (`models/universal_duckmotion/v7_pi_fast/v7_honest_motion_audit.json`)
+`3 Seeds × 24 Held-Out Clips`, `1.0°` Total (`±0.5°`) Backlash + `0.15 m/s` Push, 1-Thread CPU Latency:
+
+| Policy | Size / Arch | Survival (`72` rollouts) | Loco Net Disp (`CI95`) | Loco Foot Lift | Swing F1 (Loco / All) | Root Drift / Slip | Overall RMSE (Loco / Expr) | Running-in-Place | Honest Gate | 1-Thread CPU (`C++20` / `Python`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`universal_duckmotion_v7_pi_fast.onnx`** | **`819 KiB` (`330-D -> 15-D`, History-5)** | **`100.0%` (`72/72`)** | **`0.802` `[0.764, 0.836]`** | **`1.413×`** | **`0.622` (`0.657` all)** | **`0.082 m` / `0.023 m/s`** | **`14.52°` (`20.13°` / `8.92°`)** | **`False`** | **`PASS`** | **`11.56 µs` (`86.5 kHz`) / `15.1 µs` (`66.1 kHz`)** |
+| `v7_ablation_stateless_h1.onnx` | `820 KiB` (`330-D`, Matched 500-Iter H-1) | `100.0%` (`72/72`) | `0.789` | `1.415×` | `0.627` (`0.673` all) | `0.095 m` / `0.022 m/s` | `13.90°` (`18.91°` / `8.90°`) | `False` | `PASS` (nom) | — |
+| `universal_duckmotion_v4_pi_fast.onnx` | `521 KiB` (`124-D -> 15-D`, Stateless) | `100.0%` (`72/72`) | `0.111` `[0.082, 0.142]` | `0.228×` | `0.000` (`0.208`) | `0.178 m` / `0.021 m/s` | `6.72°` (`9.47°` / `3.98°`) | `True` | `FAIL` | `23 µs` (`41.1 kHz` Python) |
+| `universal_duckmotion_v5_expressive.onnx` | `5.03 MiB` (`126-D -> 15-D`, Stateless) | `100.0%` (`72/72`) | `0.069` `[0.053, 0.085]` | `0.226×` | `0.000` (`0.208`) | `0.181 m` / `0.020 m/s` | `7.66°` (`10.88°` / `4.44°`) | `True` | `FAIL` | `240 µs` (`4.1 kHz` Python) |
+
+- **What Changed in `v7_pi_fast` (`v7_r16_unified`) & Training Lineage:** Trained across a 4-stage warm-start curriculum (`v7_r5 -> v7_r6 -> v7_r9 -> v7_r16_unified`, `~2,782` cumulative PPO iterations, final `500`-iter stage + `2,500`-step on-policy DAgger distillation warm-started from `v7_r9_full_dr` verbatim from `duckmotion_factory/universal_duckmotion_v7_task.py`). (1) Fixed stance-switch root teleports in `duckmotion_factory/bank_physics_filter.py` via endpoint-pinned zero-phase Gaussian root-trajectory smoothing (applied automatically on load by `UniversalDuckMotionPlayer.start()` for raw `.npz`/`.bvh` clips — bank filtering alone leaves `v4`/`v5` at `0.06–0.11` net disp); (2) paired a 345-D Markov privileged critic (`root_drift_xy`, `feet_dxy`, `ref_dxy`, `foot_air_time`, `feet_in_contact`, `yaw_err_sc`) with explicit 2-D contact targets, 2-tick anticipatory swing clearance, URDF hard-stop + dynamic back-EMF torque guard (`2.2%` overall / `3.6%` loco XL330 env violations, `0.0%` beak stall), and full sim-to-real DR (all-body `±15%` mass, `±11 mm` CoM, `0.45–1.45` foot friction, `0.70–1.30` BAM friction, voltage sag, encoder bias, and `±4°/±3°` sloped-floor forces); (3) **unconfounded History-5 vs. History-1 ablation** (`v7_ablation_stateless_h1.onnx` trained with the identical `500`-iter + `2,500`-step DAgger budget from `v7_r9_full_dr` and exact `0.000000` sensitivity to ticks `t-4..t-1`) cleanly separates the two causal gains: the v7 task/critic/filter/reward design eliminates nominal running-in-place (`H-1` also reaches `100%` nominal survival and `0.627` audit swing F1), while 5-tick proprioception history drives partial-observability robustness under full sim-to-real DR — raising flat-DR locomotion survival **`+17.6%`** (`80.4% -> 98.0%`, `10×` fewer falls) and sloped-DR locomotion survival **`+11.8%`** (`78.4% -> 90.2%`, `>2×` fewer falls); (4) **known kinematic trade-offs:** anticipatory `+6 mm` swing clearance (`1.22×–1.41×` foot lift) trades some locomotion joint tracking fidelity (`17.36°` on 78 clips / `20.13°` on the 24-clip audit, overall `14.52°`), and IMU-only heading without a magnetometer incurs `29.9°` mean (`179.4°` max) yaw drift on rapid spin/turn clips; (5) distilled `819 KiB` `320-224-128` student closely matches the `5.97 MiB` teacher (`100%` survival, `0.568` vs `0.574` H-18mm F1, `0.573` vs `0.573` GRF-18mm F1, `14.72°` vs `14.58°` RMSE).
+- **Historical 85-Clip Tracking Archive (`v3_5k` / `v4_mouth_v1` / `v4_pi_fast`):** `v4_pi_fast` (`521 KiB`) completed `85/85` (`100%`, `5.87°` RMSE) under `0.25 m/s` push; `v3_5k` (`14-DOF` legacy) completed `84/85` (`98.8%`, `4.57°`).
 - **Video-to-Duck (`duckmotion_factory/video_to_duck.py`):** Converts raw `.mp4` human videos -> 3D skeleton + `.bvh` -> 50 Hz BAM M6 rollout zero-shot (`musepose_dance.mp4`: `100%`, `0` falls, `8.27°` RMSE; `karate_kata_solo.mp4`: `100%`, `0` falls).
 - **Prompt-to-Duck (`microduck_brain/prompt_to_duck.py`):** Stitches unseen clips from plain text (`"bow politely, dance salsa, perform spin karate, then sprint forward"`) for `11.88 s` with `0` resets, `0` falls, and `4.07°` RMSE.
 
 ### Pollen Robotics Microduck Arena & Supporting Policies
 - **Official `pollen-robotics/microduck-arena` (5/5 events):** `tug-of-war` (`+144.0 cm` vs `+2.3 cm`), `sock-heist-6m` (`10.105 s` vs `16.982 s`, `-40.5%`), `hill-climb-1m5` (`4.690 s` vs `5.870 s`, `-20.1%`), `sprint-2m` (`4.188 s` vs `4.886 s`, `-14.3%`), `roller-sprint-2m` (`3.037 s` vs `3.132 s`, `-3.0%`).
 - **Actuated-Beak `mouth-v1` Skills:** 6 policies (`65->15`) including `deep_bow_v2_mouth_v1.onnx` (`10.1 mm` beak floor clearance), `roulade_mouth_v1.onnx` (`360°` forward somersault), `ball_kick_left_mouth_v1.onnx`, `spin_mouth_v1.onnx`, and `velocity_mouth_v1.onnx`.
-- **Head-Camera Pixel-Only Soccer (`headcam_soccer_policy_v3.onnx`):** `0/20` falls, `70%` ball contacts, `45%` goals from raw 64×64 RGB pixels + IMU.
+- **Head-Camera Pixel-Only DAgger + ACT Soccer (`headcam_act_soccer_policy_v4.onnx`, `3.44 MiB`, `0.406 ms` / `2,461 Hz`):** Trained across 6 online causal DAgger rounds (`36,686` transitions on `soccer_pitch` at `16:9` `160×90` -> `64×64` RGB + 36-D proprio, strictly disjoint validation seeds `8000+`, `pt_vs_ort_max_diff = 1.1e-6`, fresh `reset_arena()` per episode). On 20 strictly held-out test seeds (`9000..9019`, zero privileged ball pose), achieved **`100%` survival (`20/20`), `100%` ball contact (`20/20`), `0.862 m` mean forward ball travel, `95%` target-zone strikes (`19/20`), `55%` goal line (`11/20`), and `75%` goals (`15/20`)** — beating both pure BC (`0%` survival / `0%` goals at Round 0) and the same-seed privileged expert (`85%` survival, `0.768 m` forward, `50%` goals). Five causal vision ablations prove genuine pixel-driven steering: `blind_zero_rgb` collapses to `0%` survival / `0%` contact / `0%` goals (`+100%` contact / `+75%` goal vision gain), `blind_gray_rgb` collapses to `0%` survival / `0%` goals, `no_ball_in_fov` holds `100%` survival / `0%` contact, and `y = ±0.20 m` lateral ball sweeps produce **`0.320 m` closed-loop lateral steering separation** (`+0.123 m` vs. `-0.197 m`).
 - **Executive v3 SLM (`microduck_executive_v3_q4_k_m.gguf`):** `250/250` (`100.0%`) held-out intent routing accuracy.
 
 ---
@@ -106,13 +128,13 @@ from microduck_brain.universal_duckmotion_player import MotionBankIndex, Univers
 
 repo = "SilentMrE/microduck-universal-duckmotion"
 player = UniversalDuckMotionPlayer(
-    hf_hub_download(repo, "v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx")
+    hf_hub_download(repo, "v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx")
 )
 bank = MotionBankIndex(
-    hf_hub_download(repo, "v3_5k/universal_mocap_5k_held_out.npz")
+    hf_hub_download(repo, "v7_pi_fast/universal_mocap_5k_held_out_v7_filtered.npz")
 )
 
-player.start(bank.get_clip(0))
+player.start(bank.get_clip(0))  # Raw .npz/.bvh clips are also auto-filtered on load!
 done, target_q15, raw_action = player.step(
     gyro=np.zeros(3, dtype=np.float32),
     grav=np.array([0.0, 0.0, -1.0], dtype=np.float32),
@@ -178,7 +200,7 @@ pip install -e ".[research]"
 # Multi-seed controller benchmark (Markdown / LaTeX / JSON, true 8-direction push envelope + DR sweep)
 microduck-bench --seeds 5 --steps 120 --format markdown
 
-# Split Locomotion vs Expressive motion-tracking audit under ±1° backlash and 0.15 m/s push
+# Split Locomotion vs Expressive motion-tracking audit under 1.0 deg total (+/-0.5 deg) backlash and 0.15 m/s push
 microduck-bench --motion-audit --seeds 3 --format markdown
 
 # End-to-end Imitation Learning: collect demos -> export HDF5 & LeRobot v2 Parquet -> train BC -> 50 Hz eval
@@ -216,12 +238,12 @@ microduck-video2duck path/to/dance.mp4 --output-dir runs/video_eval  # requires 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 
-# Verify bit-level Python == MuJoCo == C++20 ONNX parity across calibration + 6 shipped policies
+# Verify bit-level Python == MuJoCo == C++20 ONNX parity across calibration + all 7 shipped policies (incl. v7 330-D)
 ./build/robotd --verify-golden tests/golden_vectors/microduck_golden_vectors.json --require-onnx
 
-# Benchmark 1,000 zero-allocation control steps (prints mean / p50 / p95 / p99 latency in microseconds)
+# Benchmark 1,000 zero-allocation control steps (v7_pi_fast 330-D: mean=11.56 us, p99=12.6 us, 86.5 kHz)
 ./build/robotd --benchmark 1000 \
-  --onnx models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx \
+  --onnx models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx \
   --calib config/hardware_calibration.json
 ```
 
@@ -234,15 +256,15 @@ cmake --build build --parallel
 
 ## Deploying to Physical Microduck (Rockchip RK3566 & Raspberry Pi CM4/CM5)
 
-`systemd/robotd.service` and `systemd/realtime.slice` isolate **Core 3** (highest core on both 4-core Rockchip RK3566 and Raspberry Pi CM4/CM5 boards, cores `0–3`) for `SCHED_FIFO` priority 99 motor control.
+`systemd/robotd.service` and `systemd/realtime.slice` isolate **Core 3** (highest core on both 4-core Rockchip RK3566 and Raspberry Pi CM4/CM5 boards, cores `0–3`) for `SCHED_FIFO` priority 80 motor control.
 
-Package the lightweight runtime, C++20 `robotd` sources, `521 KiB` `v4_pi_fast.onnx`, Dec 2026 `mouth-v1` skill suite, vision detector, and Core 3 real-time systemd configs into a SHA256-verified archive and deploy over SSH:
+Package the lightweight runtime, C++20 `robotd` sources, `819 KiB` `v7_pi_fast.onnx` (with `v4_pi_fast.onnx` fallback), Dec 2026 `mouth-v1` skill suite, vision detector, and Core 3 real-time systemd configs into a SHA256-verified archive and deploy over SSH:
 
 ```bash
 # Factory Pollen Microduck (Rockchip RK3566 + INT8 detector + RKNN converter package)
 python scripts/export_rknn_detector.py --calib-frames 8
 ./scripts/deploy_to_rk3566.sh duck@microduck.local      # Linux / macOS / WSL
-# Windows PowerShell: .\scripts\deploy_to_rk3566.ps1 -TargetHost duck@microduck.local
+# Windows PowerShell: .\scripts\deploy_to_rk3566.ps1 -Target duck@microduck.local
 
 # Custom Raspberry Pi CM4/CM5 carrier build
 python scripts/build_cm4_bundle.py --output output/microduck_cm4_bundle.tar.gz
@@ -297,9 +319,9 @@ microduck-robot-brain/
 │   ├── live_sandbox.py              # Interactive Studio: 4 arenas, Research Lab, 50 Hz exports
 │   ├── world_state.py               # SpatialObjectMemory, Schmitt hysteresis & 3-sector ToF
 │   ├── audio/live_audio_io.py       # Async Whisper ASR, echo mute gate & Kokoro-82M TTS
-│   ├── universal_duckmotion_player.py # Unified 98-D/120-D/124-D/126-D ONNX runtime player
+│   ├── universal_duckmotion_player.py # Unified 98-D/120-D/124-D/126-D/330-D ONNX runtime player
 │   ├── prompt_to_duck.py            # Text-to-choreography clip stitcher
-│   ├── video2duck_cli.py            # Turnkey CLI for .mp4 / .bvh / .npz zero-shot eval
+│   ├── video2duck_cli.py            # CLI for .mp4 / .bvh / .npz zero-shot eval
 │   ├── vision/head_camera.py        # Pure-RGB YOLO11s ONNX detector & MuJoCo camera
 │   ├── dashboard.py                 # Zero-dependency SSE telemetry cockpit
 │   └── sim/                         # Canonical 15-DOF/14-DOF implicit BAM M6 plant (`plant.py`) + MJCF assets

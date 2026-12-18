@@ -1,6 +1,13 @@
 "use strict";
 
 const FILMS = {
+  v4_vs_v7: {
+    title: "Universal DuckMotion v4 vs v7 Real-Physics Comparison",
+    metric: "50 Hz BAM M6 · 1.0 deg Total (+/-0.5 deg) Backlash & 0.15 m/s Push",
+    src: "media/microduck_v4_vs_v7_web.mp4",
+    poster: "media/poster_v4_vs_v7.png",
+    desc: "Head-to-head 50 Hz BAM M6 MuJoCo evaluation from identical starting states: v4 stateless (left) stays pinned near the origin while v7 History-5 330-D (right, 819 KiB) executes real bipedal foot clearance and horizontal travel across held-out locomotion and bow clips.",
+  },
   studio: {
     title: "Interactive Research Studio & Sim-to-Real Lab",
     metric: "4 MuJoCo Arenas · 50 Hz Lab & AI Human",
@@ -32,8 +39,8 @@ const FILMS = {
   arena: {
     title: "Pollen Microduck Arena Benchmarks",
     metric: "5 / 5 Official Events · 0 Falls",
-    src: "media/microduck_arena_grand_slam_web.mp4",
-    poster: "media/poster_arena_grand_slam.png",
+    src: "media/microduck_pollen_arena_web.mp4",
+    poster: "media/poster_pollen_arena.png",
     desc: "Runs across all five official pollen-robotics/microduck-arena events on BAM M6 physics: tug-of-war (+144.0 cm), sock-heist-6m (10.105 s), hill-climb-1m5 (4.690 s), sprint-2m (4.188 s), and roller-sprint-2m (3.037 s).",
   },
 };
@@ -47,13 +54,13 @@ from microduck_brain.universal_duckmotion_player import (
 )
 
 repo = "SilentMrE/microduck-universal-duckmotion"
-onnx_path = hf_hub_download(repo, "v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx")
-bank_path = hf_hub_download(repo, "v3_5k/universal_mocap_5k_held_out.npz")
+onnx_path = hf_hub_download(repo, "v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx")
+bank_path = hf_hub_download(repo, "v7_pi_fast/universal_mocap_5k_held_out_v7_filtered.npz")
 
-player = UniversalDuckMotionPlayer(onnx_path)  # 521 KiB, 124-D -> 15-D, 41 kHz
+player = UniversalDuckMotionPlayer(onnx_path)  # 819 KiB, 330-D -> 15-D, 86.5 kHz C++20 / 66.1 kHz Python
 bank = MotionBankIndex(bank_path)
 
-player.start(bank.get_clip(0))
+player.start(bank.get_clip(0))  # Raw .npz/.bvh clips are also auto-filtered on load!
 done, target_q15, raw_action = player.step(
     gyro=np.zeros(3, dtype=np.float32),
     grav=np.array([0.0, 0.0, -1.0], dtype=np.float32),
@@ -84,8 +91,10 @@ microduck-sandbox --port 8767
 # Run the full local test suite
 python -m pytest -p no:xonsh tests/ -q`,
 
-  cm4: `# Build a SHA256-manifested Raspberry Pi CM4 bundle and deploy over SSH
-# (installs Python runtime, Core 3 RT systemd units, builds & benchmarks C++20 robotd)
+  cm4: `# Factory Pollen RK3566 deployment (Windows PowerShell native OpenSSH):
+.\\scripts\\deploy_to_rk3566.ps1 -Target duck@microduck.local
+# Linux / macOS RK3566 or Raspberry Pi CM4/CM5:
+./scripts/deploy_to_rk3566.sh duck@microduck.local
 ./scripts/deploy_to_cm4.sh duck@microduck.local
 
 # Calibrate 15-DOF joint zero trims and IMU bias on level ground
@@ -93,8 +102,8 @@ microduck-calibrate --live --output config/hardware_calibration.json
 microduck-calibrate --verify config/hardware_calibration.json
 
 # Run hardware pre-flight checks and interactive control on the robot
-python scripts/check_physical_duck.py
-python scripts/run_physical_microduck.py --interactive --dashboard`,
+python3 scripts/check_physical_duck.py --target rk3566
+python3 scripts/run_physical_microduck.py --target rk3566 --interactive --dashboard`,
 };
 
 const state = {
@@ -102,7 +111,9 @@ const state = {
   v3Summary: null,
   v4Summary: null,
   v5Summary: null,
-  mode: "v3_85",
+  v7Summary: null,
+  daggerSummary: null,
+  mode: "v7_audit",
   source: "all",
   sort: "rmse_asc",
   query: "",
@@ -178,57 +189,70 @@ function setupCodeTabs() {
 function renderModelCards() {
   const host = document.getElementById("model-comparison");
   const v3 = state.v3Summary?.bam_eval_held_out_zero_shot;
-  const v4T = state.v4Summary?.teacher_1024_768_512;
   const v4Pi = state.v4Summary?.pi_fast_student_256_256_128;
   const v5 = state.v5Summary?.unseen_amplitude_audit;
+  const v7 = state.v7Summary;
+  const v7L = v7?.locomotion;
+  const v7O = v7?.overall;
+  const dag = state.daggerSummary;
+  const dagCl = dag?.closed_loop_pixel_only_eval;
+
+  const pyUs = v7
+    ? (v7.python_ort_mean_us ?? (v7.python_1thread_ms != null ? v7.python_1thread_ms * 1000 : 15.1))
+    : 15.1;
+  const pyHz = v7 ? (v7.python_ort_hz ?? v7.python_1thread_hz ?? 66076) : 66076;
+  const v7Pb = v7?.panel_benchmark;
+  const cpuDual = v7 && v7.cpp20_mean_us != null
+    ? `${v7.cpp20_mean_us.toFixed(2)} us (${(v7.cpp20_hz / 1000).toFixed(1)} kHz) / ${pyUs.toFixed(1)} us (${(pyHz / 1000).toFixed(1)} kHz)`
+    : "11.56 us (86.5 kHz) / 15.1 us (66.1 kHz)";
 
   const cards = [
     {
-      name: "v4_pi_fast (CM4 Recommended)",
-      size: v4Pi ? `${Math.round(v4Pi.cpu_latency_1thread.onnx_bytes / 1024)} KiB` : "521 KiB",
-      desc: "Distilled 256-256-128 student for Raspberry Pi CM4 with 15-DOF mouth-v1, +/-1 deg backlash, and push DR.",
+      name: "v7_pi_fast (330-D · Recommended)",
+      size: v7 ? `${Math.round(v7.onnx_bytes / 1024)} KiB` : "819 KiB",
+      desc: "5-tick history-conditioned 320-224-128 student trained with a 345-D Markov critic and full all-body mass/CoM/friction/slope DR. Passes the immutable 72-rollout honest audit gate in 50 Hz BAM M6 MuJoCo (physical hardware transfer pending unit delivery).",
       featured: true,
       metrics: [
-        ["Zero-Shot + Push", v4Pi ? `${v4Pi.zero_shot_85_push_0p25mps_backlash.completed}/${v4Pi.zero_shot_85_push_0p25mps_backlash.evaluated} (100%)` : "85/85 (100%)"],
+        ["78-Clip Held-Out (234)", v7Pb ? `${(v7Pb.full_78_overall_surv * 100).toFixed(0)}% surv · ${(v7Pb.full_78_loco_ndr.mean * 100).toFixed(1)}% NDR` : "100% surv · 90.3% NDR"],
+        ["Honest Audit / Swing F1", v7L ? `${v7.honest_gate_passed ? "PASS" : "FAIL"} · ${v7L.mean_swing_phase_f1.toFixed(3)} audit · ${v7Pb.full_78_loco_swH_18mm.mean.toFixed(3)} 78-clip` : "PASS · 0.622 audit · 0.578 78-clip"],
+        ["Full DR Flat / Sloped", v7Pb ? `${(v7Pb.stress_full_dr_flat_overall_surv * 100).toFixed(1)}% / ${(v7Pb.stress_full_dr_sloped_overall_surv * 100).toFixed(1)}%` : "98.6% / 91.7%"],
+        ["C++20 / Python CPU", cpuDual],
+      ],
+    },
+    {
+      name: "DAgger + ACT Soccer v4 (RGB)",
+      size: dag?.export ? `${dag.export.onnx_mib.toFixed(2)} MiB` : "3.44 MiB",
+      desc: "Closed-loop pixel-only 16:9 Eye Cam -> 64x64 RGB + 36-D proprioception Action-Chunking Transformer with 8-step temporal ensembling on the physical Soccer Pitch arena.",
+      featured: false,
+      metrics: [
+        ["Pixel-Only Survival", dagCl ? `${(dagCl.survival_rate * 100).toFixed(0)}% (${dagCl.episodes} seeds)` : "100% (20 seeds)"],
+        ["Contact / Goal Rate", dagCl ? `${(dagCl.ball_contact_rate * 100).toFixed(0)}% / ${(dagCl.goal_rate * 100).toFixed(0)}%` : "100% / 75%"],
+        ["Vision Steer / Blind", dag?.causal_vision_ablations ? `${(dag.causal_vision_ablations.lateral_duck_y_separation_m * 100).toFixed(0)} cm sep · ${(dag.causal_vision_ablations.blind_zero_rgb.goal_rate * 100).toFixed(0)}% blind` : "32 cm sep · 0% blind"],
+        ["1-Thread CPU", "0.41 ms (2,461 Hz)"],
+      ],
+    },
+    {
+      name: "v4_pi_fast (Stateless 124-D)",
+      size: v4Pi ? `${Math.round(v4Pi.cpu_latency_1thread.onnx_bytes / 1024)} KiB` : "521 KiB",
+      desc: "Earlier stateless 256-256-128 student. Low in-place joint RMSE on expressive clips, but exhibits running-in-place (11.1% net disp, 0.000 swing F1) on locomotion.",
+      featured: false,
+      metrics: [
+        ["72-Rollout Net Disp", "11.1% (RIP detected)"],
+        ["Loco Swing F1", "0.000 (0.23x lift)"],
         ["1-Thread CPU", v4Pi ? `${v4Pi.cpu_latency_1thread.p50_ms.toFixed(3)} ms (${Math.round(v4Pi.cpu_latency_1thread.max_hz_single_thread).toLocaleString()} Hz)` : "0.023 ms"],
         ["Clean RMSE", v4Pi ? `${v4Pi.zero_shot_85_clean_backlash.mean_rmse_deg.toFixed(2)} deg` : "5.74 deg"],
-        ["Beak Error", v4Pi ? `${v4Pi.zero_shot_85_clean_backlash.mean_mouth_err_deg.toFixed(2)} deg` : "2.84 deg"],
       ],
     },
     {
-      name: "v4_mouth_v1 Teacher",
-      size: v4T ? `${(v4T.cpu_latency_1thread.onnx_bytes / (1024 * 1024)).toFixed(2)} MiB` : "5.03 MiB",
-      desc: "124-D to 15-D teacher trained on 4,859 clips with +/-1 deg backlash, voltage sag, and push disturbances.",
-      featured: false,
-      metrics: [
-        ["Clean Zero-Shot", v4T ? `${v4T.zero_shot_85_clean_backlash.completed}/${v4T.zero_shot_85_clean_backlash.evaluated} (100%)` : "85/85 (100%)"],
-        ["0.25 m/s Push", v4T ? `${v4T.zero_shot_85_push_0p25mps_backlash.completed}/${v4T.zero_shot_85_push_0p25mps_backlash.evaluated} (98.8%)` : "84/85"],
-        ["Clean RMSE", v4T ? `${v4T.zero_shot_85_clean_backlash.mean_rmse_deg.toFixed(2)} deg` : "5.70 deg"],
-        ["1-Thread CPU", v4T ? `${v4T.cpu_latency_1thread.p50_ms.toFixed(3)} ms` : "0.238 ms"],
-      ],
-    },
-    {
-      name: "v5_expressive (Contact-Aware)",
+      name: "v5_expressive / v3_5k Legacy",
       size: state.v5Summary ? `${(state.v5Summary.onnx_bytes / (1024 * 1024)).toFixed(2)} MiB` : "5.03 MiB",
-      desc: "126-D to 15-D policy adding explicit 2-D foot-contact phase targets for higher swing-foot clearance.",
+      desc: "Legacy stateless 15-DOF expressive (v5, 126-D) and 14-DOF (v3_5k, 120-D) baselines kept for reproducible comparison and 14-DOF hardware compatibility.",
       featured: false,
       metrics: [
-        ["Dynamic Unseen", v5 ? `${v5.completed}/${v5.evaluated} (100%)` : "27/27 (100%)"],
-        ["Beak Error", v5 ? `${v5.mean_mouth_err_deg.toFixed(2)} deg` : "3.12 deg"],
-        ["Peak Unseen Lift", "76 - 118 mm"],
-        ["Obs -> Act", "126-D -> 15-D"],
-      ],
-    },
-    {
-      name: "v3_5k (14-DOF Legacy)",
-      size: state.v3Summary ? `${(state.v3Summary.onnx_bytes / (1024 * 1024)).toFixed(2)} MiB` : "5.01 MiB",
-      desc: "120-D to 14-D dual-horizon policy for standard 14-DOF Microduck hardware without an actuated beak.",
-      featured: false,
-      metrics: [
-        ["Unseen Zero-Shot", v3 ? `${v3.completed}/${v3.evaluated} (${(v3.pass_rate * 100).toFixed(1)}%)` : "84/85 (98.8%)"],
-        ["Mean RMSE", v3 ? `${v3.mean_rmse_deg.toFixed(2)} deg` : "4.57 deg"],
-        ["Bandai-Namco", v3 ? `${v3.by_source.bandai_namco.completed}/${v3.by_source.bandai_namco.evaluated} (${v3.by_source.bandai_namco.mean_rmse_deg} deg)` : "36/36"],
-        ["G1-Moves", v3 ? `${v3.by_source.g1_moves.completed}/${v3.by_source.g1_moves.evaluated} (${v3.by_source.g1_moves.mean_rmse_deg} deg)` : "17/17"],
+        ["v5 72-Rollout Net Disp", "6.9% (RIP detected)"],
+        ["v5 Beak Error", v5 ? `${v5.mean_mouth_err_deg.toFixed(2)} deg` : "3.12 deg"],
+        ["v3 14-DOF Unseen", v3 ? `${v3.completed}/${v3.evaluated} (${(v3.pass_rate * 100).toFixed(1)}%)` : "84/85 (98.8%)"],
+        ["v3 14-DOF RMSE", v3 ? `${v3.mean_rmse_deg.toFixed(2)} deg` : "4.57 deg"],
       ],
     },
   ];
@@ -265,7 +289,22 @@ function formatSourceLabel(src) {
 
 function getFilteredRows() {
   let rows = [];
-  if (state.mode === "v3_85") {
+  if (state.mode === "v7_audit") {
+    const rawClips = state.v7Summary?.per_clip_summary || [];
+    rows = rawClips.map((r) => ({
+      clip_id: r.clip_id,
+      source_set: inferSourceFromClipId(r.clip_id),
+      category: r.motion_class === "locomotion"
+        ? `loco · ndr=${r.net_disp_ratio != null ? `${(Number(r.net_disp_ratio) * 100).toFixed(0)}%` : "n/a"} · swF1=${Number(r.swing_phase_f1).toFixed(2)}`
+        : `expressive · lift=${Number(r.sim_foot_lift_mm).toFixed(1)}mm`,
+      completed: Number(r.survival_rate) >= 1.0,
+      completion: Number(r.survival_rate),
+      rmse_deg: Number(r.joint_rmse_deg),
+      net_disp_ratio: r.net_disp_ratio == null ? null : Number(r.net_disp_ratio),
+      swing_phase_f1: Number(r.swing_phase_f1),
+      motion_class: r.motion_class,
+    }));
+  } else if (state.mode === "v3_85") {
     rows = state.v3Rows.map((r) => ({
       clip_id: r.clip_id,
       source_set: r.source_set,
@@ -320,7 +359,10 @@ function renderChart(rows) {
   const title = document.getElementById("chart-title");
 
   const isV5 = state.mode === "v5_top10";
-  title.textContent = isV5
+  const isV7 = state.mode === "v7_audit";
+  title.textContent = isV7
+    ? "v7_pi_fast Per-Clip Joint Tracking RMSE (degrees) — 3-Seed Mean Across Locomotion & Expressive"
+    : isV5
     ? "Simulated Foot Lift Height (mm) on Top Dynamic Unseen Clips"
     : "Per-Clip Joint Tracking RMSE (degrees) Across Filtered Clips";
 
@@ -378,7 +420,9 @@ function renderChart(rows) {
     const y = Math.max(8, evt.clientY - rect.top - 70);
     tooltip.style.left = `${x}px`;
     tooltip.style.top = `${y}px`;
-    tooltip.innerHTML = isV5
+    tooltip.innerHTML = isV7
+      ? `<strong>${escapeHtml(row.clip_id)}</strong><br/>Class: ${escapeHtml(row.motion_class)} · Surv: ${(row.completion * 100).toFixed(0)}%<br/>Net Disp: ${row.net_disp_ratio != null && Number.isFinite(row.net_disp_ratio) ? `${(row.net_disp_ratio * 100).toFixed(1)}%` : "n/a"} · swF1: ${row.swing_phase_f1.toFixed(2)} · RMSE: ${row.rmse_deg.toFixed(2)} deg`
+      : isV5
       ? `<strong>${escapeHtml(row.clip_id)}</strong><br/>Lift: ${row.sim_foot_mm.toFixed(1)} mm (ref ${row.ref_foot_mm.toFixed(1)} mm)<br/>RMSE: ${row.rmse_deg.toFixed(2)} deg · Beak: ${row.mouth_err_deg.toFixed(2)} deg`
       : `<strong>${escapeHtml(row.clip_id)}</strong><br/>${escapeHtml(formatSourceLabel(row.source_set))} · ${row.completed ? "Completed" : "Partial"}<br/>RMSE: ${row.rmse_deg.toFixed(2)} deg (${(row.completion * 100).toFixed(1)}%)`;
     tooltip.hidden = false;
@@ -471,17 +515,21 @@ function escapeHtml(str) {
 
 async function initBenchmarks() {
   try {
-    const [rowsRes, v3Res, v4Res, v5Res] = await Promise.all([
+    const [rowsRes, v3Res, v4Res, v5Res, v7Res, dagRes] = await Promise.all([
       fetch("data/v3_5k_held_out_rows.json"),
       fetch("data/v3_5k_summary.json"),
       fetch("data/v4_mouth_v1_summary.json"),
       fetch("data/v5_expressive_summary.json"),
+      fetch("data/v7_pi_fast_summary.json"),
+      fetch("data/dagger_act_soccer_v4_summary.json").catch(() => ({ ok: false })),
     ]);
 
     if (rowsRes.ok) state.v3Rows = await rowsRes.json();
     if (v3Res.ok) state.v3Summary = await v3Res.json();
     if (v4Res.ok) state.v4Summary = await v4Res.json();
     if (v5Res.ok) state.v5Summary = await v5Res.json();
+    if (v7Res.ok) state.v7Summary = await v7Res.json();
+    if (dagRes.ok) state.daggerSummary = await dagRes.json();
   } catch (err) {
     console.error("Failed loading benchmark JSON:", err);
   }

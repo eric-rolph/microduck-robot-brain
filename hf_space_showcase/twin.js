@@ -6,12 +6,12 @@
  *    neck_pitch, head_pitch, head_yaw, head_roll, mouth + body heading duckYaw), with Canvas 2D fallback
  * - Two honest drive modes:
  *     1. "Kinematic Replay (Held-Out Bank Trajectory)" — instant 25 Hz held-out trajectory playback
- *     2. "Live WASM ONNX (v4_pi_fast · 521 KiB)" — genuine in-browser onnxruntime-web WASM inference
- *        packing the exact 124-D observation vector into universal_duckmotion_v4_pi_fast.onnx
+ *     2. "Live WASM ONNX (v7_pi_fast · 819 KiB)" — client-side onnxruntime-web WASM inference
+ *        packing the exact 330-D 5-tick history observation vector into universal_duckmotion_v7_pi_fast.onnx
  * - Exact Pollen mouth-v1 XL330 URDF hard-stop clamps (head_roll +/-0.436 rad, neck_pitch [-1.05, +1.04] rad)
  * - 16-25 deg balance-attenuation/cutoff safety guard on emotion offsets when IMU drift is uncalibrated
  * - Distinct stylized 3D world props + client-side Wavefront .obj parser (per-o/g AABB + 0.34 m spawn-bubble protection)
- * - Square 8-connected A* occupancy map with seamless post-arrival anchoring (zero clip teleport)
+ * - Square 8-connected A* occupancy map with continuous post-arrival anchoring (zero clip teleport)
  * - DOM-safe HUD labeling (zero innerHTML interpolation)
  */
 (function () {
@@ -83,6 +83,8 @@
       qd15: new Float32Array(15),
       lastAction: new Float32Array(15),
       prevBacklashPos: new Float32Array(15),
+      proprioHist: new Float32Array(5 * 51),
+      histPrimed: false,
       initializedClip: "",
     },
   };
@@ -245,13 +247,22 @@
     return out;
   }
 
-  function sampleClipFieldAtTime(clip, fieldName, timeS) {
+  function sampleClipFieldAtTime(clip, fieldName, timeS, clampEnd = false) {
     const arr = clip?.[fieldName];
     if (!arr || !arr.length) return null;
     const fps = clip.fps || 25;
     const total = arr.length;
     const dur = total / fps;
-    let wrapped = timeS % dur;
+    let tSample = timeS;
+    if (clampEnd) {
+      tSample = Math.max(0.0, Math.min(dur - 1.0 / fps, timeS));
+      const fFloat = tSample * fps;
+      const i0 = Math.min(total - 1, Math.floor(fFloat));
+      const i1 = Math.min(total - 1, i0 + 1);
+      const frac = fFloat - i0;
+      return lerpArr(arr[i0], arr[i1], frac);
+    }
+    let wrapped = tSample % dur;
     if (wrapped < 0) wrapped += dur;
     const fFloat = wrapped * fps;
     const i0 = Math.floor(fFloat) % total;
@@ -296,7 +307,7 @@
     return q15;
   }
 
-  // --- Live In-Browser onnxruntime-web WASM Policy Engine (124-D -> 15-D) ---
+  // --- Live In-Browser onnxruntime-web WASM Policy Engine (330-D History-5 -> 15-D) ---
   function loadExternalScript(src) {
     return new Promise((resolve, reject) => {
       const existing = document.querySelector(`script[src="${src}"]`);
@@ -330,6 +341,8 @@
     ox.qd15.fill(0);
     ox.lastAction.fill(0);
     ox.prevBacklashPos.set(ox.q15);
+    ox.proprioHist.fill(0);
+    ox.histPrimed = false;
     ox.accumS = 0.0;
     ox.initializedClip = state.activeClip;
   }
@@ -348,7 +361,8 @@
       window.ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
       window.ort.env.wasm.numThreads = 1;
       window.ort.env.wasm.proxy = false;
-      const modelUrl = state.data?.onnx_meta?.model_url || "data/universal_duckmotion_v4_pi_fast.onnx";
+      const modelUrl = state.data?.onnx_meta?.model_url || "data/universal_duckmotion_v7_pi_fast.onnx";
+      const sizeKib = Math.round(state.data?.onnx_meta?.size_kib || 819);
       const session = await window.ort.InferenceSession.create(modelUrl, {
         executionProviders: ["wasm"],
         graphOptimizationLevel: "all",
@@ -358,13 +372,14 @@
       ox.outName = session.outputNames[0] || "actions";
       ox.ready = true;
       resetOnnxStateForClip();
-      if (onnxModeBtn) onnxModeBtn.textContent = "Live WASM ONNX (521 KiB)";
+      if (onnxModeBtn) onnxModeBtn.textContent = `Live WASM ONNX (v7 · ${sizeKib} KiB)`;
       return true;
     } catch (err) {
       ox.error = err?.message || String(err);
       ox.ready = false;
       state.driveMode = "kinematic";
-      if (onnxModeBtn) onnxModeBtn.textContent = "Live WASM ONNX (521 KiB)";
+      const sizeKib = Math.round(state.data?.onnx_meta?.size_kib || 819);
+      if (onnxModeBtn) onnxModeBtn.textContent = `Live WASM ONNX (v7 · ${sizeKib} KiB)`;
       document.querySelectorAll("#mode-group button").forEach((el) => el.classList.toggle("is-active", el.dataset.mode === "kinematic"));
       return false;
     } finally {
@@ -381,67 +396,89 @@
 
     ox.runningStep = true;
     try {
-      const obs = new Float32Array(124);
+      const obsDim = meta.obs_dim || 330;
+      const historyLen = meta.history_len || (obsDim === 330 ? 5 : 1);
+      const hasContact = Boolean(meta.has_contact_target) || obsDim === 330;
+      const obs = new Float32Array(obsDim);
       const defPose = meta.default_pose_15;
       const lookSteps = meta.lookahead_steps || [1, 4, 10, 20];
       const farStep = meta.far_horizon_step || 10;
       const actionScale = meta.action_scale || 1.0;
 
-      // 0..2: gyro (synthetic yaw/tilt rate), 3..5: gravity in trunk frame (perturbed by uncalibrated IMU bias!)
+      // Build 51-D current proprio tick: gyro(3) + grav(3) + q_rel(15) + qd(15) + last_action(15)
+      const proprio51 = new Float32Array(51);
       const gravRefNow = sampleClipFieldAtTime(clip, "grav_ref", timeS) || [0, 0, -1];
       const effBiasRad = state.applyCalib ? 0.0 : (state.imuBiasDeg * Math.PI) / 180.0;
       const cb = Math.cos(effBiasRad), sb = Math.sin(effBiasRad);
       // Apply R_y(effBiasRad) to trunk gravity so uncalibrated IMU bias visibly challenges the neural policy
-      const gx = cb * gravRefNow[0] + sb * gravRefNow[2];
-      const gy = gravRefNow[1];
-      const gz = -sb * gravRefNow[0] + cb * gravRefNow[2];
-      obs[0] = 0.0;
-      obs[1] = effBiasRad * 0.15;
-      obs[2] = 0.0;
-      obs[3] = gx;
-      obs[4] = gy;
-      obs[5] = gz;
-
-      // 6..20: q_rel (15), 21..35: qd (15), 36..50: last_action (15)
+      proprio51[0] = 0.0;
+      proprio51[1] = effBiasRad * 0.15;
+      proprio51[2] = 0.0;
+      proprio51[3] = cb * gravRefNow[0] + sb * gravRefNow[2];
+      proprio51[4] = gravRefNow[1];
+      proprio51[5] = -sb * gravRefNow[0] + cb * gravRefNow[2];
       for (let i = 0; i < 15; i++) {
-        obs[6 + i] = ox.q15[i] - defPose[i];
-        obs[21 + i] = ox.qd15[i];
-        obs[36 + i] = ox.lastAction[i];
+        proprio51[6 + i] = ox.q15[i] - defPose[i];
+        proprio51[21 + i] = ox.qd15[i];
+        proprio51[36 + i] = ox.lastAction[i];
       }
 
-      // 51..106: 4x14 lookahead deltas at +1, +4, +10, +20 (50 Hz ticks -> *0.02s)
+      let ptr = 0;
+      if (historyLen > 1) {
+        if (!ox.histPrimed) {
+          for (let h = 0; h < historyLen; h++) ox.proprioHist.set(proprio51, h * 51);
+          ox.histPrimed = true;
+        } else {
+          ox.proprioHist.copyWithin(0, 51, historyLen * 51);
+          ox.proprioHist.set(proprio51, (historyLen - 1) * 51);
+        }
+        obs.set(ox.proprioHist.subarray(0, historyLen * 51), 0);
+        ptr = historyLen * 51;
+      } else {
+        obs.set(proprio51, 0);
+        ptr = 51;
+      }
+
+      // 4x14 lookahead deltas at +1, +4, +10, +20 (50 Hz ticks -> *0.02s, end-clamped to match UniversalDuckMotionPlayer!)
+      const clipDur = (clip.q14.length || 1) / (clip.fps || 25);
+      let localTimeS = timeS % clipDur;
+      if (localTimeS < 0) localTimeS += clipDur;
       const qCurr14 = new Float32Array(14);
       for (let i = 0; i < 9; i++) qCurr14[i] = ox.q15[i];
       for (let i = 0; i < 5; i++) qCurr14[9 + i] = ox.q15[10 + i];
-      let ptr = 51;
       for (let h = 0; h < 4; h++) {
         const dh = lookSteps[h] || 1;
-        const ref14 = sampleClipFieldAtTime(clip, "q14", timeS + dh * 0.02) || clip.q14[0];
+        const ref14 = sampleClipFieldAtTime(clip, "q14", localTimeS + dh * 0.02, true) || clip.q14[0];
         for (let j = 0; j < 14; j++) obs[ptr++] = ref14[j] - qCurr14[j];
       }
 
-      // 107: mouth delta target (incorporates active audio-synced emotion beak opening!)
+      // mouth delta target (incorporates active audio-synced emotion beak opening!)
       const { offsets5 } = getEmotionOverlayAndSafety();
       const mouthTarget = Math.max(0.0, Math.min(0.44, 0.05 + offsets5[4]));
-      obs[107] = mouthTarget - ox.q15[9];
+      obs[ptr++] = mouthTarget - ox.q15[9];
 
-      // 108..123: dual-horizon grav_ref(6) + root_vel_local(6) + foot_z_ref(4)
-      const g1 = sampleClipFieldAtTime(clip, "grav_ref", timeS + 0.02) || [0, 0, -1];
-      const gf = sampleClipFieldAtTime(clip, "grav_ref", timeS + farStep * 0.02) || [0, 0, -1];
-      const v1 = sampleClipFieldAtTime(clip, "rvel", timeS + 0.02) || [0, 0, 0];
-      const vf = sampleClipFieldAtTime(clip, "rvel", timeS + farStep * 0.02) || [0, 0, 0];
-      const f1 = sampleClipFieldAtTime(clip, "foot_z", timeS + 0.02) || [0.003, 0.003];
-      const ff = sampleClipFieldAtTime(clip, "foot_z", timeS + farStep * 0.02) || [0.003, 0.003];
-      obs[108] = g1[0]; obs[109] = g1[1]; obs[110] = g1[2];
-      obs[111] = gf[0]; obs[112] = gf[1]; obs[113] = gf[2];
-      obs[114] = v1[0]; obs[115] = v1[1]; obs[116] = v1[2];
-      obs[117] = vf[0]; obs[118] = vf[1]; obs[119] = vf[2];
-      obs[120] = f1[0]; obs[121] = f1[1];
-      obs[122] = ff[0]; obs[123] = ff[1];
+      // dual-horizon grav_ref(6) + root_vel_local(6) + foot_z_ref(4) [+ contact_ref(2)]
+      const g1 = sampleClipFieldAtTime(clip, "grav_ref", localTimeS + 0.02, true) || [0, 0, -1];
+      const gf = sampleClipFieldAtTime(clip, "grav_ref", localTimeS + farStep * 0.02, true) || [0, 0, -1];
+      const v1 = sampleClipFieldAtTime(clip, "rvel", localTimeS + 0.02, true) || [0, 0, 0];
+      const vf = sampleClipFieldAtTime(clip, "rvel", localTimeS + farStep * 0.02, true) || [0, 0, 0];
+      const f1 = sampleClipFieldAtTime(clip, "foot_z", localTimeS + 0.02, true) || [0.003, 0.003];
+      const ff = sampleClipFieldAtTime(clip, "foot_z", localTimeS + farStep * 0.02, true) || [0.003, 0.003];
+      obs[ptr++] = g1[0]; obs[ptr++] = g1[1]; obs[ptr++] = g1[2];
+      obs[ptr++] = gf[0]; obs[ptr++] = gf[1]; obs[ptr++] = gf[2];
+      obs[ptr++] = v1[0]; obs[ptr++] = v1[1]; obs[ptr++] = v1[2];
+      obs[ptr++] = vf[0]; obs[ptr++] = vf[1]; obs[ptr++] = vf[2];
+      obs[ptr++] = f1[0]; obs[ptr++] = f1[1];
+      obs[ptr++] = ff[0]; obs[ptr++] = ff[1];
+      if (hasContact) {
+        const c1 = sampleClipFieldAtTime(clip, "contact_ref", localTimeS + 0.02, true) || [f1[0] < 0.018 ? 1.0 : 0.0, f1[1] < 0.018 ? 1.0 : 0.0];
+        obs[ptr++] = c1[0] >= 0.5 ? 1.0 : 0.0;
+        obs[ptr++] = c1[1] >= 0.5 ? 1.0 : 0.0;
+      }
 
-      // Execute genuine client-side WASM neural policy forward pass!
+      // Execute client-side WASM neural policy forward pass
       const t0 = performance.now();
-      const tensor = new window.ort.Tensor("float32", obs, [1, 124]);
+      const tensor = new window.ort.Tensor("float32", obs, [1, obsDim]);
       const feeds = { [ox.inName]: tensor };
       const results = await ox.session.run(feeds);
       const t1 = performance.now();
@@ -450,14 +487,14 @@
 
       const act = results[ox.outName].data;
       const halfBlRad = (state.backlashDeg * Math.PI) / 360.0;
-      const refNow14 = sampleClipFieldAtTime(clip, "q14", timeS) || clip.q14[0];
-      let sqErr = 0.0;
+      const refNow14 = sampleClipFieldAtTime(clip, "q14", localTimeS, true) || clip.q14[0];
+      const nextCand = new Float32Array(15);
       for (let i = 0; i < 15; i++) {
         const a = Math.max(-2.5, Math.min(2.5, act[i]));
         ox.lastAction[i] = a;
         const tgt = defPose[i] + actionScale * a;
-        // First-order XL330 servo dynamics + real gear backlash deadband hysteresis
-        const nextIdeal = ox.q15[i] + 0.42 * (tgt - ox.q15[i]);
+        // Compliance-matched XL330 kinematic surrogate (alpha=0.15 reflects gravity-loaded leg PD compliance!)
+        const nextIdeal = ox.q15[i] + 0.15 * (tgt - ox.q15[i]);
         let nextQ = nextIdeal;
         if (halfBlRad > 1e-4) {
           const prev = ox.prevBacklashPos[i];
@@ -465,11 +502,16 @@
           else if (nextIdeal - prev < -halfBlRad) nextQ = nextIdeal + halfBlRad;
           else nextQ = prev;
         }
-        ox.prevBacklashPos[i] = nextQ;
-        ox.qd15[i] = Math.max(-10.0, Math.min(10.0, (nextQ - ox.q15[i]) / 0.02));
-        ox.q15[i] = nextQ;
+        nextCand[i] = nextQ;
       }
-      clampUrdfHeadAndJoints(ox.q15);
+      // Clamp URDF hard stops BEFORE computing qd15 & updating backlash memory (zero clamp-induced velocity spikes!)
+      clampUrdfHeadAndJoints(nextCand);
+      let sqErr = 0.0;
+      for (let i = 0; i < 15; i++) {
+        ox.qd15[i] = Math.max(-10.0, Math.min(10.0, (nextCand[i] - ox.q15[i]) / 0.02));
+        ox.prevBacklashPos[i] = nextCand[i];
+        ox.q15[i] = nextCand[i];
+      }
       for (let j = 0; j < 9; j++) { const d = ox.q15[j] - refNow14[j]; sqErr += d * d; }
       for (let j = 0; j < 5; j++) { const d = ox.q15[10 + j] - refNow14[9 + j]; sqErr += d * d; }
       ox.trackRmseDeg = Math.sqrt(sqErr / 14.0) * 57.2958;
@@ -944,10 +986,12 @@
     const clipName = getActiveClip()?.clip_id || state.activeClip;
     const cadLabel = state.rendererKind === "webgl" ? "15-DOF CAD (WebGL)" : "15-DOF Fallback (2D)";
     if (state.driveMode === "onnx" && state.onnx.ready) {
-      hudModeVal.textContent = `Live WASM ONNX (v4_pi_fast · ${state.onnx.lastInferMs.toFixed(2)} ms)`;
+      const dimTag = (state.data?.onnx_meta?.obs_dim || 330) === 330 ? "v7_pi_fast 330-D" : "v4_pi_fast 124-D";
+      hudModeVal.textContent = `Live WASM ONNX (${dimTag} · ${state.onnx.lastInferMs.toFixed(2)} ms)`;
       hudModeTail.textContent = ` · Track RMSE ${state.onnx.trackRmseDeg.toFixed(1)}° · ${cadLabel}`;
     } else if (state.driveMode === "onnx" && state.onnx.loading) {
-      hudModeVal.textContent = "Loading onnxruntime-web WASM (521 KiB)...";
+      const sizeKib = Math.round(state.data?.onnx_meta?.size_kib || 819);
+      hudModeVal.textContent = `Loading onnxruntime-web WASM (${sizeKib} KiB)...`;
       hudModeTail.textContent = ` · ${cadLabel}`;
     } else {
       hudModeVal.textContent = "Kinematic Replay (Held-Out Bank Trajectory)";
@@ -959,7 +1003,7 @@
       : (emoSafetyScale < 1.0 ? ` [ATTEN ${(emoSafetyScale * 100).toFixed(0)}%]` : "");
     hudL2Text.textContent = `World: ${state.activeWorldLabel} · Clip: ${clipName} · Emotion: ${state.activeEmotion || "idle"}`;
     hudL2Warn.textContent = arrestTag + (state.onnx.error ? ` [WASM ERR: ${state.onnx.error}]` : "");
-    hudL3.textContent = `Backlash: ±${state.backlashDeg.toFixed(1)}° · IMU Drift: ${residualTiltDeg.toFixed(1)}° (${state.applyCalib ? "calibrated" : "uncalibrated"})`;
+    hudL3.textContent = `Backlash: ${state.backlashDeg.toFixed(1)}° total (±${(state.backlashDeg * 0.5).toFixed(1)}°) · IMU Drift: ${residualTiltDeg.toFixed(1)}° (${state.applyCalib ? "calibrated" : "uncalibrated"})`;
     hudL4.textContent = `Beak: ${(q15[9] * 57.3).toFixed(1)}° · Heading: ${(posOut.hdg * 57.3).toFixed(0)}° · Pos: (${posOut.bx.toFixed(2)}, ${posOut.by.toFixed(2)}) m`;
   }
 

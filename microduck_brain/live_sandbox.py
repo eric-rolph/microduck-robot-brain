@@ -49,6 +49,7 @@ from .universal_duckmotion_player import (
     DEFAULT_UNIVERSAL_V4_ONNX,
     DEFAULT_UNIVERSAL_V4_PI_ONNX,
     DEFAULT_UNIVERSAL_V5_ONNX,
+    DEFAULT_UNIVERSAL_V7_PI_ONNX,
     MotionBankIndex,
     MotionClipTrajectory,
     UniversalDuckMotionPlayer,
@@ -70,6 +71,7 @@ TRAIN_BANK_PATH = ROOT / "data" / "universal_duckmotion" / "universal_mocap_trai
 MAX_STUDIO_CTRL_SLEW_RAD = 0.24  # ~13.7 deg/tick smooth hardware-safe slew cap
 
 STUDIO_POLICIES: dict[str, tuple[str, Path]] = {
+    "v7_pi_fast": ("v7_pi_fast (819 KiB · 330-D History-5)", DEFAULT_UNIVERSAL_V7_PI_ONNX),
     "v4_pi_fast": ("v4_pi_fast (521 KiB · 41 kHz)", DEFAULT_UNIVERSAL_V4_PI_ONNX),
     "v5_expressive": ("v5_expressive (126-D · Contact-Aware)", DEFAULT_UNIVERSAL_V5_ONNX),
     "v4_mouth_v1": ("v4_mouth_v1 (124-D · Teacher)", DEFAULT_UNIVERSAL_V4_ONNX),
@@ -622,9 +624,9 @@ def build_sandbox_mujoco_model(env_key: str = "workshop") -> mujoco.MjModel:
     b_geom.name = "red_ball_geom"
     b_geom.type = mujoco.mjtGeom.mjGEOM_SPHERE
     b_geom.size = [BALL_RADIUS_M, 0.0, 0.0]
-    b_geom.mass = 0.022
+    b_geom.mass = 0.042
     b_geom.rgba = [0.88, 0.14, 0.12, 1.0]
-    b_geom.friction = [0.45, 0.002, 0.0001]
+    b_geom.friction = [0.25, 0.0003, 0.00002]
 
     for bname, bpos, brgba in _tower_layout_for_env(env_key):
         tb = spec.worldbody.add_body()
@@ -637,9 +639,9 @@ def build_sandbox_mujoco_model(env_key: str = "workshop") -> mujoco.MjModel:
         tg.name = f"{bname}_geom"
         tg.type = mujoco.mjtGeom.mjGEOM_BOX
         tg.size = list(BLOCK_HALF)
-        tg.mass = 0.018
+        tg.mass = 0.005
         tg.rgba = list(brgba)
-        tg.friction = [0.82, 0.02, 0.005]
+        tg.friction = [0.22, 0.002, 0.0005]
 
     _add_human_mocap_avatar(spec)
 
@@ -2046,6 +2048,7 @@ class LiveMicroduckSandbox:
             self.data.ctrl[:15] = applied_hw_ctrl
             for _ in range(4):
                 mujoco.mj_step(self.model, self.data)
+            mujoco.mj_kinematics(self.model, self.data)
 
             # Optional UI-only upright recovery assist (strictly OFF by default for scientific honesty!)
             rot_chk = self.data.xmat[self._trunk_bid].reshape(3, 3)

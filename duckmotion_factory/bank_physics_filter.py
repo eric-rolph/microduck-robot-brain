@@ -201,9 +201,30 @@ def filter_and_process_clip(
     qvel_fd = np.gradient(qpos_c[:, 7:21], DT_CTRL, axis=0).astype(np.float32)
     qvel_c = np.clip(qvel_fd, -MAX_XL330_QVEL_RAD_S, MAX_XL330_QVEL_RAD_S)
 
-    # 3. Froude-bounded root linear velocity & displacement scaling (consistent across BOTH rvel AND qpos XY!)
+    # 3. Eliminate kinematic stance-switch root teleports (where raw BVH retargeting held root frozen
+    #    during single-support swing and teleported 5-6 cm in 4 ticks during double stance!) via zero-phase
+    #    Gaussian smoothing of planar XY (endpoint-pinned so exact clip net displacement is preserved!),
+    #    then apply Froude-bounded velocity/displacement scaling consistently to BOTH qpos XY and root_vel_local!
+    raw_xy = qpos_c[:, :2].astype(np.float64).copy()
+    if n >= 15:
+        from scipy.ndimage import gaussian_filter1d
+
+        sm_xy = gaussian_filter1d(raw_xy, sigma=8.0, axis=0, mode="nearest")
+        # Pin exact start and end planar positions via linear ramp correction so net_disp is 100% preserved!
+        t_lin = np.linspace(0.0, 1.0, n, dtype=np.float64)[:, None]
+        d_start = raw_xy[0:1] - sm_xy[0:1]
+        d_end = raw_xy[-1:] - sm_xy[-1:]
+        raw_xy = sm_xy + (1.0 - t_lin) * d_start + t_lin * d_end
+
+        # Recompute smooth, physically realizable body-frame linear velocity from smoothed world XY
+        dxy_w = np.gradient(raw_xy, DT_CTRL, axis=0)
+        qw, qx, qy, qz = qpos_c[:, 3], qpos_c[:, 4], qpos_c[:, 5], qpos_c[:, 6]
+        yaw = np.arctan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)).astype(np.float64)
+        cy, sy = np.cos(yaw), np.sin(yaw)
+        rvel_c[:, 0] = (cy * dxy_w[:, 0] + sy * dxy_w[:, 1]).astype(np.float32)
+        rvel_c[:, 1] = (-sy * dxy_w[:, 0] + cy * dxy_w[:, 1]).astype(np.float32)
+
     raw_lin_spd = np.linalg.norm(rvel_c[:, :2], axis=1)
-    raw_xy = qpos_c[:, :2].copy()
     raw_dxy = np.diff(raw_xy, axis=0)
     xy_spd = np.linalg.norm(raw_dxy, axis=1) / DT_CTRL
     p95_lin_spd = max(float(np.percentile(raw_lin_spd, 95)), float(np.percentile(xy_spd, 95)))
@@ -222,6 +243,7 @@ def filter_and_process_clip(
     scaled_dxy = raw_dxy * vel_scale
     step_spd = np.linalg.norm(scaled_dxy, axis=1, keepdims=True) / DT_CTRL
     step_cap = np.where(step_spd > max_xy_norm, max_xy_norm / np.maximum(step_spd, 1e-6), 1.0)
+    qpos_c[0, :2] = raw_xy[0].astype(np.float32)
     qpos_c[1:, :2] = (raw_xy[0:1] + np.cumsum(scaled_dxy * step_cap, axis=0)).astype(np.float32)
     scaled_travel = float(np.sum(np.linalg.norm(np.diff(qpos_c[:, :2], axis=0), axis=1)))
 

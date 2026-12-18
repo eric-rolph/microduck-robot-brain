@@ -44,12 +44,12 @@ On Windows PowerShell (native OpenSSH, no WSL needed):
 Verify the deployment output shows:
 - [ ] `PASS golden calibration parity` (`max_err < 1e-4`)
 - [ ] `PASS golden MuJoCo E2E parity (ort_chained=1)`
-- [ ] `PASS golden ONNX parity (6 policies, 18 vectors)`
+- [ ] `PASS golden ONNX parity (7 policies, 21 vectors)`
 - [ ] `check_physical_duck.py --target rk3566 --no-actuate` passes battery, safety, and ToF checks.
 
 ## Phase 2: Level-Ground IMU & Zero-Pose Calibration
 
-Place Microduck completely still on a level surface (do not bump the table during sampling):
+Place Microduck completely still on a level surface (do not bump the table during sampling; `microduck-calibrate --live` automatically sends `robot.enable(False)` to disable active RL tilt compensation before sampling static IMU bias):
 
 ```bash
 ssh duck@microduck.local "cd /home/duck/microduck-robot-brain && microduck-calibrate --live --output config/hardware_calibration.json && microduck-calibrate --verify config/hardware_calibration.json"

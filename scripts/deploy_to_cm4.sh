@@ -55,16 +55,27 @@ fi
 
 cmake -S . -B build "${CMAKE_ARGS[@]}"
 cmake --build build --parallel "$(nproc)"
+sudo cmake --install build
 
+ORT_SO="$(python3 -c 'import onnxruntime, pathlib; c=sorted(p for p in (pathlib.Path(onnxruntime.__file__).parent / "capi").glob("libonnxruntime.so*") if "_providers_" not in p.name); print(c[0] if c else "")' 2>/dev/null || true)"
+GOLDEN_ARGS=(--verify-golden tests/golden_vectors/microduck_golden_vectors.json --require-onnx)
 BENCH_ARGS=(--benchmark 1000)
-POLICY_ONNX="models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx"
+POLICY_ONNX="models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx"
+if [ ! -f "${POLICY_ONNX}" ]; then
+  POLICY_ONNX="models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx"
+fi
 if [ -f "${POLICY_ONNX}" ]; then
   BENCH_ARGS+=(--onnx "${POLICY_ONNX}")
+fi
+if [ -n "${ORT_SO}" ]; then
+  GOLDEN_ARGS+=(--ort-lib "${ORT_SO}")
+  BENCH_ARGS+=(--ort-lib "${ORT_SO}")
 fi
 if [ -f "config/hardware_calibration.json" ]; then
   BENCH_ARGS+=(--calib "config/hardware_calibration.json")
 fi
 
+./build/robotd "${GOLDEN_ARGS[@]}"
 ./build/robotd "${BENCH_ARGS[@]}"
 EOF
 

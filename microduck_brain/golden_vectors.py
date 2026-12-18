@@ -1,10 +1,10 @@
 """Cross-runtime golden-vector generator & verifier (Python ONNX == C++20 robotd == MuJoCo).
 
 Verifies bit-level parity across all three runtime layers:
-  1. IMU calibration math (`apply_to_gravity`, `apply_to_gyro`, `tilt_deg`)
-  2. Real MuJoCo `MicroduckPlant` end-to-end step parity (`quat_wxyz -> grav -> calib ->
-     assemble_velocity_obs_65 -> ONNX velocity_mouth_v1 -> calibrated target_qpos_15`)
-  3. All 6 shipped ONNX policies (SHA256-fingerprinted `obs -> action` golden vectors)
+  1. IMU calibration math (`apply_to_gravity`, `apply_to_gyro`, `tilt_deg` with unit-norm normalization)
+  2. Real MuJoCo `MicroduckPlant` end-to-end step parity (65-D `velocity_mouth_v1` with `mouth_cmd` AND
+     multi-tick 330-D `UniversalDuckMotionPlayer` / `ProprioHistory5` with hardware slew-clamped `last_act`)
+  3. All 7 shipped ONNX policies (SHA256-fingerprinted `obs -> action` golden vectors)
      independently executed by Python ONNX Runtime AND native C++20 `robotd --verify-golden --require-onnx`.
 """
 
@@ -26,6 +26,7 @@ from microduck_brain.sim.plant import DEFAULT_Q_MOUTH_V1, MicroduckPlant
 ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULT_GOLDEN_POLICIES: tuple[tuple[str, str], ...] = (
+    ("universal_duckmotion_v7_pi_fast", "models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx"),
     ("universal_duckmotion_v4_pi_fast", "models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx"),
     ("velocity_mouth_v1", "models/official_pollen_v2026_12/velocity_mouth_v1.onnx"),
     ("roulade_mouth_v1", "models/official_pollen_v2026_12/roulade_mouth_v1.onnx"),
@@ -58,6 +59,7 @@ def assemble_velocity_obs_65_py(
     last_action: np.ndarray,
     cmd_vel: np.ndarray,
     calib: HardwareCalibration,
+    mouth_cmd: float = 0.0,
 ) -> np.ndarray:
     """Matches C++20 `microduck::assemble_velocity_obs_65` bit-for-bit."""
     obs = np.zeros(65, dtype=np.float32)
@@ -68,13 +70,27 @@ def assemble_velocity_obs_65_py(
     obs[21:36] = np.asarray(qvel, dtype=np.float32)
     obs[36:51] = np.asarray(last_action, dtype=np.float32)
     obs[51:54] = np.asarray(cmd_vel, dtype=np.float32)
+    obs[64] = float(mouth_cmd)
     return obs
+
+
+def compute_tilt_deg_from_grav_py(grav: np.ndarray) -> float:
+    """Matches C++20 `microduck::compute_tilt_deg_from_grav` (normalizes ||grav||, fails safe to 180 deg)."""
+    g = np.asarray(grav, dtype=np.float64).reshape(3)
+    if not np.all(np.isfinite(g)):
+        return 180.0
+    norm = float(np.linalg.norm(g))
+    if not math.isfinite(norm) or norm < 1e-4:
+        return 180.0
+    gz_unit = max(-1.0, min(1.0, float(-g[2] / norm)))
+    return math.degrees(math.acos(gz_unit))
 
 
 def _build_calibration_golden_cases() -> list[dict[str, Any]]:
     cases = [
         {"roll_bias_rad": 0.05, "pitch_bias_rad": -0.08, "gyro_bias": [0.012, -0.025, 0.008], "grav_in": [0.10, -0.06, -0.993], "gyro_in": [0.35, -0.20, 0.15]},
         {"roll_bias_rad": -0.12, "pitch_bias_rad": 0.09, "gyro_bias": [-0.03, 0.015, -0.01], "grav_in": [-0.15, 0.12, -0.981], "gyro_in": [-0.50, 0.42, -0.25]},
+        {"roll_bias_rad": 0.0, "pitch_bias_rad": 0.0, "gyro_bias": [0.0, 0.0, 0.0], "grav_in": [0.60, 0.0, -1.05], "gyro_in": [0.0, 0.0, 0.0]},
         {"roll_bias_rad": 0.0, "pitch_bias_rad": 0.0, "gyro_bias": [0.0, 0.0, 0.0], "grav_in": [0.0, 0.0, -1.0], "gyro_in": [0.0, 0.0, 0.0]},
     ]
     out: list[dict[str, Any]] = []
@@ -86,8 +102,7 @@ def _build_calibration_golden_cases() -> list[dict[str, Any]]:
         )
         g_out = cal.apply_to_gravity(np.asarray(c["grav_in"], dtype=np.float64))
         w_out = cal.apply_to_gyro(np.asarray(c["gyro_in"], dtype=np.float64))
-        gz = max(-1.0, min(1.0, float(-g_out[2])))
-        tilt_deg = math.degrees(math.acos(gz))
+        tilt_deg = compute_tilt_deg_from_grav_py(g_out)
         out.append({
             **c,
             "grav_expected": [round(float(v), 7) for v in g_out],
@@ -119,16 +134,16 @@ def _build_mujoco_e2e_golden_cases() -> list[dict[str, Any]]:
         )
         sensor = plant.reset(seed=2026)
         last_act = np.zeros(15, dtype=np.float32)
-        cmds = [(0.0, 0.0, 0.0), (0.18, 0.0, 0.0), (0.12, -0.05, 0.30)]
-        for step_i, cmd in enumerate(cmds):
+        cmds = [(0.0, 0.0, 0.0, 0.0), (0.18, 0.0, 0.0, 0.28), (0.12, -0.05, 0.30, 0.15)]
+        for step_i, (vx, vy, wz, m_cmd) in enumerate(cmds):
             gt = plant.get_ground_truth_base_state()
             q_wxyz = np.asarray(gt["quat_wxyz"], dtype=np.float64)
             grav = project_gravity_from_quat_wxyz(q_wxyz)
             grav_cal = cal.apply_to_gravity(grav)
             gyro_cal = cal.apply_to_gyro(sensor.gyro)
-            cmd_arr = np.asarray(cmd, dtype=np.float32)
+            cmd_arr = np.asarray([vx, vy, wz], dtype=np.float32)
             obs65 = assemble_velocity_obs_65_py(
-                gyro_cal, grav_cal, sensor.qpos, sensor.qvel, last_act, cmd_arr, cal
+                gyro_cal, grav_cal, sensor.qpos, sensor.qvel, last_act, cmd_arr, cal, mouth_cmd=m_cmd
             )
             raw_act = np.asarray(sess.run(None, {in_name: obs65[None, :]})[0][0][:15], dtype=np.float32)
             tgt15 = cal.apply_to_targets(DEFAULT_Q_MOUTH_V1 + raw_act.astype(np.float64))
@@ -144,6 +159,7 @@ def _build_mujoco_e2e_golden_cases() -> list[dict[str, Any]]:
                 "qvel_15": [round(float(v), 6) for v in sensor.qvel],
                 "last_action_15": [round(float(v), 6) for v in last_act],
                 "cmd_vel": [round(float(v), 6) for v in cmd_arr],
+                "mouth_cmd": round(float(m_cmd), 6),
                 "expected_grav": [round(float(v), 7) for v in grav],
                 "expected_obs_65": [round(float(v), 6) for v in obs65],
                 "expected_raw_action_15": [round(float(v), 6) for v in raw_act],
@@ -156,6 +172,72 @@ def _build_mujoco_e2e_golden_cases() -> list[dict[str, Any]]:
     return cases
 
 
+def _build_v7_history_e2e_golden_cases(n_ticks: int = 6) -> list[dict[str, Any]]:
+    """Generate sequential 330-D `ProprioHistory5` + `v7_pi_fast.onnx` + slew-clamped `last_act` golden ticks."""
+    v7_p = ROOT / "models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx"
+    if not v7_p.is_file():
+        return []
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    sess = ort.InferenceSession(str(v7_p), opts, providers=["CPUExecutionProvider"])
+    in_name = sess.get_inputs()[0].name
+
+    rng = np.random.default_rng(777)
+    cal = HardwareCalibration(
+        joint_zero_offsets_rad=[0.008 * ((i % 3) - 1) for i in range(15)],
+    )
+    max_slew = 0.24
+    plant = MicroduckPlant(robot_variant="mouth_v1")
+    cases: list[dict[str, Any]] = []
+    try:
+        sensor = plant.reset(seed=707)
+        hist = np.zeros((5, 51), dtype=np.float32)
+        primed = False
+        last_act = np.zeros(15, dtype=np.float32)
+        prev_tgt = sensor.qpos.astype(np.float64).copy()
+        for t in range(n_ticks):
+            cmd_75 = rng.uniform(-0.20, 0.20, size=(75,)).astype(np.float32)
+            cmd_75[73:75] = np.array([1.0, 0.0] if (t % 2 == 0) else [0.0, 1.0], dtype=np.float32)
+            q_cal = cal.apply_to_qpos(sensor.qpos)
+            tick_51 = np.concatenate([
+                sensor.gyro.astype(np.float32),
+                sensor.grav.astype(np.float32),
+                (q_cal - DEFAULT_Q_MOUTH_V1).astype(np.float32),
+                sensor.qvel.astype(np.float32),
+                last_act.astype(np.float32),
+            ]).astype(np.float32)
+            if not primed:
+                hist[:] = tick_51[None, :]
+                primed = True
+            else:
+                hist[:-1] = hist[1:]
+                hist[-1] = tick_51
+            obs330 = np.concatenate([hist.reshape(-1), cmd_75], axis=0).astype(np.float32)
+            raw_act = np.asarray(sess.run(None, {in_name: obs330[None, :]})[0][0][:15], dtype=np.float32)
+            desired = DEFAULT_Q_MOUTH_V1 + raw_act.astype(np.float64) + np.asarray(cal.joint_zero_offsets_rad, dtype=np.float64)
+            tgt15 = prev_tgt + np.clip(desired - prev_tgt, -max_slew, max_slew)
+            cases.append({
+                "tick": t,
+                "max_slew_rad": max_slew,
+                "joint_zero_offsets_rad": [round(float(v), 6) for v in cal.joint_zero_offsets_rad],
+                "gyro": [round(float(v), 6) for v in sensor.gyro],
+                "grav": [round(float(v), 6) for v in sensor.grav],
+                "qpos_15": [round(float(v), 6) for v in sensor.qpos],
+                "qvel_15": [round(float(v), 6) for v in sensor.qvel],
+                "cmd_75": [round(float(v), 6) for v in cmd_75],
+                "expected_obs_330": [round(float(v), 6) for v in obs330],
+                "expected_raw_action_15": [round(float(v), 6) for v in raw_act],
+                "expected_target_qpos_15": [round(float(v), 6) for v in tgt15],
+            })
+            prev_tgt = tgt15.copy()
+            last_act = (tgt15 - DEFAULT_Q_MOUTH_V1 - np.asarray(cal.joint_zero_offsets_rad, dtype=np.float64)).astype(np.float32)
+            sensor = plant.step(tgt15, raw_action=last_act)
+    finally:
+        plant.close()
+    return cases
+
+
 def generate_golden_vectors(
     output_json: Path | str,
     *,
@@ -163,7 +245,7 @@ def generate_golden_vectors(
     cases_per_policy: int = 3,
     seed: int = 202612,
 ) -> dict[str, Any]:
-    """Generate deterministic calibration, MuJoCo E2E, and 6-policy ONNX golden vectors."""
+    """Generate deterministic calibration, MuJoCo 65-D & 330-D E2E, and 7-policy ONNX golden vectors."""
     rng = np.random.default_rng(seed)
     policy_entries: list[dict[str, Any]] = []
 
@@ -191,21 +273,25 @@ def generate_golden_vectors(
                 "expected_action": [round(float(v), 6) for v in act],
             })
 
+        full_sha = _sha256_file(p)
         policy_entries.append({
             "name": name,
             "path": rel_path,
-            "sha256": _sha256_file(p),
+            "sha256": full_sha,
+            "sha256_16": full_sha[:16],
             "obs_dim": obs_dim,
             "act_dim": act_dim,
             "vectors": vectors,
         })
 
     payload = {
-        "schema": "microduck-golden-vectors-v2",
+        "schema": "microduck-golden-vectors-v3",
         "seed": seed,
         "tolerance": 1e-4,
+        "expected_policy_count": len(policy_entries),
         "calibration_cases": _build_calibration_golden_cases(),
         "mujoco_e2e_cases": _build_mujoco_e2e_golden_cases(),
+        "v7_history_e2e_cases": _build_v7_history_e2e_golden_cases(),
         "policies": policy_entries,
     }
     out_p = Path(output_json)
@@ -244,7 +330,9 @@ def verify_golden_vectors_python(golden_json: Path | str, *, tol: float = 1e-4) 
         w = cal.apply_to_gyro(np.asarray(c["gyro_in"], dtype=np.float64))
         ok_g, dg = _strict_finite_max_diff(g, np.asarray(c["grav_expected"], dtype=np.float64))
         ok_w, dw = _strict_finite_max_diff(w, np.asarray(c["gyro_expected"], dtype=np.float64))
-        if not (ok_g and ok_w):
+        tilt_got = compute_tilt_deg_from_grav_py(g)
+        ok_t, dt = _strict_finite_max_diff(np.array([tilt_got]), np.array([float(c["tilt_deg_expected"])]))
+        if not (ok_g and ok_w and ok_t) or dt > 1e-3:
             all_ok = False
             max_calib_err = float("inf")
         else:
@@ -275,6 +363,7 @@ def verify_golden_vectors_python(golden_json: Path | str, *, tol: float = 1e-4) 
             obs65 = assemble_velocity_obs_65_py(
                 w_cal, g_cal, np.asarray(e["qpos_15"]), np.asarray(e["qvel_15"]),
                 np.asarray(e["last_action_15"]), np.asarray(e["cmd_vel"]), cal,
+                mouth_cmd=float(e.get("mouth_cmd", 0.0)),
             )
             # Chain REAL velocity_mouth_v1.onnx inference on obs65 (never trust expected_raw_action_15 blindly!)
             raw_act = np.asarray(vel_sess.run(None, {vel_in: obs65[None, :].astype(np.float32)})[0][0][:15], dtype=np.float64)
@@ -292,18 +381,83 @@ def verify_golden_vectors_python(golden_json: Path | str, *, tol: float = 1e-4) 
                 else:
                     max_e2e_err = max(max_e2e_err, dc)
 
+    max_v7_err = 0.0
+    v7_cases = data.get("v7_history_e2e_cases", [])
+    v7_p = ROOT / "models" / "universal_duckmotion" / "v7_pi_fast" / "universal_duckmotion_v7_pi_fast.onnx"
+    v7_sess = ort.InferenceSession(str(v7_p), opts, providers=["CPUExecutionProvider"]) if v7_p.is_file() else None
+    is_v3_schema = data.get("schema") == "microduck-golden-vectors-v3"
+    if is_v3_schema and (not v7_cases or v7_sess is None):
+        all_ok = False
+    elif v7_cases and v7_sess is not None:
+        v7_in = v7_sess.get_inputs()[0].name
+        hist_buf = np.zeros((5, 51), dtype=np.float32)
+        hist_primed = False
+        last_act_v7 = np.zeros(15, dtype=np.float64)
+        prev_tgt_v7 = DEFAULT_Q_MOUTH_V1.copy()
+        for t_idx, e in enumerate(v7_cases):
+            cal = HardwareCalibration(joint_zero_offsets_rad=list(e["joint_zero_offsets_rad"]))
+            qpos_m = np.asarray(e["qpos_15"], dtype=np.float64)
+            qvel_m = np.asarray(e["qvel_15"], dtype=np.float64)
+            gyro_m = np.asarray(e["gyro"], dtype=np.float64)
+            grav_m = np.asarray(e["grav"], dtype=np.float64)
+            cmd_75 = np.asarray(e["cmd_75"], dtype=np.float32)
+            max_slew = float(e.get("max_slew_rad", 0.0))
+            if t_idx == 0 and max_slew > 0.0:
+                prev_tgt_v7 = qpos_m.copy()
+            qpos_cal = cal.apply_to_qpos(qpos_m)
+            tick51 = np.concatenate([
+                gyro_m.astype(np.float32),
+                grav_m.astype(np.float32),
+                (qpos_cal - DEFAULT_Q_MOUTH_V1).astype(np.float32),
+                qvel_m.astype(np.float32),
+                last_act_v7.astype(np.float32),
+            ])
+            if not hist_primed:
+                hist_buf[:] = tick51[None, :]
+                hist_primed = True
+            else:
+                hist_buf[:-1] = hist_buf[1:]
+                hist_buf[-1] = tick51
+            obs330 = np.concatenate([hist_buf.reshape(-1), cmd_75]).astype(np.float32)
+            raw_act = np.asarray(v7_sess.run(None, {v7_in: obs330[None, :]})[0][0][:15], dtype=np.float64)
+            desired = cal.apply_to_targets(DEFAULT_Q_MOUTH_V1 + raw_act)
+            if max_slew > 0.0:
+                tgt15 = prev_tgt_v7 + np.clip(desired - prev_tgt_v7, -max_slew, max_slew)
+            else:
+                tgt15 = desired
+            for ok_c, dc in (
+                _strict_finite_max_diff(obs330.astype(np.float64), np.asarray(e["expected_obs_330"], dtype=np.float64)),
+                _strict_finite_max_diff(raw_act, np.asarray(e["expected_raw_action_15"], dtype=np.float64)),
+                _strict_finite_max_diff(tgt15, np.asarray(e["expected_target_qpos_15"], dtype=np.float64)),
+            ):
+                if not ok_c:
+                    all_ok = False
+                    max_v7_err = float("inf")
+                else:
+                    max_v7_err = max(max_v7_err, dc)
+            prev_tgt_v7 = tgt15.copy()
+            last_act_v7 = tgt15 - DEFAULT_Q_MOUTH_V1 - np.asarray(cal.joint_zero_offsets_rad, dtype=np.float64)
+
     policy_results: list[dict[str, Any]] = []
     policies_list = data.get("policies", [])
+    exp_pol_count = data.get("expected_policy_count")
     if not policies_list:
         all_ok = False
-    all_ok = all_ok and (max_calib_err <= tol) and (max_e2e_err <= tol)
+    if is_v3_schema and (exp_pol_count is None or len(policies_list) != int(exp_pol_count)):
+        all_ok = False
+    elif exp_pol_count is not None and len(policies_list) != int(exp_pol_count):
+        all_ok = False
+    all_ok = all_ok and (max_calib_err <= tol) and (max_e2e_err <= tol) and (max_v7_err <= tol)
     for pe in policies_list:
         p = ROOT / pe["path"]
         if not p.is_file():
             policy_results.append({"name": pe["name"], "passed": False, "error": "missing_file"})
             all_ok = False
             continue
-        sha_ok = _sha256_file(p) == pe["sha256"]
+        sha_full = _sha256_file(p)
+        sha_ok = (sha_full == pe.get("sha256")) and (sha_full[:16] == pe.get("sha256_16", sha_full[:16]))
+        if is_v3_schema and len(str(pe.get("sha256_16", ""))) != 16:
+            sha_ok = False
         sess = ort.InferenceSession(str(p), opts, providers=["CPUExecutionProvider"])
         in_name = sess.get_inputs()[0].name
         max_err = 0.0
@@ -340,6 +494,8 @@ def verify_golden_vectors_python(golden_json: Path | str, *, tol: float = 1e-4) 
         "max_calibration_err": round(max_calib_err, 8) if math.isfinite(max_calib_err) else None,
         "mujoco_e2e_cases_checked": len(e2e_cases),
         "max_mujoco_e2e_err": round(max_e2e_err, 8) if math.isfinite(max_e2e_err) else None,
+        "v7_history_e2e_cases_checked": len(v7_cases),
+        "max_v7_history_e2e_err": round(max_v7_err, 8) if math.isfinite(max_v7_err) else None,
         "policies_checked": len(policy_results),
         "policies": policy_results,
     }

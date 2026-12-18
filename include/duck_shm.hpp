@@ -1,11 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #define MICRODUCK_SHM_NAME "/microduck_ipc_shm"
 constexpr int MICRODUCK_NUM_DOFS = 15; // 14-DOF legs/head + 15th mouth-v1 beak actuator
+constexpr int MICRODUCK_V7_CMD_DIM = 75; // 75-D Universal DuckMotion v7 lookahead command vector
 
 // Command payload: BehaviorTree -> robotd
 struct alignas(64) MotionCommand {
@@ -15,7 +18,9 @@ struct alignas(64) MotionCommand {
     float roll_cmd{0.0f};      // Lean trim roll (rad)
     float pitch_cmd{0.0f};     // Lean trim pitch (rad)
     float mouth_cmd{0.0f};     // Actuated beak target (rad, Dec 2026 mouth-v1)
-    bool emergency_stop{false};
+    uint8_t policy_mode{0};    // 0 = 65-D velocity_mouth_v1, 1 = 330-D universal_duckmotion_v7
+    uint8_t emergency_stop{0}; // 1 = immediate safety arrest + slew-limited neutral hold
+    float cmd_75[MICRODUCK_V7_CMD_DIM]{0.0f}; // 75-D lookahead target payload when policy_mode == 1
     uint64_t timestamp_ns{0};  // Watchdog timestamp
 };
 
@@ -31,47 +36,62 @@ struct alignas(64) RobotFeedback {
     float inference_us{0.0f};
     uint8_t stability_state{0}; // 0 = HIGH, 1 = MEDIUM, 2 = LOW
     uint8_t roughness_state{0}; // 0 = LOW, 1 = MEDIUM, 2 = HIGH
-    uint8_t balance_arrest{0};  // 1 when tilt > 25 deg arrest is engaged
+    uint8_t balance_arrest{0};  // 1 when tilt > 25 deg, brownout, fall latch, or e-stop is active
     uint64_t timestamp_ns{0};
 };
 
-// Lock-Free SeqLock Channel (Non-blocking, single-writer / multi-reader)
+// ARMv8-safe, C++20-UB-free Lock-Free SeqLock Channel (single-writer / multi-reader).
+// Stores payload in atomic uint32_t words so concurrent torn reads never trigger C++ data-race UB,
+// and enforces strict DMB ISH / LDAR / STLR ordering on weak-memory ARMv8 (CM4 / RK3566).
 template <typename T>
 struct alignas(64) SeqLockChannel {
+    static_assert(std::is_trivially_copyable_v<T>, "SeqLockChannel payload must be trivially copyable");
+    static constexpr size_t WORD_COUNT = (sizeof(T) + sizeof(uint32_t) - 1) / sizeof(uint32_t);
+
     std::atomic<uint32_t> sequence{0};
-    T data;
+    std::atomic<uint32_t> words[WORD_COUNT]{};
 
-    void write(const T& payload) {
-        uint32_t seq = sequence.load(std::memory_order_relaxed);
-        sequence.store(seq + 1, std::memory_order_release); // Odd: write in progress
-        std::atomic_thread_fence(std::memory_order_release);
+    void write(const T& payload) noexcept {
+        uint32_t tmp[WORD_COUNT]{};
+        std::memcpy(tmp, &payload, sizeof(T));
 
-        data = payload;
+        const uint32_t seq = sequence.load(std::memory_order_relaxed);
+        sequence.store(seq + 1u, std::memory_order_relaxed); // Odd: write in progress
+        std::atomic_thread_fence(std::memory_order_acq_rel); // Prevents payload stores hoisting before seq+1 on ARMv8
 
-        std::atomic_thread_fence(std::memory_order_release);
-        sequence.store(seq + 2, std::memory_order_release); // Even: write complete
+        for (size_t i = 0; i < WORD_COUNT; ++i) {
+            words[i].store(tmp[i], std::memory_order_relaxed);
+        }
+
+        sequence.store(seq + 2u, std::memory_order_release); // Even: write complete (STLR orders all payload stores before seq+2)
     }
 
-    bool read(T& dest) const {
+    bool read(T& dest) const noexcept {
+        uint32_t tmp[WORD_COUNT]{};
         uint32_t s1 = 0;
         uint32_t s2 = 0;
-        constexpr int MAX_RETRIES = 10;
+        constexpr int MAX_RETRIES = 16;
         int retries = 0;
 
         do {
-            s1 = sequence.load(std::memory_order_acquire);
-            if (s1 & 1) { // Writer currently updating
-                retries++;
+            s1 = sequence.load(std::memory_order_acquire); // LDAR prevents payload loads hoisting before s1
+            if (s1 & 1u) {
+                ++retries;
                 continue;
             }
-            std::atomic_thread_fence(std::memory_order_acquire);
-            dest = data;
-            std::atomic_thread_fence(std::memory_order_acquire);
-            s2 = sequence.load(std::memory_order_acquire);
-            retries++;
-        } while ((s1 != s2 || (s1 & 1)) && retries < MAX_RETRIES);
+            for (size_t i = 0; i < WORD_COUNT; ++i) {
+                tmp[i] = words[i].load(std::memory_order_relaxed);
+            }
+            std::atomic_thread_fence(std::memory_order_acquire); // DMB prevents s2 load hoisting before payload loads
+            s2 = sequence.load(std::memory_order_relaxed);
+            ++retries;
+        } while ((s1 != s2 || (s1 & 1u)) && retries < MAX_RETRIES);
 
-        return (s1 == s2 && !(s1 & 1));
+        if (s1 == s2 && !(s1 & 1u)) {
+            std::memcpy(&dest, tmp, sizeof(T));
+            return true;
+        }
+        return false;
     }
 };
 

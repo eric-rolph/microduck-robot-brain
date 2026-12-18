@@ -12,13 +12,15 @@
 
 class ShmClient {
 public:
-    explicit ShmClient(bool is_master) : is_master_(is_master) {
+    explicit ShmClient(bool is_master, const std::string& custom_name = "")
+        : is_master_(is_master),
+          shm_name_(custom_name.empty() ? std::string(MICRODUCK_SHM_NAME) : custom_name) {
         int flags = O_RDWR;
         if (is_master_) {
             flags |= O_CREAT;
         }
 
-        fd_ = shm_open(MICRODUCK_SHM_NAME, flags, 0660);
+        fd_ = shm_open(shm_name_.c_str(), flags, 0660);
         if (fd_ < 0) {
             throw std::runtime_error("shm_open failed for Microduck IPC");
         }
@@ -53,7 +55,7 @@ public:
             fd_ = -1;
         }
         if (is_master_) {
-            shm_unlink(MICRODUCK_SHM_NAME);
+            shm_unlink(shm_name_.c_str());
         }
     }
 
@@ -62,6 +64,7 @@ public:
 private:
     int fd_{-1};
     bool is_master_{false};
+    std::string shm_name_;
     DuckSharedMemory* shm_{nullptr};
 };
 
@@ -74,8 +77,10 @@ private:
 
 class ShmClient {
 public:
-    explicit ShmClient(bool is_master) : is_master_(is_master) {
-        const char* map_name = "Local\\microduck_ipc_shm";
+    explicit ShmClient(bool is_master, const std::string& custom_name = "")
+        : is_master_(is_master),
+          shm_name_(custom_name.empty() ? std::string("Local\\microduck_ipc_shm") : custom_name) {
+        const char* map_name = shm_name_.c_str();
         if (is_master_) {
             h_map_ = CreateFileMappingA(
                 INVALID_HANDLE_VALUE,
@@ -123,6 +128,7 @@ public:
 private:
     HANDLE h_map_{nullptr};
     bool is_master_{false};
+    std::string shm_name_;
     DuckSharedMemory* shm_{nullptr};
 };
 #endif

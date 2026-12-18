@@ -29,6 +29,106 @@ DEFAULT_UNIVERSAL_ONNX: Path = (
 DEFAULT_TRAIN_BANK: Path = ROOT / "data" / "universal_duckmotion" / "universal_mocap_train.npz"
 DEFAULT_HELD_OUT_BANK: Path = ROOT / "data" / "universal_duckmotion" / "universal_mocap_held_out.npz"
 DEFAULT_HELD_OUT_5K_BANK: Path = ROOT / "models" / "universal_duckmotion" / "v3_5k" / "universal_mocap_5k_held_out.npz"
+DEFAULT_HELD_OUT_V7_FILTERED_BANK: Path = (
+    ROOT / "models" / "universal_duckmotion" / "v7_pi_fast" / "universal_mocap_5k_held_out_v7_filtered.npz"
+)
+
+
+def prepare_clip_for_v7(clip: MotionClipTrajectory, *, max_lin_vel_mps: float = 0.52) -> MotionClipTrajectory:
+    """Apply grounding, debounced contact extraction, endpoint-pinned XY smoothing, and Froude scaling on-load.
+
+    Ensures raw unfiltered `.npz` banks and zero-shot `.bvh` retargets match the exact smooth,
+    teleport-free, grounded reference distribution that `v7_pi_fast` (330-D) was trained on.
+    """
+    n = clip.num_frames
+    if n < 25:
+        fc = (
+            clip.foot_contact_ref.astype(np.float32)
+            if clip.foot_contact_ref is not None
+            else (clip.foot_z_ref < 0.018).astype(np.float32)
+        )
+        return MotionClipTrajectory(
+            clip_id=clip.clip_id,
+            category=clip.category,
+            qpos=clip.qpos.astype(np.float32),
+            qvel_j=clip.qvel_j.astype(np.float32),
+            grav_ref=clip.grav_ref.astype(np.float32),
+            foot_z_ref=clip.foot_z_ref.astype(np.float32),
+            root_vel_local=clip.root_vel_local.astype(np.float32),
+            foot_contact_ref=fc,
+        )
+
+    from duckmotion_factory.bank_physics_filter import (
+        DT_CTRL,
+        JOINT_LOWER_14,
+        JOINT_UPPER_14,
+        MAX_DUCK_YAW_VEL_RAD_S,
+        MAX_XL330_QVEL_RAD_S,
+        STANCE_Z_THRESH_M,
+        _debounce_contact,
+    )
+    from scipy.ndimage import gaussian_filter1d
+
+    qpos_c = np.asarray(clip.qpos, dtype=np.float32).copy()
+    grav_c = np.asarray(clip.grav_ref, dtype=np.float32).copy()
+    foot_z_c = np.asarray(clip.foot_z_ref, dtype=np.float32).copy()
+    rvel_c = np.asarray(clip.root_vel_local, dtype=np.float32).copy()
+
+    min_foot_z = float(np.percentile(np.min(foot_z_c, axis=1), 5))
+    foot_z_c = np.maximum(0.0, foot_z_c - min_foot_z).astype(np.float32)
+    contact_c = _debounce_contact(foot_z_c < STANCE_Z_THRESH_M)
+
+    q14 = qpos_c[:, 7:21].copy()
+    for t in range(1, n - 1):
+        nbr_rate = np.abs(q14[t + 1] - q14[t - 1]) / (2.0 * DT_CTRL)
+        jump_in = np.abs(q14[t] - q14[t - 1]) / DT_CTRL
+        jump_out = np.abs(q14[t + 1] - q14[t]) / DT_CTRL
+        isolated = (nbr_rate < 15.0) & (jump_in > MAX_XL330_QVEL_RAD_S * 3.0) & (jump_out > MAX_XL330_QVEL_RAD_S * 3.0)
+        if np.any(isolated):
+            q14[t, isolated] = 0.5 * (q14[t - 1, isolated] + q14[t + 1, isolated])
+    qpos_c[:, 7:21] = np.clip(q14, JOINT_LOWER_14[None, :], JOINT_UPPER_14[None, :])
+    qvel_c = np.clip(np.gradient(qpos_c[:, 7:21], DT_CTRL, axis=0).astype(np.float32), -MAX_XL330_QVEL_RAD_S, MAX_XL330_QVEL_RAD_S)
+
+    raw_xy = qpos_c[:, :2].astype(np.float64).copy()
+    sm_xy = gaussian_filter1d(raw_xy, sigma=8.0, axis=0, mode="nearest")
+    t_lin = np.linspace(0.0, 1.0, n, dtype=np.float64)[:, None]
+    raw_xy = sm_xy + (1.0 - t_lin) * (raw_xy[0:1] - sm_xy[0:1]) + t_lin * (raw_xy[-1:] - sm_xy[-1:])
+    dxy_w = np.gradient(raw_xy, DT_CTRL, axis=0)
+    qw, qx, qy, qz = qpos_c[:, 3], qpos_c[:, 4], qpos_c[:, 5], qpos_c[:, 6]
+    yaw = np.arctan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)).astype(np.float64)
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    rvel_c[:, 0] = (cy * dxy_w[:, 0] + sy * dxy_w[:, 1]).astype(np.float32)
+    rvel_c[:, 1] = (-sy * dxy_w[:, 0] + cy * dxy_w[:, 1]).astype(np.float32)
+
+    raw_dxy = np.diff(raw_xy, axis=0)
+    p95_lin_spd = max(
+        float(np.percentile(np.linalg.norm(rvel_c[:, :2], axis=1), 95)),
+        float(np.percentile(np.linalg.norm(raw_dxy, axis=1) / DT_CTRL, 95)),
+    )
+    vel_scale = float(max_lin_vel_mps / max(1e-6, p95_lin_spd)) if p95_lin_spd > max_lin_vel_mps else 1.0
+    max_xy_norm = max_lin_vel_mps * 1.15
+    rvel_xy = rvel_c[:, :2] * vel_scale
+    rvel_xy_norm = np.linalg.norm(rvel_xy, axis=1, keepdims=True)
+    norm_scale = np.where(rvel_xy_norm > max_xy_norm, max_xy_norm / np.maximum(rvel_xy_norm, 1e-6), 1.0)
+    rvel_c[:, :2] = (rvel_xy * norm_scale).astype(np.float32)
+    rvel_c[:, 2] = np.clip(rvel_c[:, 2], -MAX_DUCK_YAW_VEL_RAD_S, MAX_DUCK_YAW_VEL_RAD_S)
+
+    scaled_dxy = raw_dxy * vel_scale
+    step_spd = np.linalg.norm(scaled_dxy, axis=1, keepdims=True) / DT_CTRL
+    step_cap = np.where(step_spd > max_xy_norm, max_xy_norm / np.maximum(step_spd, 1e-6), 1.0)
+    qpos_c[0, :2] = raw_xy[0].astype(np.float32)
+    qpos_c[1:, :2] = (raw_xy[0:1] + np.cumsum(scaled_dxy * step_cap, axis=0)).astype(np.float32)
+
+    return MotionClipTrajectory(
+        clip_id=clip.clip_id,
+        category=clip.category,
+        qpos=qpos_c,
+        qvel_j=qvel_c,
+        grav_ref=grav_c,
+        foot_z_ref=foot_z_c,
+        root_vel_local=rvel_c,
+        foot_contact_ref=contact_c,
+    )
 
 
 @dataclass
@@ -158,7 +258,16 @@ class UniversalDuckMotionPlayer:
         self._proprio_hist = np.zeros((max(1, self.history_len), self._proprio_dim), dtype=np.float32)
         self._hist_primed = False
 
-    def start(self, clip: MotionClipTrajectory, start_frame: int = 0, last_action: np.ndarray | None = None) -> None:
+    def start(
+        self,
+        clip: MotionClipTrajectory,
+        start_frame: int = 0,
+        last_action: np.ndarray | None = None,
+        *,
+        auto_filter_raw: bool = True,
+    ) -> None:
+        if auto_filter_raw and self.obs_dim == 330 and clip.foot_contact_ref is None and clip.num_frames >= 25:
+            clip = prepare_clip_for_v7(clip)
         self._clip = clip
         self._cursor = max(0, min(int(start_frame), clip.num_frames - 1))
         self._last_action = (
@@ -309,7 +418,7 @@ class UniversalDuckMotionPlayer:
         })
         if not r["ok"]:
             raise RuntimeError(f"Failed to retarget {p}: {r.get('error')}")
-        return MotionClipTrajectory(
+        raw_clip = MotionClipTrajectory(
             clip_id=r["clip_id"],
             category=r["category"],
             qpos=r["qpos"],
@@ -318,3 +427,4 @@ class UniversalDuckMotionPlayer:
             foot_z_ref=r["foot_z_ref"],
             root_vel_local=r["root_vel_local"],
         )
+        return prepare_clip_for_v7(raw_clip)

@@ -109,7 +109,7 @@ class DomainRandomizationConfig:
     viscous_scale: float = 1.0
     mass_scale: float = 1.0
     com_offset_xyz_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    backlash_deg: float = 0.0
+    backlash_deg: float = 0.0  # Total peak-to-peak gear free-play (deg), i.e. +/- (backlash_deg / 2) half-deadband
     latency_ticks: int = 1
     battery_v_oc: float = 7.4
     battery_r_int: float = 0.14
@@ -362,6 +362,7 @@ class MicroduckPlant:
         self.last_action = np.zeros(self.n_dof, dtype=np.float64)
         self.last_substep_grf_impulse_ns: tuple[float, float] = (0.0, 0.0)
         self._prev_qvel = np.zeros(self.n_dof, dtype=np.float64)
+        self._gear_center_q = self.default_qpos.copy()
         self._cmd_queue: deque[np.ndarray] = deque()
         self._renderer: Optional[mujoco.Renderer] = None
 
@@ -396,6 +397,8 @@ class MicroduckPlant:
         self.model.dof_armature[self.dadr] = self.p["armature"]
         self.model.dof_damping[self.dadr] = self.p["friction_viscous"]
         self.model.dof_frictionloss[self.dadr] = self.p["friction_base"]
+        # Recompute MuJoCo precomputed static kinematics/mass constants (world floor geom_quat, body_mass, body_ipos!)
+        mujoco.mj_setConst(self.model, self.data)
 
     def reset(
         self,
@@ -449,6 +452,7 @@ class MicroduckPlant:
         self.last_action = np.zeros(self.n_dof, dtype=np.float64)
         self.last_substep_grf_impulse_ns = (0.0, 0.0)
         self._prev_qvel = np.zeros(self.n_dof, dtype=np.float64)
+        self._gear_center_q = q0.copy()
         self.sim_time_s = 0.0
         self.step_count = 0
 
@@ -468,6 +472,7 @@ class MicroduckPlant:
         self.data.qvel[self.trunk_dadr : self.trunk_dadr + 6] = 0.0
         self.data.qvel[self.dadr] = 0.0
         self._prev_qvel = np.zeros(self.n_dof, dtype=np.float64)
+        self._gear_center_q = self.data.qpos[self.qadr].copy()
         self.sim_time_s = 0.0
         self.step_count = 0
         mujoco.mj_forward(self.model, self.data)
@@ -485,21 +490,33 @@ class MicroduckPlant:
         q_joint = self.data.qpos[self.qadr]
         qd_joint = self.data.qvel[self.dadr]
 
-        # True physical output-side gear backlash free-play:
-        # Motor shaft tracks `target_qpos` via an internal gear position `_gear_center_q`,
-        # and only transmits torque when |target - q_joint| exceeds half-deadband `hb`!
-        # Inside the deadband, external forces/pushes move the output link freely with zero motor stiffness!
+        # True stateful serial output-side gear backlash free-play:
+        # `backlash_deg` is total peak-to-peak play (half-deadband `hb = radians(backlash_deg * 0.5)`).
+        # The internal motor shaft `_gear_center_q` must physically traverse the lash band
+        # `[q_joint - hb, q_joint + hb]` before re-engaging the opposite gear tooth face.
+        # While disengaged (`|q_m - q_joint| < hb`), output link moves freely under external forces
+        # with zero motor stiffness and motor pinion advances toward `target_qpos` at no-load speed.
         half_deadband = math.radians(max(0.0, float(self.dr.backlash_deg)) * 0.5)
         if half_deadband > 1e-9:
-            raw_err = target_qpos - q_joint
-            # Deadband-shrunk effective tracking error (zero inside [-hb, +hb])
+            vin_now = max(p["vin_min"], float(self.battery_v))
+            no_load_rad_s = max(1.0, vin_now / max(1e-6, kt))
+            max_free_step = no_load_rad_s * PHYSICS_DT_S
+            # Advance motor shaft toward target (bounded by no-load motor speed inside lash)
+            q_m_next = self._gear_center_q + np.clip(target_qpos - self._gear_center_q, -max_free_step, max_free_step)
+            # Clamp motor shaft against output gear teeth [q_joint - hb, q_joint + hb]
+            engaged_hi = q_m_next >= (q_joint + half_deadband)
+            engaged_lo = q_m_next <= (q_joint - half_deadband)
+            in_contact_mask = (engaged_hi | engaged_lo).astype(np.float64)
+            q_m_clamped = np.clip(q_m_next, q_joint - half_deadband, q_joint + half_deadband)
+            self._gear_center_q = q_m_clamped
+            # Engaged tooth transmits torque from motor tracking error `(target_qpos - q_m_clamped)`
             eff_err = np.where(
-                np.abs(raw_err) > half_deadband,
-                raw_err - np.sign(raw_err) * half_deadband,
-                0.0,
+                engaged_hi,
+                np.maximum(0.0, target_qpos - q_m_clamped),
+                np.where(engaged_lo, np.minimum(0.0, target_qpos - q_m_clamped), 0.0),
             )
-            in_contact_mask = (np.abs(raw_err) > half_deadband).astype(np.float64)
         else:
+            self._gear_center_q = q_joint.copy()
             eff_err = target_qpos - q_joint
             in_contact_mask = np.ones(self.n_dof, dtype=np.float64)
 
@@ -548,9 +565,13 @@ class MicroduckPlant:
         g2e = p["load_friction_motor_quad"] * (np.abs(mt) ** 2)
         fl = fl + sc * (dm * g2m + de * g2e) * eq
 
-        # Apply friction IMPLICITLY via MuJoCo constraint solver (zero limit-cycle jitter!)
-        self.model.dof_frictionloss[self.dadr] = fl
-        self.model.dof_damping[self.dadr] = p["friction_viscous"]
+        # Apply friction & reflected rotor inertia IMPLICITLY via MuJoCo constraint solver,
+        # decoupling 90% of reflected rotor armature (retaining ~10% output-horn/final-stage inertia
+        # so the 200 Hz mass matrix stays well-conditioned), 100% of gearbox Stribeck friction, and
+        # gearbox viscous drag whenever teeth are disengaged inside the serial backlash band.
+        self.model.dof_armature[self.dadr] = np.where(in_contact_mask > 0.5, p["armature"], 0.10 * p["armature"])
+        self.model.dof_frictionloss[self.dadr] = fl * in_contact_mask
+        self.model.dof_damping[self.dadr] = np.where(in_contact_mask > 0.5, p["friction_viscous"], 5e-4)
 
         stall_lim = vin_eff * kt / R
         tau_cmd = np.clip(tau_motor, -stall_lim, stall_lim)

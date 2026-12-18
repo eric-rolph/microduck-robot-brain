@@ -401,7 +401,9 @@ def test_golden_vectors_python_mujoco_and_cpp_onnx_parity(tmp_path: Path) -> Non
     assert res["all_passed"] is True
     assert res["mujoco_e2e_cases_checked"] >= 3
     assert res["max_mujoco_e2e_err"] < 1e-4
-    assert res["policies_checked"] >= 6
+    assert res["v7_history_e2e_cases_checked"] == 6
+    assert res["max_v7_history_e2e_err"] < 1e-4
+    assert res["policies_checked"] == 7
 
     # Negative adversarial tests: NaN expected_action, corrupted E2E action, and missing "policies" MUST FAIL in BOTH Python and C++!
     raw_g = json.loads(gpath.read_text(encoding="utf-8"))
@@ -435,6 +437,24 @@ def test_golden_vectors_python_mujoco_and_cpp_onnx_parity(tmp_path: Path) -> Non
     empty_vecs_p.write_text(json.dumps(empty_vecs), encoding="utf-8")
     assert verify_golden_vectors_python(empty_vecs_p)["all_passed"] is False
 
+    bad_sha = json.loads(json.dumps(raw_g))
+    bad_sha["policies"][0]["sha256_16"] = "0000000000000000"
+    bad_sha_p = tmp_path / "golden_bad_sha16.json"
+    bad_sha_p.write_text(json.dumps(bad_sha), encoding="utf-8")
+    assert verify_golden_vectors_python(bad_sha_p)["all_passed"] is False
+
+    nov7 = json.loads(json.dumps(raw_g))
+    del nov7["v7_history_e2e_cases"]
+    nov7_p = tmp_path / "golden_nov7.json"
+    nov7_p.write_text(json.dumps(nov7), encoding="utf-8")
+    assert verify_golden_vectors_python(nov7_p)["all_passed"] is False
+
+    nocount = json.loads(json.dumps(raw_g))
+    del nocount["expected_policy_count"]
+    nocount_p = tmp_path / "golden_nocount.json"
+    nocount_p.write_text(json.dumps(nocount), encoding="utf-8")
+    assert verify_golden_vectors_python(nocount_p)["all_passed"] is False
+
     exe = ROOT / "output" / "robotd_verify.exe"
     if exe.is_file():
         ort_dll = Path(onnxruntime.__file__).parent / "capi" / "onnxruntime.dll"
@@ -445,10 +465,11 @@ def test_golden_vectors_python_mujoco_and_cpp_onnx_parity(tmp_path: Path) -> Non
         assert proc.returncode == 0, f"C++ robotd golden parity failed:\n{proc.stdout}\n{proc.stderr}"
         assert "PASS golden calibration parity" in proc.stdout
         assert "PASS golden MuJoCo E2E parity" in proc.stdout
+        assert "PASS golden 330-D v7 ProprioHistory5 E2E parity" in proc.stdout
         assert "ort_chained=1" in proc.stdout
-        assert "PASS golden ONNX parity (6 policies, 18 vectors" in proc.stdout
+        assert "PASS golden ONNX parity (7 policies, 21 vectors" in proc.stdout
 
-        for bad_path in (nan_p, corrupt_p, nopol_p, noe2e_p, empty_vecs_p):
+        for bad_path in (nan_p, corrupt_p, nopol_p, noe2e_p, empty_vecs_p, bad_sha_p, nov7_p, nocount_p):
             bad_proc = subprocess.run(
                 [str(exe), "--verify-golden", str(bad_path), "--require-onnx", "--ort-lib", str(ort_dll)],
                 capture_output=True, text=True, check=False,
@@ -697,8 +718,8 @@ def test_custom_worlds_no_soccer_regression_and_astar_routing(tmp_path: Path) ->
     assert "hip_yaw" in twin_js and "duckYaw" in twin_js
     payload = json.loads((ROOT / "hf_space_showcase" / "data" / "twin_demo_clips.json").read_text(encoding="utf-8"))
     assert len(payload["clips"]) >= 4 and len(payload["emotions"]) >= 8 and len(payload["worlds"]) >= 3
-    assert payload["onnx_meta"]["obs_dim"] == 124 and payload["onnx_meta"]["action_dim"] == 15
-    assert (ROOT / "hf_space_showcase" / "data" / "universal_duckmotion_v4_pi_fast.onnx").is_file()
+    assert payload["onnx_meta"]["obs_dim"] == 330 and payload["onnx_meta"]["action_dim"] == 15
+    assert (ROOT / "hf_space_showcase" / "data" / "universal_duckmotion_v7_pi_fast.onnx").is_file()
     cad = json.loads((ROOT / "hf_space_showcase" / "data" / "microduck_cad_15dof.json").read_text(encoding="utf-8"))
     cad_bin = (ROOT / "hf_space_showcase" / "data" / "microduck_cad_15dof.bin").read_bytes()
     assert len(cad["bodies"]) == 16 and len(cad["joint_names"]) == 15 and len(cad_bin) < 600_000
@@ -706,3 +727,33 @@ def test_custom_worlds_no_soccer_regression_and_astar_routing(tmp_path: Path) ->
         for part in b["parts"]:
             assert part["v_off"] + part["v_cnt"] * 6 <= len(cad_bin)
             assert part["i_off"] + part["i_cnt"] * 2 <= len(cad_bin)
+
+
+def test_dagger_soccer_fresh_reset_repeatability_and_goal_landmark() -> None:
+    """Verify repeated DAgger episodes on a shared sandbox are bit-identical and preserve the 'goal' landmark."""
+    from microduck_brain.dagger_soccer import (
+        RENDER_H,
+        RENDER_W,
+        SOCCER_ENV_KEY,
+        collect_dagger_rollout_episode,
+    )
+    from microduck_brain.live_sandbox import LiveMicroduckSandbox
+
+    sb = LiveMicroduckSandbox(
+        enable_render=True,
+        enable_vision_onnx=False,
+        enable_gguf=False,
+        arena_size=(RENDER_W, RENDER_H),
+        eyecam_size=(RENDER_W, RENDER_H),
+        environment_key=SOCCER_ENV_KEY,
+    )
+    try:
+        ep1 = collect_dagger_rollout_episode(beta_expert=1.0, max_steps=20, seed=123, sandbox=sb)
+        assert "goal" in sb.runtime.world.spatial_map.landmarks
+        ep2 = collect_dagger_rollout_episode(beta_expert=1.0, max_steps=20, seed=123, sandbox=sb)
+        assert "goal" in sb.runtime.world.spatial_map.landmarks
+        assert ep1["steps"] == ep2["steps"] == 20
+        assert np.allclose(ep1["executed_actions"], ep2["executed_actions"], atol=1e-6)
+        assert np.allclose(ep1["qpos_trace"], ep2["qpos_trace"], atol=1e-6)
+    finally:
+        sb.close()

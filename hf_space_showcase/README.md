@@ -14,7 +14,7 @@ short_description: Duck Brain v2 and Universal DuckMotion ONNX showcase.
 
 # Microduck Interactive Showcase
 
-Live static web showcase for **Duck Brain v2** and **Universal DuckMotion** (`v3_5k`, `v4_mouth_v1`, `v4_pi_fast`, `v5_expressive`) on real 50 Hz BAM M6 MuJoCo physics.
+Live static web showcase for **Duck Brain v2**, **Universal DuckMotion** (`v7_pi_fast`, `v4_pi_fast`, `v5_expressive`, `v3_5k`), and **DAgger + ACT Visuomotor Soccer v4** on real 50 Hz BAM M6 MuJoCo physics.
 
 - **Model Weights:** [SilentMrE/microduck-universal-duckmotion](https://huggingface.co/SilentMrE/microduck-universal-duckmotion)
 - **Source Code:** [eric-rolph/microduck-robot-brain](https://github.com/eric-rolph/microduck-robot-brain)

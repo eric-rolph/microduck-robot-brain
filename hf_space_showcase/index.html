@@ -38,7 +38,7 @@
         <div class="hero-copy">
           <h1>Autonomous control and motion tracking for Microduck</h1>
           <p class="lead">
-            <strong>Duck Brain v2</strong> and <strong>Universal DuckMotion</strong> provide an open-source autonomy stack and universal ONNX motion controller for the Pollen Robotics Microduck biped (15-DOF <code>mouth-v1</code> and 14-DOF). Run voice-driven missions, track unseen human mocap or video clips zero-shot at 50 Hz, and deploy a <code>521 KiB</code> policy to factory Rockchip RK3566 or Raspberry Pi CM4/CM5 boards.
+            <strong>Duck Brain v2</strong> and <strong>Universal DuckMotion v7</strong> provide an open-source autonomy stack and universal 5-tick history-conditioned ONNX motion controller for the Pollen Robotics Microduck biped (15-DOF <code>mouth-v1</code> and 14-DOF). Run voice-driven missions, track unseen human mocap or video clips zero-shot with real stepping locomotion at 50 Hz, and deploy an <code>819 KiB</code> policy to factory Rockchip RK3566 or Raspberry Pi CM4/CM5 boards.
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="twin.html">Launch 3D Browser Twin</a>
@@ -47,16 +47,16 @@
           </div>
           <dl class="hero-facts">
             <div>
-              <dt>Pi-Fast Policy</dt>
-              <dd>521 KiB / 41,099 Hz</dd>
+              <dt>v7 Pi-Fast Policy</dt>
+              <dd>819 KiB / 86.5 kHz C++20</dd>
             </div>
             <div>
-              <dt>Unseen Zero-Shot</dt>
-              <dd>85 / 85 (0.25 m/s push)</dd>
+              <dt>78-Clip Held-Out (234 runs)</dt>
+              <dd>100% Surv / 90.3% Net Disp</dd>
             </div>
             <div>
-              <dt>Physics Loop</dt>
-              <dd>50 Hz BAM M6 / 15-DOF</dd>
+              <dt>Honest Audit / Full DR</dt>
+              <dd>PASS (0.622 F1) / 98.6% Flat</dd>
             </div>
           </dl>
         </div>
@@ -68,18 +68,18 @@
               controls
               playsinline
               preload="metadata"
-              poster="media/poster_interactive_studio.png"
+              poster="media/poster_v4_vs_v7.png"
             >
-              <source id="theater-source" src="media/microduck_interactive_studio_web.mp4" type="video/mp4" />
+              <source id="theater-source" src="media/microduck_v4_vs_v7_web.mp4" type="video/mp4" />
               Your browser does not support HTML5 video playback.
             </video>
             <div class="stage-caption">
               <div class="stage-caption-head">
-                <h2 id="theater-title">Interactive Research Studio &amp; Sim-to-Real Lab</h2>
-                <span class="stage-score" id="theater-metric">4 MuJoCo Arenas &middot; 50 Hz Lab &amp; AI Human</span>
+                <h2 id="theater-title">Universal DuckMotion v4 vs v7 Real-Physics Comparison</h2>
+                <span class="stage-score" id="theater-metric">50 Hz BAM M6 &middot; 1.0 deg Total (+/-0.5 deg) Backlash &amp; 0.15 m/s Push</span>
               </div>
               <p id="theater-desc">
-                Four-arena 50 Hz rollout: Bayesian 2D occupancy mapping and A* pathing in Living Room, live Sim2Real perturbation and calibration recovery through a deep bow in Slalom, unscripted block knockdown in Workshop, and embodied AI Human play on the Soccer Pitch.
+                Head-to-head 50 Hz BAM M6 MuJoCo evaluation from identical starting states: v4 stateless (left) stays pinned near the origin while v7 History-5 330-D (right, 819 KiB) executes real bipedal foot clearance and horizontal travel across held-out locomotion and bow clips.
               </p>
             </div>
           </div>
@@ -93,11 +93,25 @@
             type="button"
             role="tab"
             aria-selected="true"
+            data-film="v4_vs_v7"
+          >
+            <img src="media/poster_v4_vs_v7.png" alt="Side-by-side real MuJoCo physics comparison of v4 stateless vs v7 history-conditioned stepping" loading="eager" />
+            <span class="film-tab-body">
+              <span class="film-tab-title">01. v4 vs v7 Real Stepping</span>
+              <span class="film-tab-sub">124-D stateless vs 330-D History-5 under backlash &amp; push</span>
+            </span>
+          </button>
+
+          <button
+            class="film-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
             data-film="studio"
           >
-            <img src="media/poster_interactive_studio.png" alt="Interactive Research Studio four-arena preview" loading="eager" />
+            <img src="media/poster_interactive_studio.png" alt="Interactive Research Studio four-arena preview" loading="lazy" />
             <span class="film-tab-body">
-              <span class="film-tab-title">01. Interactive Studio</span>
+              <span class="film-tab-title">02. Interactive Studio</span>
               <span class="film-tab-sub">A* SLAM, Sim2Real lab, striker kick, AI Human pitch</span>
             </span>
           </button>
@@ -111,7 +125,7 @@
           >
             <img src="media/poster_living_cognitive.png" alt="Voice, memory, and policy switching preview" loading="lazy" />
             <span class="film-tab-body">
-              <span class="film-tab-title">02. Voice &amp; Policy Switching</span>
+              <span class="film-tab-title">03. Voice &amp; Policy Switching</span>
               <span class="film-tab-sub">Speech input, ToF clearance, autonomous bow, kick retry</span>
             </span>
           </button>
@@ -125,7 +139,7 @@
           >
             <img src="media/poster_duckmotion_pip.png" alt="Human mocap retargeting side-by-side preview" loading="lazy" />
             <span class="film-tab-body">
-              <span class="film-tab-title">03. Human Mocap to Duck (PiP)</span>
+              <span class="film-tab-title">04. Human Mocap to Duck (PiP)</span>
               <span class="film-tab-sub">Reference human clips tracked zero-shot at 50 Hz</span>
             </span>
           </button>
@@ -139,7 +153,7 @@
           >
             <img src="media/poster_red_ball_physics.png" alt="Skill chaining and unscripted ball physics preview" loading="lazy" />
             <span class="film-tab-body">
-              <span class="film-tab-title">04. Skill Chaining &amp; Ball Physics</span>
+              <span class="film-tab-title">05. Skill Chaining &amp; Ball Physics</span>
               <span class="film-tab-sub">Bow, somersaults, and unscripted ball-to-tower impact</span>
             </span>
           </button>
@@ -151,9 +165,9 @@
             aria-selected="false"
             data-film="arena"
           >
-            <img src="media/poster_arena_grand_slam.png" alt="Pollen Robotics Microduck Arena benchmarks preview" loading="lazy" />
+            <img src="media/poster_pollen_arena.png" alt="Pollen Robotics Microduck Arena benchmarks preview" loading="lazy" />
             <span class="film-tab-body">
-              <span class="film-tab-title">05. Pollen Arena Benchmarks</span>
+              <span class="film-tab-title">06. Pollen Arena Benchmarks</span>
               <span class="film-tab-sub">Tug-of-war, sock heist, hill climb, and sprint runs</span>
             </span>
           </button>
@@ -263,6 +277,7 @@
             <div class="toolbar-group">
               <label for="dataset-mode">Evaluation Bank</label>
               <select id="dataset-mode">
+                <option value="v7_audit" selected>v7_pi_fast Split Audit (330-D)</option>
                 <option value="v3_85">85-Clip Zero-Shot (v3_5k)</option>
                 <option value="v5_top10">Top 10 Lift Audit (v5_expressive)</option>
               </select>
@@ -336,7 +351,7 @@
         <div class="section-head">
           <h2>How to Use It</h2>
           <p class="section-lead">
-            Pull the 521 KiB ONNX model directly in Python, evaluate your own <code>.bvh</code> or <code>.mp4</code> clips via the CLI, run the interactive local MuJoCo sandbox or <code>microduck-bench --motion-audit</code>, or package a verified deployment bundle for factory Rockchip RK3566 or Raspberry Pi CM4/CM5 hardware.
+            Pull the 819 KiB <code>v7_pi_fast</code> ONNX model directly in Python, evaluate your own <code>.bvh</code> or <code>.mp4</code> clips via the CLI, run the interactive local MuJoCo sandbox or <code>microduck-bench --motion-audit</code>, or package a verified deployment bundle for factory Rockchip RK3566 or Raspberry Pi CM4/CM5 hardware.
           </p>
         </div>
 
@@ -346,7 +361,7 @@
               <button class="code-tab is-active" type="button" role="tab" aria-selected="true" data-code="python">Python (HF Hub)</button>
               <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="cli">Video-to-Duck CLI</button>
               <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="sandbox">Interactive Studio</button>
-              <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="cm4">Raspberry Pi CM4</button>
+              <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="cm4">RK3566 / CM4</button>
             </div>
             <button class="copy-btn" type="button" id="copy-code-btn">Copy snippet</button>
           </div>

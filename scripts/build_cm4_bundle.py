@@ -2,7 +2,7 @@
 
 Packages:
   - Lightweight `microduck_brain/` Python runtime (no PyTorch or MuJoCo required on CM4)
-  - Flagship `521 KiB` Universal DuckMotion Pi-Fast ONNX (`v6_pi_fast` if present, else `v4_pi_fast`)
+  - Flagship `819 KiB` Universal DuckMotion `v7_pi_fast` (330-D history-conditioned) + `v4_pi_fast` fallback
   - Official Dec 2026 `mouth-v1` 15-DOF ONNX skill suite
   - `head_camera_detector_sim2real_s.onnx` pure-RGB detector
   - Core 3 real-time Linux kernel & systemd units (`robotd.service`, `realtime.slice`, `99-realtime.conf`)
@@ -36,18 +36,21 @@ CORE_FILES: tuple[str, ...] = (
     "src/robotd_main.cpp",
     "src/bt_bridge_node.cpp",
     "systemd/robotd.service",
+    "systemd/microduck-brain.service",
     "systemd/realtime.slice",
     "systemd/10-cpu-affinity.conf",
     "sysctl/99-realtime.conf",
     "scripts/shield_rt_cores.sh",
     "scripts/check_physical_duck.py",
     "scripts/run_physical_microduck.py",
+    "docs/day1_bringup_checklist.md",
     "docs/physical_robot_setup.md",
     "docs/rk3566_pollen_deployment.md",
     "tests/golden_vectors/microduck_golden_vectors.json",
 )
 
 ONNX_ASSETS_COMMON: tuple[str, ...] = (
+    "models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx",
     "models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx",
     "models/universal_duckmotion/v3_5k/universal_mocap_5k_held_out.npz",
     "models/official_pollen_v2026_12/velocity_mouth_v1.onnx",
@@ -65,7 +68,7 @@ RK3566_INT8_ASSETS: tuple[str, ...] = (
 )
 
 OPTIONAL_ONNX_ASSETS: tuple[str, ...] = (
-    "models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx",
+    "models/universal_duckmotion/v7_pi_fast/universal_mocap_5k_held_out_v7_filtered.npz",
     "models/universal_duckmotion/v6_pi_fast/universal_duckmotion_v6_pi_fast.onnx",
     "models/colab_visuomotor/headcam_act_soccer_policy_v4.onnx",
     "models/colab_visuomotor/headcam_soccer_policy_v4.onnx",

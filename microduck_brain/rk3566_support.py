@@ -210,6 +210,7 @@ def generate_rknn_conversion_script(
     """Emit a self-contained `rknn-toolkit2` conversion script for RK3566 INT8 NPU deployment."""
     return f'''#!/usr/bin/env python3
 """Auto-generated RKNN-Toolkit2 INT8 conversion script for Rockchip {target_platform.upper()} NPU."""
+import os
 from pathlib import Path
 from rknn.api import RKNN
 
@@ -219,6 +220,8 @@ RKNN_MODEL = HERE / "{rknn_filename}"
 DATASET_TXT = HERE / "calib_images.txt"
 
 def main() -> None:
+    # Ensure relative `calib/*.jpg` paths inside calib_images.txt resolve from ANY working directory!
+    os.chdir(HERE)
     if not ONNX_MODEL.is_file():
         raise FileNotFoundError(f"Missing staged FP32 ONNX model: {{ONNX_MODEL}}")
     if not DATASET_TXT.is_file():
@@ -322,8 +325,8 @@ def quantize_detector_onnx_int8(
     sha = hashlib.sha256(dst.read_bytes()).hexdigest()[:16]
     return {
         "quantization_mode": "dynamic_weight_only_quint8",
-        "source_onnx": str(src),
-        "quantized_onnx": str(dst),
+        "source_onnx": src.name,
+        "quantized_onnx": dst.name,
         "quantized_sha256_16": sha,
         "fp32_mib": round(fp_bytes / (1024 * 1024), 2),
         "int8_mib": round(q_bytes / (1024 * 1024), 2),

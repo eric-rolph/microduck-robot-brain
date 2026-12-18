@@ -1,5 +1,8 @@
 [Unit]
-Description=Microduck Real-Time Motor Control Daemon (robotd)
+Description=Microduck Brain C++20 Real-Time Motor Control Daemon (CM4 / Standalone)
+# NOTE: On Pollen RK3566 factory images, keep Pollen's Rust `robotd` active for Dynamixel bus I/O
+# and run microduck_brain over the factory microduck-sdk/Zenoh bridge. Install this unit ONLY on
+# Raspberry Pi CM4 standalone deployments where this C++20 daemon owns the TTL bus directly.
 Slice=realtime.slice
 DefaultDependencies=no
 After=local-fs.target systemd-sysctl.service
@@ -8,22 +11,26 @@ Conflicts=shutdown.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/robotd
+User=duck
+Group=duck
+SupplementaryGroups=dialout
+WorkingDirectory=/home/duck/microduck-robot-brain
+ExecStart=/usr/local/bin/robotd --onnx /home/duck/microduck-robot-brain/models/official_pollen_v2026_12/velocity_mouth_v1.onnx --calib /home/duck/microduck-robot-brain/config/hardware_calibration.json --transport dynamixel --dxl-port /dev/ttyAMA0 --max-slew 0.24 --require-onnx
 Restart=always
 RestartSec=500ms
 KillMode=process
 
-# Real-time scheduling configuration
+# Real-time scheduling configuration (priority 80 stays safely below kernel IRQ/ksoftirqd threads)
 CPUSchedulingPolicy=fifo
-CPUSchedulingPriority=99
+CPUSchedulingPriority=80
 CPUSchedulingResetOnFork=true
 
-# CPU pinning: Core 3 dedicated to 50-100 Hz motor control loop on 4-core Raspberry Pi CM4 (cores 0-3)
+# CPU pinning: Core 3 dedicated to 50 Hz motor control loop on 4-core Raspberry Pi CM4 (cores 0-3)
 CPUAffinity=3
 
 # Memory locking: removes limits so mlockall() succeeds and prevents page fault jitter
 LimitMEMLOCK=infinity
-LimitRTPRIO=99
+LimitRTPRIO=80
 
 # Linux capabilities for RT scheduling and IPC memory locking without full root
 AmbientCapabilities=CAP_SYS_NICE CAP_IPC_LOCK
