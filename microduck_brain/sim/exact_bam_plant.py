@@ -169,11 +169,19 @@ class ExactBamPlant:
         if jnames != OFFICIAL_JOINT_NAMES:
             raise ValueError(f"Actuator joint order mismatch: {jnames}")
 
-        if self.randomization.friction_scale != 1.0:
-            for gname in FOOT_GEOMS:
-                gid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, gname)
-                if gid >= 0:
-                    self.model.geom_friction[gid, 0] *= self.randomization.friction_scale
+        self.floor_geom_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+        if self.floor_geom_id < 0:
+            for gid in range(self.model.ngeom):
+                if int(self.model.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_PLANE):
+                    self.floor_geom_id = gid
+                    break
+
+        self._nominal_geom_friction = self.model.geom_friction.copy()
+        for gname in FOOT_GEOMS:
+            gid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+            if gid >= 0:
+                self.model.geom_priority[gid] = max(int(self.model.geom_priority[gid]), 1)
+        self._apply_friction_scale(self.randomization.friction_scale)
 
         self.qadr = np.array([self.model.jnt_qposadr[self.model.actuator_trnid[i, 0]] for i in range(self.model.nu)])
         self.dadr = np.array([self.model.jnt_dofadr[self.model.actuator_trnid[i, 0]] for i in range(self.model.nu)])
@@ -198,14 +206,22 @@ class ExactBamPlant:
         self.last_action = np.zeros(14, dtype=np.float32)
         self.reset_stand()
 
-    def apply_randomization(self, randomization: PlantRandomization) -> None:
-        """UpdateKp/viscous/friction scales in-place without recompiling MjSpec."""
-        # Restore base foot friction before applying new scale
-        ratio = randomization.friction_scale / max(self.randomization.friction_scale, 1e-8)
+    def _apply_friction_scale(self, friction_scale: float) -> None:
+        """Apply friction scaling to both foot geoms and floor so MuJoCo contact mixing honors < 1.0."""
+        scale = max(0.0, float(friction_scale))
+        self.model.geom_friction[:] = self._nominal_geom_friction
         for gname in FOOT_GEOMS:
             gid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, gname)
             if gid >= 0:
-                self.model.geom_friction[gid, 0] *= ratio
+                self.model.geom_friction[gid, 0] = self._nominal_geom_friction[gid, 0] * scale
+        if self.floor_geom_id >= 0:
+            self.model.geom_friction[self.floor_geom_id, 0] = (
+                self._nominal_geom_friction[self.floor_geom_id, 0] * scale
+            )
+
+    def apply_randomization(self, randomization: PlantRandomization) -> None:
+        """Update Kp/viscous/friction scales in-place without recompiling MjSpec."""
+        self._apply_friction_scale(randomization.friction_scale)
         self.randomization = randomization
         self.kp = XL330_M6_PARAMS["kp_fw"] * randomization.kp_scale
         self.p["friction_viscous"] = XL330_M6_PARAMS["friction_viscous"] * randomization.viscous_scale
