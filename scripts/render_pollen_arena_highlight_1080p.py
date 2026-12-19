@@ -22,7 +22,6 @@ import sys
 import time
 from typing import Any, Optional
 
-import imageio_ffmpeg
 import mujoco
 import numpy as np
 import onnxruntime as ort
@@ -76,6 +75,7 @@ from scripts.video_studio_utils import (
     fit_font_no_ellipsis,
     load_font,
     mix_voiceovers_with_ducked_music,
+    resolve_ffmpeg_exe,
     synth_sfx_chime,
     synth_sfx_kick_thump,
     synth_sfx_whistle,
@@ -1166,7 +1166,7 @@ def main() -> int:
             return tx if (st <= gt <= en) else ""
         return _fn
 
-    ffmpeg_exe = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+    ffmpeg_exe = resolve_ffmpeg_exe()
     raw_vid = tmp_dir / "arena_raw.mp4"
     proc = subprocess.Popen(
         [

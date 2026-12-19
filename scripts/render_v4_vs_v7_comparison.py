@@ -35,7 +35,6 @@ import sys
 import time
 from typing import Any, Optional
 
-import imageio_ffmpeg
 import mujoco
 import numpy as np
 from PIL import Image, ImageDraw
@@ -58,6 +57,7 @@ from scripts.video_studio_utils import (
     assert_clean_overlay_texts,
     encode_master_and_web_mp4,
     fit_font_no_ellipsis,
+    resolve_ffmpeg_exe,
     load_font,
     mix_voiceovers_with_ducked_music,
     synth_sfx_chime,
@@ -686,7 +686,7 @@ def render_comparison(
     tr_v7 = [int(m_v7.geom(f"trail_dot_{i}").id) for i in range(N_TRAIL_DOTS)]
     pu_v7 = (int(m_v7.geom("push_shaft").id), int(m_v7.geom("push_tip").id), int(m_v7.geom("push_ring").id))
 
-    ffmpeg_exe = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+    ffmpeg_exe = resolve_ffmpeg_exe()
     raw_vid = tmp_dir / "v01_raw.mp4"
     proc = subprocess.Popen(
         [

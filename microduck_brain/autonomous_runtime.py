@@ -188,6 +188,7 @@ class AutonomousMicroduckRuntime:
         self._last_action = np.zeros(15, dtype=np.float32)
         self._prev_qvel = np.zeros(15, dtype=np.float32)
         self._last_cmd_vel = (0.0, 0.0)
+        self._last_cmd_twist: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._step_min_ball_range_m: Optional[float] = None
         self._approach_grace_ticks: int = 0
         self._kick_settle_ticks: int = 0
@@ -240,11 +241,13 @@ class AutonomousMicroduckRuntime:
         cmd[1] = float(np.clip(vy, -0.28, 0.28))
         cmd[2] = float(np.clip(vyaw, -2.5, 2.5))
         self._last_cmd_vel = (float(cmd[0]), float(cmd[1]))
+        self._last_cmd_twist = (float(cmd[0]), float(cmd[1]), float(cmd[2]))
         return self._skills["velocity"].infer(obs, self._prev_qvel, self._last_action, cmd)
 
     def _step_episodic(
         self, skill_key: str, obs: RobotObservation, local_k: int, total_k: int, *, use_phase: bool
     ) -> tuple[np.ndarray, np.ndarray]:
+        self._last_cmd_twist = (0.0, 0.0, 0.0)
         pol = self._skills[skill_key]
         if use_phase:
             phi = local_k / float(max(1, total_k))
@@ -729,16 +732,30 @@ class AutonomousMicroduckRuntime:
         max_duration_s: Optional[float] = None,
     ) -> None:
         """Run the 50 Hz autonomous life loop live on a physical Pollen Microduck."""
-        from .pollen_bridge import PollenRobotdClient, PollenTofdClient
+        from .pollen_bridge import PollenRobotdClient, PollenTofClient
 
         robotd = PollenRobotdClient(robotd_endpoint)
-        tofd = PollenTofdClient(tofd_endpoint)
+        tofd = PollenTofClient(tofd_endpoint)
         if not robotd.connect():
             raise ConnectionError(f"Could not connect to Pollen robotd at {robotd_endpoint}")
+        if hasattr(robotd, "hello"):
+            robotd.hello("duckbrain")
+        if hasattr(robotd, "subscribe_state"):
+            robotd.subscribe_state(lambda _s: None, hz=50)
         tofd.connect()  # Optional: gracefully degrades if ToF daemon not present
 
         if enable_mic:
             self.audio_bus.start_microphone_listener()
+
+        _episodic_skill_map = {
+            "KICK_BALL": "ball_kick_left",
+            "SOMERSAULT": "somersault",
+            "FALL_RECOVER": "somersault",
+            "DEEP_BOW": "bow",
+            "SPIN": "spin",
+        }
+        last_dispatched_skill_sig: Optional[tuple[str, str, int, int]] = None
+        stop_sent = False
 
         t0 = time.monotonic()
         try:
@@ -750,28 +767,96 @@ class AutonomousMicroduckRuntime:
 
                 rstate = robotd.last_state or {}
                 self.world.update_from_robot_state(rstate)
-                if getattr(tofd, "last_frame", None):
-                    self.world.update_from_tof_frame(tofd.last_frame)
+                tof_frame = getattr(tofd, "last_tof_frame", None)
+                if tof_frame:
+                    self.world.update_from_tof_frame(tof_frame)
 
-                joints = rstate.get("joints", {})
-                qpos = np.asarray(joints.get("position", self.default_q), dtype=np.float64)[:15]
-                qvel = np.asarray(joints.get("velocity", np.zeros(15)), dtype=np.float64)[:15]
-                imu = rstate.get("imu", {})
-                gyro = np.asarray(imu.get("gyro", [0.0, 0.0, 0.0]), dtype=np.float64)[:3]
-                grav = np.asarray(rstate.get("safety", {}).get("gravity", [0.0, 0.0, -1.0]), dtype=np.float64)[:3]
+                joints = rstate.get("joints", {}) if isinstance(rstate.get("joints"), dict) else {}
+                raw_qpos = joints.get("absolute_position")
+                if raw_qpos is None:
+                    raw_qpos = joints.get("position")
+                if raw_qpos is not None:
+                    qpos_arr = np.asarray(raw_qpos, dtype=np.float64).reshape(-1)
+                    if qpos_arr.size == 14:
+                        qpos = np.insert(qpos_arr, 9, float(self.default_q[9]))
+                    elif qpos_arr.size >= 15:
+                        qpos = qpos_arr[:15]
+                    else:
+                        qpos = self.default_q.copy()
+                        qpos[: qpos_arr.size] = qpos_arr
+                else:
+                    qpos = self.default_q.copy()
+
+                raw_qvel = joints.get("velocity")
+                if raw_qvel is not None:
+                    qvel_arr = np.asarray(raw_qvel, dtype=np.float64).reshape(-1)
+                    if qvel_arr.size == 14:
+                        qvel = np.insert(qvel_arr, 9, 0.0)
+                    elif qvel_arr.size >= 15:
+                        qvel = qvel_arr[:15]
+                    else:
+                        qvel = np.zeros(15, dtype=np.float64)
+                        qvel[: qvel_arr.size] = qvel_arr
+                else:
+                    qvel = np.zeros(15, dtype=np.float64)
+
+                imu = rstate.get("imu", {}) if isinstance(rstate.get("imu"), dict) else {}
+                safety = rstate.get("safety", {}) if isinstance(rstate.get("safety"), dict) else {}
+                raw_gyro = imu.get("gyro") if imu.get("gyro") is not None else safety.get("gyro")
+                raw_grav = safety.get("gravity") if safety.get("gravity") is not None else imu.get("gravity")
+                gyro = np.asarray(raw_gyro if raw_gyro is not None else [0.0, 0.0, 0.0], dtype=np.float64)[:3]
+                grav = np.asarray(raw_grav if raw_grav is not None else [0.0, 0.0, -1.0], dtype=np.float64)[:3]
 
                 res = self.step_tick(RobotObservation(qpos_15=qpos, qvel_15=qvel, gyro_3=gyro, grav_3=grav, now_s=elapsed))
                 if res.decision.voice_cue:
                     self.audio_bus.play_duck_chirp_async(res.decision.voice_cue)
 
-                # Send 15-DOF position targets to robotd if supported
-                if hasattr(robotd, "send_joint_targets"):
-                    robotd.send_joint_targets(res.ctrl_target_15.tolist())
+                step_kind = res.decision.active_step.kind
+                safety_halt = (
+                    self.world.is_brownout_risk
+                    or self.world.is_fallen
+                    or res.balance_arrest_active
+                    or step_kind == "STOP"
+                )
+                if safety_halt:
+                    if not stop_sent:
+                        robotd.stop()
+                        stop_sent = True
+                    else:
+                        robotd.move(0.0, 0.0, 0.0)
+                elif hasattr(robotd, "is_pad_driving") and robotd.is_pad_driving():
+                    stop_sent = False
+                elif step_kind in _episodic_skill_map or step_kind == "DUCKMOTION_MOOD":
+                    stop_sent = False
+                    if self._active_step_sig != last_dispatched_skill_sig:
+                        if step_kind == "DUCKMOTION_MOOD":
+                            skill_name = (res.decision.active_step.target or "bow").replace("proud_bow", "bow")
+                        else:
+                            skill_name = _episodic_skill_map[step_kind]
+                        robotd.do_skill(skill_name)
+                        last_dispatched_skill_sig = self._active_step_sig
+                else:
+                    stop_sent = False
+                    vx, vy, vyaw = self._last_cmd_twist
+                    robotd.move(vx=float(vx), vy=float(vy), vyaw=float(vyaw))
+                    head_cmd = res.ctrl_target_15[5:9] - self.default_q[5:9]
+                    robotd.head(
+                        neck_pitch=float(head_cmd[0]),
+                        head_pitch=float(head_cmd[1]),
+                        head_yaw=float(head_cmd[2]),
+                        head_roll=float(head_cmd[3]),
+                    )
+                    mouth_open = float(np.clip((res.ctrl_target_15[9] - self.default_q[9]) / 0.44, 0.0, 1.0))
+                    robotd.mouth(mouth_open)
 
                 sleep_s = DT_CTRL - (time.monotonic() - tick_start)
                 if sleep_s > 0.0:
                     time.sleep(sleep_s)
         finally:
+            try:
+                robotd.stop()
+            except Exception:
+                pass
             self.audio_bus.stop_microphone_listener()
             tofd.close()
             robotd.close()
