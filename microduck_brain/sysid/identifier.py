@@ -92,12 +92,20 @@ def identify_transport_latency_ticks(
     pre_baseline = float(np.median(m[max(0, step_tick - 6) : step_tick])) if step_tick > 1 else float(m[0])
     pre_std = float(np.std(m[max(0, step_tick - 6) : step_tick])) if step_tick > 2 else 0.002
     thresh = max(0.008, 3.8 * pre_std)
+    step_delta = float(c[min(len(c) - 1, step_tick)] - c[max(0, step_tick - 1)])
+    step_dir = 1.0 if step_delta >= 0.0 else -1.0
     onset_lag = None
     for lag in range(0, max_lag_ticks + 2):
         idx = step_tick + lag
-        if idx < len(m) and abs(float(m[idx]) - pre_baseline) > thresh:
-            onset_lag = lag
-            break
+        if idx < len(m):
+            dev = (float(m[idx]) - pre_baseline) * step_dir
+            jump = (float(m[idx]) - float(m[idx - 1])) * step_dir if idx > 0 else dev
+            confirmed_jump = jump > thresh and (
+                idx + 1 >= len(m) or (float(m[idx + 1]) - float(m[idx])) * step_dir > thresh
+            )
+            if dev > thresh or confirmed_jump:
+                onset_lag = lag
+                break
 
     est_ticks = int(onset_lag) if onset_lag is not None else 1
     return {

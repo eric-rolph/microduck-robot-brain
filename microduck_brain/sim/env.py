@@ -57,7 +57,8 @@ class MicroduckMuJoCoEnv:
         self.xml_path = str(xml_path)
         if self.use_exact_bam:
             p = XL330_M6_PARAMS
-            force_limit = p["vin"] * p["kt"] / p["R"]
+            max_v = max(p["vin"], float(bam_config.v_open_circuit) if bam_config is not None else BamM6Config().v_open_circuit, 8.4)
+            force_limit = max_v * p["kt"] / p["R"]
             spec = mujoco.MjSpec.from_file(self.xml_path)
             for act in spec.actuators:
                 tgt = act.target
@@ -98,6 +99,9 @@ class MicroduckMuJoCoEnv:
 
         # BAM M6 actuator model
         self.bam = BamM6ActuatorModel(num_actuators=self.model.nu, config=bam_config)
+        self._base_actuator_kp = np.full(self.model.nu, float(self.bam.cfg.kp), dtype=np.float64)
+        self._base_actuator_kv = np.maximum(0.0, -self.model.actuator_biasprm[:, 2].copy())
+        self._base_actuator_forcerange = self.model.actuator_forcerange.copy()
 
         # Sensor and body IDs
         self.trunk_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "trunk_base")
@@ -264,6 +268,10 @@ class MicroduckMuJoCoEnv:
             self.model.dof_damping[self._servo_dof_adr] = 0.0
             mujoco.mj_forward(self.model, self.data)
         else:
+            self.model.actuator_gainprm[:, 0] = self._base_actuator_kp
+            self.model.actuator_biasprm[:, 1] = -self._base_actuator_kp
+            self.model.actuator_biasprm[:, 2] = -self._base_actuator_kv
+            self.model.actuator_forcerange[:] = self._base_actuator_forcerange
             mujoco.mj_forward(self.model, self.data)
             # Settle robot onto ground plane in nominal STAND pose
             for _ in range(20):
@@ -271,6 +279,22 @@ class MicroduckMuJoCoEnv:
 
         # Reset BAM M6 internal state
         self.bam.reset(initial_targets=DEFAULT_POSE[: self.model.nu])
+        if self.use_exact_bam:
+            p = XL330_M6_PARAMS
+            v_bus = max(self.bam.cfg.v_min, float(self.bam.battery_voltage))
+            stall_lim = v_bus * p["kt"] / p["R"]
+            self.model.actuator_forcerange[:, 0] = -stall_lim
+            self.model.actuator_forcerange[:, 1] = stall_lim
+        else:
+            v_scale = max(self.bam.cfg.v_min, float(self.bam.battery_voltage)) / max(self.bam.cfg.v_nominal, 1e-6)
+            kp_eff = self._base_actuator_kp * v_scale
+            kv_eff = self._base_actuator_kv * v_scale
+            self.model.actuator_gainprm[:, 0] = kp_eff
+            self.model.actuator_biasprm[:, 1] = -kp_eff
+            self.model.actuator_biasprm[:, 2] = -kv_eff
+            init_lim = self.bam.cfg.stall_torque * v_scale
+            self.model.actuator_forcerange[:, 0] = -init_lim
+            self.model.actuator_forcerange[:, 1] = init_lim
         self.last_action = np.zeros(self.model.nu, dtype=np.float32)
         self.step_count = 0
 
@@ -416,11 +440,20 @@ class MicroduckMuJoCoEnv:
                 p = XL330_M6_PARAMS
                 q_s = self.data.qpos[self._servo_qpos_adr]
                 dq_s = self.data.qvel[self._servo_dof_adr]
+                v_bus = max(self.bam.cfg.v_min, float(self.bam.battery_voltage))
                 duty = np.clip((delayed_targets - q_s) * p["kp_fw"] * p["error_gain"], -p["max_pwm"], p["max_pwm"])
-                volts = p["vin"] * duty
-                torque = p["kt"] * volts / p["R"] - (p["kt"] ** 2) * dq_s / p["R"]
+                volts = v_bus * duty
+                stall_lim = v_bus * p["kt"] / p["R"]
+                torque = np.clip(
+                    p["kt"] * volts / p["R"] - (p["kt"] ** 2) * dq_s / p["R"],
+                    -stall_lim,
+                    stall_lim,
+                )
+                self.model.actuator_forcerange[:, 0] = -stall_lim
+                self.model.actuator_forcerange[:, 1] = stall_lim
                 self.data.ctrl[:] = torque
                 self.bam.last_torques = torque.astype(np.float32)
+                self.bam.last_torque_limits = np.full(self.model.nu, stall_lim, dtype=np.float32)
                 self.bam.update_battery_voltage(torque)
 
                 te = -self.data.qfrc_bias[self._servo_dof_adr] + self.data.qfrc_constraint[self._servo_dof_adr]
@@ -446,16 +479,25 @@ class MicroduckMuJoCoEnv:
                 self.model.dof_frictionloss[self._servo_dof_adr] = fl
                 self.model.dof_damping[self._servo_dof_adr] = p["friction_viscous"]
             else:
-                q_enc = self.backlash_mgr.read_encoder_positions(self.data)
-                v_enc = self.backlash_mgr.read_encoder_velocities(self.data)
+                q_servo = self.data.qpos[self._servo_qpos_adr].astype(np.float32)
+                v_servo = self.data.qvel[self._servo_dof_adr].astype(np.float32)
 
                 # BAM M6 computes motor torques, battery sag, and dynamic back-EMF limits
-                self.bam.compute_torques(delayed_targets, q_enc, v_enc, advance_delay=False)
+                # on the actual servo joint coordinates driven by the XML position actuators.
+                self.bam.compute_torques(delayed_targets, q_servo, v_servo, advance_delay=False)
 
-                # Couple BAM dynamic voltage-sag / back-EMF torque limits into MuJoCo's
-                # position actuators while preserving the XML's calibrated chosen_actuator
-                # back-EMF damping (0.053) and baseline frictionloss (0.0048). For full
-                # Stribeck + load-dependent XL330 M6 torque dynamics, set use_exact_bam=True.
+                # Scale MuJoCo position actuator Kp/Kv linearly with V_bus / V_nominal and
+                # couple BAM dynamic voltage-sag / back-EMF torque limits into forcerange
+                # while preserving the XML's calibrated chosen_actuator damping & frictionloss.
+                v_scale = max(self.bam.cfg.v_min, float(self.bam.battery_voltage)) / max(
+                    self.bam.cfg.v_nominal, 1e-6
+                )
+                kp_eff = self._base_actuator_kp * v_scale
+                kv_eff = self._base_actuator_kv * v_scale
+                self.model.actuator_gainprm[:, 0] = kp_eff
+                self.model.actuator_biasprm[:, 1] = -kp_eff
+                self.model.actuator_biasprm[:, 2] = -kv_eff
+
                 dynamic_limits = self.bam.last_torque_limits
                 self.model.actuator_forcerange[:, 0] = -dynamic_limits
                 self.model.actuator_forcerange[:, 1] = dynamic_limits

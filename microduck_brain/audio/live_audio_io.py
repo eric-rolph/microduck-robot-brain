@@ -506,6 +506,7 @@ class LiveAudioInteractionBus:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._asr_thread: Optional[threading.Thread] = None
+        self._play_lock = threading.Lock()
 
     def suppress_mic_for(self, duration_s: float) -> None:
         """Mute VAD capture during self-vocalization to prevent speaker->mic echo loops."""
@@ -623,11 +624,12 @@ class LiveAudioInteractionBus:
         self.suppress_mic_for(dur_s + 0.18)
 
         def _play() -> None:
-            try:
-                import sounddevice as sd
+            with self._play_lock:
+                try:
+                    import sounddevice as sd
 
-                sd.play(pcm, samplerate=synth.SR, blocking=True)
-            except Exception:
-                pass
+                    sd.play(pcm, samplerate=synth.SR, blocking=True)
+                except Exception:
+                    pass
 
         threading.Thread(target=_play, daemon=True).start()

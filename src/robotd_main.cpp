@@ -33,6 +33,34 @@ uint64_t get_time_ns() {
     auto now = std::chrono::steady_clock::now().time_since_epoch();
     return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
 }
+
+bool parse_strict_float(const char* raw, float& out_val) {
+    if (raw == nullptr || raw[0] == '\0') return false;
+    try {
+        size_t idx = 0;
+        const std::string s(raw);
+        const float val = std::stof(s, &idx);
+        if (idx != s.size() || !std::isfinite(val)) return false;
+        out_val = val;
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool parse_strict_int(const char* raw, int& out_val) {
+    if (raw == nullptr || raw[0] == '\0') return false;
+    try {
+        size_t idx = 0;
+        const std::string s(raw);
+        const int val = std::stoi(s, &idx, 10);
+        if (idx != s.size()) return false;
+        out_val = val;
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -49,29 +77,73 @@ int main(int argc, char** argv) {
     int benchmark_iters = 0;
     uint64_t max_ticks = 0;
 
+    auto require_arg = [&](int& idx, const std::string& flag) -> const char* {
+        if (idx + 1 >= argc) {
+            std::cerr << "[robotd] ERROR: missing argument value for " << flag << "\n";
+            return nullptr;
+        }
+        return argv[++idx];
+    };
+
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--onnx" && i + 1 < argc) {
-            onnx_path = argv[++i];
-        } else if (arg == "--calib" && i + 1 < argc) {
-            calib_path = argv[++i];
-        } else if (arg == "--transport" && i + 1 < argc) {
-            transport_mode = argv[++i];
-        } else if (arg == "--dxl-port" && i + 1 < argc) {
-            dxl_port = argv[++i];
-        } else if (arg == "--shm-name" && i + 1 < argc) {
-            shm_name = argv[++i];
-        } else if (arg == "--max-slew" && i + 1 < argc) {
-            const float v = std::stof(argv[++i]);
-            max_slew_rad = (v <= 0.0f) ? 0.0f : std::max(0.05f, v);
-        } else if (arg == "--benchmark" && i + 1 < argc) {
-            benchmark_iters = std::max(1, std::stoi(argv[++i]));
-        } else if (arg == "--max-ticks" && i + 1 < argc) {
-            max_ticks = static_cast<uint64_t>(std::max(0, std::stoi(argv[++i])));
-        } else if (arg == "--verify-golden" && i + 1 < argc) {
-            verify_golden_path = argv[++i];
-        } else if (arg == "--ort-lib" && i + 1 < argc) {
-            ort_lib_path = argv[++i];
+        if (arg == "--onnx") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            onnx_path = raw;
+        } else if (arg == "--calib") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            calib_path = raw;
+        } else if (arg == "--transport") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            transport_mode = raw;
+            if (transport_mode != "shm" && transport_mode != "dynamixel" && transport_mode != "synthetic" && transport_mode != "stdio") {
+                std::cerr << "[robotd] ERROR: unsupported --transport '" << transport_mode
+                          << "' (expected shm|dynamixel|synthetic|stdio)\n";
+                return 1;
+            }
+        } else if (arg == "--dxl-port") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            dxl_port = raw;
+        } else if (arg == "--shm-name") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            shm_name = raw;
+        } else if (arg == "--max-slew") {
+            const char* raw = require_arg(i, arg);
+            float v = 0.0f;
+            if (!raw || !parse_strict_float(raw, v) || v < 0.0f || v > 3.15f) {
+                std::cerr << "[robotd] ERROR: invalid --max-slew value (expected finite float in [0.0, 3.15] rad)\n";
+                return 1;
+            }
+            max_slew_rad = (v == 0.0f) ? 0.0f : std::max(0.05f, v);
+        } else if (arg == "--benchmark") {
+            const char* raw = require_arg(i, arg);
+            int n = 0;
+            if (!raw || !parse_strict_int(raw, n) || n < 1) {
+                std::cerr << "[robotd] ERROR: invalid --benchmark value (expected integer >= 1)\n";
+                return 1;
+            }
+            benchmark_iters = n;
+        } else if (arg == "--max-ticks") {
+            const char* raw = require_arg(i, arg);
+            int n = 0;
+            if (!raw || !parse_strict_int(raw, n) || n < 0) {
+                std::cerr << "[robotd] ERROR: invalid --max-ticks value (expected integer >= 0)\n";
+                return 1;
+            }
+            max_ticks = static_cast<uint64_t>(n);
+        } else if (arg == "--verify-golden") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            verify_golden_path = raw;
+        } else if (arg == "--ort-lib") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            ort_lib_path = raw;
         } else if (arg == "--require-onnx") {
             require_onnx = true;
         } else if (arg == "--verbose-heartbeat") {
@@ -82,6 +154,9 @@ int main(int argc, char** argv) {
                          "[--max-slew <rad>] [--max-ticks <n>] [--benchmark <iters>] [--verify-golden <golden.json>] "
                          "[--ort-lib <onnxruntime.dll|libonnxruntime.so>] [--require-onnx] [--verbose-heartbeat]\n";
             return 0;
+        } else {
+            std::cerr << "[robotd] ERROR: unknown argument '" << arg << "'\n";
+            return 1;
         }
     }
 
@@ -454,9 +529,12 @@ int main(int argc, char** argv) {
 
         const bool tilt_arrest = sensor_ok && (tilt_deg > BALANCE_ARREST_DEG);
         const bool arrest = (!sensor_ok) || estop || tilt_arrest || brownout_latched || fall_latched;
+        const bool policy_mode_mismatch = (is_v7_330 && cmd.policy_mode != 1)
+            || (is_vel_65 && cmd.policy_mode != 0);
         const bool hard_safe_override = (!sensor_ok) || estop || brownout_latched || fall_latched
-            || (is_v7_330 && (tilt_deg > V7_HARD_ARREST_DEG || timed_out || cmd.policy_mode != 1));
-        if (arrest) {
+            || policy_mode_mismatch
+            || (is_v7_330 && (tilt_deg > V7_HARD_ARREST_DEG || timed_out));
+        if (arrest || policy_mode_mismatch) {
             cmd.vx = 0.0f;
             cmd.vy = 0.0f;
             cmd.wz = 0.0f;

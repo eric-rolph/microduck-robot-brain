@@ -53,6 +53,10 @@ def test_pollen_client_subscribe_rejects_jsonrpc_error():
 
     assert client.subscribe_state(lambda _state: None) is False
 
+    # JSON-RPC 2.0 responses with explicit `"error": null` must still succeed
+    mock_sock.recv.return_value = b'{"jsonrpc":"2.0","id":2,"error":null,"result":{"subscribed":true}}\n'
+    assert client.subscribe_state(lambda _state: None, hz=50) is True
+
 
 def test_pollen_client_ignores_untracked_late_replies():
     client = PollenRobotdClient()

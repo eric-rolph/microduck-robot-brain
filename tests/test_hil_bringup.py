@@ -51,8 +51,10 @@ def _find_ort_lib() -> Path:
         p = capi / name
         if p.is_file():
             return p
-    for p in capi.glob("*onnxruntime*"):
-        if p.is_file() and p.suffix in (".dll", ".so", ".dylib"):
+    for p in sorted(capi.glob("*onnxruntime*")):
+        if not p.is_file() or "_providers_" in p.name:
+            continue
+        if p.suffix == ".dll" or "libonnxruntime.so" in p.name or (p.name.startswith("libonnxruntime") and p.suffix == ".dylib"):
             return p
     return capi / "onnxruntime.dll"
 
@@ -511,3 +513,22 @@ def test_cpp20_robotd_shm_watchdog_and_bad_calib_rejection(tmp_path: Path) -> No
     assert r_shm.returncode == 0, f"robotd --transport shm failed:\n{r_shm.stdout}\n{r_shm.stderr}"
     assert "hal=shm_hil_sim" in r_shm.stdout
     assert "Heartbeat:" not in r_shm.stdout, "Blocking Heartbeat stdout should be disabled by default in RT loop!"
+
+    # 3. Invalid / out-of-range CLI numeric flags MUST fail cleanly (exit 1, never uncaught exception/abort)
+    bad_cli_cases = [
+        ["--max-slew", "abc"],
+        ["--max-slew", "-0.5"],
+        ["--max-slew", "nan"],
+        ["--max-slew", "inf"],
+        ["--max-slew", "9.0"],
+        ["--max-slew"],
+        ["--benchmark", "0"],
+        ["--benchmark", "999999999999999"],
+        ["--max-ticks", "-1"],
+        ["--max-ticks", "10abc"],
+        ["--transport", "bogus"],
+    ]
+    for cli_args in bad_cli_cases:
+        r_cli = subprocess.run([str(exe), *cli_args], capture_output=True, text=True, check=False, timeout=10)
+        assert r_cli.returncode == 1, f"Expected clean exit=1 for bad args {cli_args}, got {r_cli.returncode}: {r_cli.stderr}"
+        assert "ERROR:" in r_cli.stderr

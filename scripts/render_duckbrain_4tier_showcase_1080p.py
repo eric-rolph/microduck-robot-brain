@@ -31,7 +31,6 @@ import sys
 import time
 from typing import Any, Optional
 
-import imageio_ffmpeg
 import mujoco
 import numpy as np
 import onnxruntime as ort
@@ -56,6 +55,7 @@ from scripts.video_studio_utils import (
     fit_font_no_ellipsis,
     load_font,
     mix_voiceovers_with_ducked_music,
+    resolve_ffmpeg_exe,
     synth_sfx_chime,
     synth_sfx_footstep,
     synth_sfx_kick_thump,
@@ -906,7 +906,7 @@ def main() -> int:
     cam_look = np.array([0.36, 0.0, 0.14], dtype=np.float64)
     cam_dist, cam_az, cam_el = 1.62, 102.0, -18.0
 
-    ffmpeg_exe = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+    ffmpeg_exe = resolve_ffmpeg_exe()
     raw_vid = tmp_dir / "v05_raw.mp4"
     proc = subprocess.Popen(
         [

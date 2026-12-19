@@ -399,10 +399,53 @@ public:
         if (s_ort_ready) return true;
 
         std::vector<std::string> candidates;
-        if (!explicit_lib_path.empty()) candidates.push_back(explicit_lib_path);
-        if (const char* env_p = std::getenv("MICRODUCK_ORT_LIB"); env_p && env_p[0] != '\0') {
-            candidates.emplace_back(env_p);
+        if (!explicit_lib_path.empty()) {
+            candidates.push_back(explicit_lib_path);
+        } else {
+#ifdef _WIN32
+            char env_buf[4096]{};
+            const DWORD env_len = GetEnvironmentVariableA("MICRODUCK_ORT_LIB", env_buf, static_cast<DWORD>(sizeof(env_buf)));
+            if (env_len > 0 && env_len < sizeof(env_buf)) {
+                candidates.emplace_back(env_buf, env_len);
+            }
+#else
+            if (const char* env_p = std::getenv("MICRODUCK_ORT_LIB"); env_p && env_p[0] != '\0') {
+                candidates.emplace_back(env_p);
+            }
+#endif
         }
+        const size_t n_explicit = candidates.size();
+
+        auto resolve_api = [](const OrtApiBase* base, const std::string& cand, std::string& out_err) -> const OrtApi* {
+            std::vector<uint32_t> compat_versions;
+            compat_versions.push_back(ORT_API_VERSION);
+            for (uint32_t v : {20u, 19u, 18u, 17u}) {
+                if (v <= ORT_API_VERSION && v != ORT_API_VERSION) compat_versions.push_back(v);
+            }
+            for (uint32_t v : compat_versions) {
+                if (const OrtApi* api = base->GetApi(v)) return api;
+            }
+            const char* ver_str = (base->GetVersionString != nullptr) ? base->GetVersionString() : nullptr;
+            uint32_t hint_minor = 0;
+            if (ver_str != nullptr) {
+                const char* dot = std::strchr(ver_str, '.');
+                if (dot != nullptr && std::isdigit(static_cast<unsigned char>(dot[1]))) {
+                    hint_minor = static_cast<uint32_t>(std::strtoul(dot + 1, nullptr, 10));
+                }
+            }
+            if (hint_minor > ORT_API_VERSION && hint_minor <= 64u) {
+                if (const OrtApi* api = base->GetApi(hint_minor)) return api;
+            }
+            for (uint32_t v = ORT_API_VERSION + 1u; v <= 48u; ++v) {
+                if (v == hint_minor) continue;
+                if (const OrtApi* api = base->GetApi(v)) return api;
+            }
+            out_err = "GetApi failed for '" + cand + "' (ort_version="
+                + std::string(ver_str ? ver_str : "unknown")
+                + ", header_ORT_API_VERSION=" + std::to_string(ORT_API_VERSION) + ")";
+            return nullptr;
+        };
+
 #ifdef _WIN32
         auto utf8_to_wide = [](const std::string& s) -> std::wstring {
             if (s.empty()) return {};
@@ -412,55 +455,135 @@ public:
             MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
             return w;
         };
-        auto resolve_api = [](const OrtApiBase* base) -> const OrtApi* {
-            const uint32_t versions[] = {ORT_API_VERSION, 20u, 19u, 18u, 17u};
-            for (uint32_t v : versions) {
-                if (v > ORT_API_VERSION) continue;
-                if (const OrtApi* api = base->GetApi(v)) return api;
-            }
-            return nullptr;
-        };
-        candidates.push_back("onnxruntime.dll");
-        for (const auto& cand : candidates) {
+        if (explicit_lib_path.empty()) {
+            candidates.push_back("onnxruntime.dll");
+        }
+        std::vector<std::string> errors;
+        for (size_t idx = 0; idx < candidates.size(); ++idx) {
+            const auto& cand = candidates[idx];
+            if (cand.empty()) continue;
             std::wstring wcand = utf8_to_wide(cand);
+            SetLastError(0);
             HMODULE h = LoadLibraryW(wcand.c_str());
-            if (!h) continue;
+            if (!h) {
+                const DWORD err = GetLastError();
+                const std::string msg = "LoadLibraryW('" + cand + "') failed (win32 error " + std::to_string(err) + ")";
+                if (idx < n_explicit) {
+                    std::cerr << "[robotd] init_ort_runtime: " << msg << "\n";
+                } else {
+                    errors.push_back(msg);
+                }
+                continue;
+            }
             using GetApiBaseFn = const OrtApiBase* (ORT_API_CALL*)();
-            auto fn = reinterpret_cast<GetApiBaseFn>(GetProcAddress(h, "OrtGetApiBase"));
-            if (!fn) continue;
+            SetLastError(0);
+            FARPROC raw_sym = GetProcAddress(h, "OrtGetApiBase");
+            auto fn = reinterpret_cast<GetApiBaseFn>(reinterpret_cast<void(*)()>(raw_sym));
+            if (!fn) {
+                const DWORD err = GetLastError();
+                const std::string msg = "GetProcAddress('" + cand + "', 'OrtGetApiBase') failed (win32 error " + std::to_string(err) + ")";
+                if (idx < n_explicit) {
+                    std::cerr << "[robotd] init_ort_runtime: " << msg << "\n";
+                } else {
+                    errors.push_back(msg);
+                }
+                FreeLibrary(h);
+                continue;
+            }
             const OrtApiBase* base = fn();
-            if (!base) continue;
-            const OrtApi* api = resolve_api(base);
-            if (!api) continue;
+            if (!base) {
+                const std::string msg = "OrtGetApiBase() returned null for '" + cand + "'";
+                if (idx < n_explicit) {
+                    std::cerr << "[robotd] init_ort_runtime: " << msg << "\n";
+                } else {
+                    errors.push_back(msg);
+                }
+                FreeLibrary(h);
+                continue;
+            }
+            std::string api_err;
+            const OrtApi* api = resolve_api(base, cand, api_err);
+            if (!api) {
+                if (idx < n_explicit) {
+                    std::cerr << "[robotd] init_ort_runtime: " << api_err << "\n";
+                } else {
+                    errors.push_back(api_err);
+                }
+                FreeLibrary(h);
+                continue;
+            }
             Ort::InitApi(api);
             s_ort_ready = true;
             return true;
         }
+        for (const auto& msg : errors) {
+            std::cerr << "[robotd] init_ort_runtime: " << msg << "\n";
+        }
 #else
-        auto resolve_api = [](const OrtApiBase* base) -> const OrtApi* {
-            const uint32_t versions[] = {ORT_API_VERSION, 20u, 19u, 18u, 17u};
-            for (uint32_t v : versions) {
-                if (v > ORT_API_VERSION) continue;
-                if (const OrtApi* api = base->GetApi(v)) return api;
-            }
-            return nullptr;
-        };
-        candidates.push_back("libonnxruntime.so");
-        candidates.push_back("/usr/local/lib/libonnxruntime.so");
-        candidates.push_back("/opt/onnxruntime/lib/libonnxruntime.so");
-        for (const auto& cand : candidates) {
+        if (explicit_lib_path.empty()) {
+            candidates.push_back("libonnxruntime.so");
+            candidates.push_back("/usr/local/lib/libonnxruntime.so");
+            candidates.push_back("/opt/onnxruntime/lib/libonnxruntime.so");
+        }
+        std::vector<std::string> errors;
+        for (size_t idx = 0; idx < candidates.size(); ++idx) {
+            const auto& cand = candidates[idx];
+            if (cand.empty()) continue;
+            dlerror();
             void* h = dlopen(cand.c_str(), RTLD_NOW | RTLD_GLOBAL);
-            if (!h) continue;
+            if (!h) {
+                const char* err = dlerror();
+                const std::string msg = "dlopen('" + cand + "') failed: " + std::string(err ? err : "unknown error");
+                if (idx < n_explicit) {
+                    std::cerr << "[robotd] init_ort_runtime: " << msg << "\n";
+                } else {
+                    errors.push_back(msg);
+                }
+                continue;
+            }
+            dlerror();
             using GetApiBaseFn = const OrtApiBase* (*)();
             auto fn = reinterpret_cast<GetApiBaseFn>(dlsym(h, "OrtGetApiBase"));
-            if (!fn) continue;
+            const char* sym_err = dlerror();
+            if (!fn || sym_err != nullptr) {
+                const std::string msg = "dlsym('" + cand + "', 'OrtGetApiBase') failed: "
+                    + std::string(sym_err ? sym_err : "symbol is null");
+                if (idx < n_explicit) {
+                    std::cerr << "[robotd] init_ort_runtime: " << msg << "\n";
+                } else {
+                    errors.push_back(msg);
+                }
+                dlclose(h);
+                continue;
+            }
             const OrtApiBase* base = fn();
-            if (!base) continue;
-            const OrtApi* api = resolve_api(base);
-            if (!api) continue;
+            if (!base) {
+                const std::string msg = "OrtGetApiBase() returned null for '" + cand + "'";
+                if (idx < n_explicit) {
+                    std::cerr << "[robotd] init_ort_runtime: " << msg << "\n";
+                } else {
+                    errors.push_back(msg);
+                }
+                dlclose(h);
+                continue;
+            }
+            std::string api_err;
+            const OrtApi* api = resolve_api(base, cand, api_err);
+            if (!api) {
+                if (idx < n_explicit) {
+                    std::cerr << "[robotd] init_ort_runtime: " << api_err << "\n";
+                } else {
+                    errors.push_back(api_err);
+                }
+                dlclose(h);
+                continue;
+            }
             Ort::InitApi(api);
             s_ort_ready = true;
             return true;
+        }
+        for (const auto& msg : errors) {
+            std::cerr << "[robotd] init_ort_runtime: " << msg << "\n";
         }
 #endif
         return false;
@@ -473,12 +596,34 @@ public:
 #endif
     }
 
+    void reset_state() {
+        loaded_ = false;
+#ifdef MICRODUCK_WITH_ONNXRUNTIME
+        out_tensor_.reset();
+        in_tensor_.reset();
+        run_opts_.reset();
+        mem_info_.reset();
+        session_.reset();
+        env_.reset();
+        input_name_.clear();
+        output_name_.clear();
+        in_names_ = {nullptr};
+        out_names_ = {nullptr};
+        input_dims_ = {1, 65};
+        output_dims_ = {1, 15};
+#endif
+        obs_dim_ = 65;
+        act_dim_ = 15;
+        input_buf_.assign(obs_dim_, 0.0f);
+        output_buf_.assign(act_dim_, 0.0f);
+    }
+
     bool load(const std::string& onnx_path, const std::string& ort_lib_path = "") {
+        reset_state();
         model_path_ = onnx_path;
 #ifdef MICRODUCK_WITH_ONNXRUNTIME
         if (!init_ort_runtime(ort_lib_path)) {
             std::cerr << "[robotd] Failed to initialize ONNX Runtime shared library (pass --ort-lib <path>).\n";
-            loaded_ = false;
             return false;
         }
         try {
@@ -501,8 +646,10 @@ public:
             session_ = std::make_unique<Ort::Session>(*env_, onnx_path.c_str(), opts);
 #endif
             Ort::AllocatorWithDefaultOptions alloc;
-            input_name_ = session_->GetInputNameAllocated(0, alloc).get();
-            output_name_ = session_->GetOutputNameAllocated(0, alloc).get();
+            auto in_ptr = session_->GetInputNameAllocated(0, alloc);
+            auto out_ptr = session_->GetOutputNameAllocated(0, alloc);
+            input_name_ = (in_ptr.get() != nullptr) ? in_ptr.get() : "";
+            output_name_ = (out_ptr.get() != nullptr) ? out_ptr.get() : "";
             in_names_[0] = input_name_.c_str();
             out_names_[0] = output_name_.c_str();
 
@@ -527,16 +674,15 @@ public:
             return true;
         } catch (const std::exception& ex) {
             std::cerr << "[robotd] Failed loading ONNX '" << onnx_path << "': " << ex.what() << "\n";
-            loaded_ = false;
+            reset_state();
+            return false;
+        } catch (...) {
+            std::cerr << "[robotd] Failed loading ONNX '" << onnx_path << "': unknown exception\n";
+            reset_state();
             return false;
         }
 #else
         (void)ort_lib_path;
-        obs_dim_ = 65;
-        act_dim_ = 15;
-        input_buf_.assign(obs_dim_, 0.0f);
-        output_buf_.assign(act_dim_, 0.0f);
-        loaded_ = false;
         return false;
 #endif
     }
@@ -546,24 +692,40 @@ public:
     size_t act_dim() const { return act_dim_; }
 
     void infer(const float* obs, size_t n_obs, float* out_action, size_t n_act) {
-        const size_t copy_in = std::min(n_obs, input_buf_.size());
         std::fill(input_buf_.begin(), input_buf_.end(), 0.0f);
-        for (size_t i = 0; i < copy_in; ++i) {
-            input_buf_[i] = obs[i];
+        std::fill(output_buf_.begin(), output_buf_.end(), 0.0f);
+        if (obs != nullptr && n_obs > 0) {
+            const size_t copy_in = std::min(n_obs, input_buf_.size());
+            for (size_t i = 0; i < copy_in; ++i) {
+                input_buf_[i] = obs[i];
+            }
         }
 
 #ifdef MICRODUCK_WITH_ONNXRUNTIME
         if (loaded_ && session_ && in_tensor_ && out_tensor_ && run_opts_) {
-            session_->Run(*run_opts_, in_names_.data(), in_tensor_.get(), 1, out_names_.data(), out_tensor_.get(), 1);
-            const size_t copy_out = std::min(n_act, output_buf_.size());
-            for (size_t i = 0; i < copy_out; ++i) {
-                out_action[i] = output_buf_[i];
+            try {
+                session_->Run(*run_opts_, in_names_.data(), in_tensor_.get(), 1, out_names_.data(), out_tensor_.get(), 1);
+                if (out_action != nullptr && n_act > 0) {
+                    const size_t copy_out = std::min(n_act, output_buf_.size());
+                    for (size_t i = 0; i < copy_out; ++i) {
+                        out_action[i] = output_buf_[i];
+                    }
+                    for (size_t i = copy_out; i < n_act; ++i) {
+                        out_action[i] = 0.0f;
+                    }
+                }
+                return;
+            } catch (const std::exception& ex) {
+                std::cerr << "[robotd] ONNX inference error on '" << model_path_ << "': " << ex.what() << "\n";
+            } catch (...) {
+                std::cerr << "[robotd] ONNX inference error on '" << model_path_ << "': unknown exception\n";
             }
-            return;
         }
 #endif
-        for (size_t i = 0; i < n_act; ++i) {
-            out_action[i] = 0.0f;
+        if (out_action != nullptr) {
+            for (size_t i = 0; i < n_act; ++i) {
+                out_action[i] = 0.0f;
+            }
         }
     }
 
@@ -701,6 +863,12 @@ public:
 
         // 2. MuJoCo End-to-End Parity Cases (quat -> grav -> calib -> obs_65 -> [C++ ORT infer] -> target_qpos_15)
         const bool ort_ready_e2e = init_ort_runtime(ort_lib_path);
+        if (require_onnx && !ort_ready_e2e) {
+            std::cerr << "[robotd] FAIL --require-onnx set, but ONNX Runtime could not be initialized"
+                      << (ort_lib_path.empty() ? "" : (" (ort_lib='" + ort_lib_path + "')"))
+                      << "!\n";
+            return false;
+        }
         OnnxPolicyRunner vel_e2e_runner;
         bool vel_e2e_loaded = false;
         if (ort_ready_e2e) {
