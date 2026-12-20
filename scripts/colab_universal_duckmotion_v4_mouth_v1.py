@@ -1,7 +1,7 @@
 """100%-Colab Restart-Proof Runner: Universal DuckMotion v4 (`15-DOF mouth-v1` + Backlash + Push DR + Pi-Fast).
 
 Fault-tolerant across Colab/host disconnects via private HF checkpoint cache
-(`SilentMrE/microduck-v4-checkpoints`, token read silently from `/content/.hf_tok`):
+(`eric-rolph/microduck-v4-checkpoints`, token read silently from `/content/.hf_tok`):
   1. Clones Dec 2026 `pollen-robotics/microduck_rl` (`main`) & runs `uv sync --frozen`
   2. Downloads cached 5,102-clip bank from private HF in ~5s (or builds once via
      `colab_5k_ingest.py` and uploads to private HF cache so it NEVER rebuilds!)
@@ -31,7 +31,7 @@ os.environ["WANDB_MODE"] = "disabled"
 WORK = Path("/content/microduck_rl")
 BANK_DIR = Path("/content/universal_mocap_5k")
 OUT_DIR = Path("/content/universal_duckmotion_v4_out")
-HF_CKPT_REPO = "SilentMrE/microduck-v4-checkpoints"
+HF_CKPT_REPO = "eric-rolph/microduck-v4-checkpoints"
 
 
 def _load_hf_token() -> str | None:
@@ -69,7 +69,7 @@ import os, shutil, sys
 from pathlib import Path
 from huggingface_hub import HfApi, hf_hub_download
 
-REPO = "SilentMrE/microduck-v4-checkpoints"
+REPO = "eric-rolph/microduck-v4-checkpoints"
 BANK_DIR = Path("/content/universal_mocap_5k")
 BANK_DIR.mkdir(parents=True, exist_ok=True)
 tok = os.environ.get("HF_TOKEN")
@@ -115,7 +115,7 @@ from universal_duckmotion_v4_mouth_v1_task import (
     make_universal_duckmotion_v4_mouth_env_cfg, make_universal_duckmotion_v4_rl_cfg,
 )
 
-HF_REPO = "SilentMrE/microduck-v4-checkpoints"
+HF_REPO = "eric-rolph/microduck-v4-checkpoints"
 HF_TOK = os.environ.get("HF_TOKEN")
 
 class _ActorWrap(nn.Module):

@@ -8,7 +8,7 @@ Key upgrades over v3 (`0/20` falls, `70%` ball contacts, `45%` goals):
   3. Heavy workshop lighting, floor texture, glare, shadow, and walking motion-blur domain
      randomization so the exported `headcam_soccer_policy_v4.onnx` transfers cleanly to real CM4.
   4. Strict 40-episode zero-privilege pixel-only evaluation + automatic HF publish to
-     `SilentMrE/microduck-universal-duckmotion/visuomotor_v4/`.
+     `eric-rolph/microduck-universal-duckmotion/visuomotor_v4/`.
 """
 
 from __future__ import annotations
@@ -420,8 +420,8 @@ def main() -> int:
             (onnx_path, "visuomotor_v4/headcam_soccer_policy_v4.onnx"),
             (eval_path, "visuomotor_v4/visuomotor_v4_eval.json"),
         ):
-            api.upload_file(path_or_fileobj=str(lp), path_in_repo=rel, repo_id="SilentMrE/microduck-universal-duckmotion", repo_type="model")
-            print(f"[visuomotor-v4] Published -> SilentMrE/microduck-universal-duckmotion/{rel}", flush=True)
+            api.upload_file(path_or_fileobj=str(lp), path_in_repo=rel, repo_id="eric-rolph/microduck-universal-duckmotion", repo_type="model")
+            print(f"[visuomotor-v4] Published -> eric-rolph/microduck-universal-duckmotion/{rel}", flush=True)
 
     zip_path = Path("/content/visuomotor_v4_results.zip")
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:

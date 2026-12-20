@@ -209,7 +209,7 @@ def train_hierarchical_soccer_v5(
         hf_tok = Path("/content/.hf_tok").read_text().strip() if Path("/content/.hf_tok").is_file() else os.environ.get("HF_TOKEN")
         from huggingface_hub import hf_hub_download
 
-        ckpt_file = hf_hub_download("SilentMrE/microduck-v4-checkpoints", init_from_hf.strip("/"), token=hf_tok)
+        ckpt_file = hf_hub_download("eric-rolph/microduck-v4-checkpoints", init_from_hf.strip("/"), token=hf_tok)
         state = torch.load(ckpt_file, map_location=device, weights_only=True)
         policy.load_state_dict(state, strict=True)
         warm_started = True
@@ -538,11 +538,11 @@ def train_hierarchical_soccer_v5(
                     api.upload_file(
                         path_or_fileobj=str(local_f),
                         path_in_repo=repo_f,
-                        repo_id="SilentMrE/microduck-v4-checkpoints",
+                        repo_id="eric-rolph/microduck-v4-checkpoints",
                         repo_type="model",
                         commit_message=f"Upload Hierarchical Visual-DR Soccer v5 {local_f.name}",
                     )
-            print("[Soccer-v5] Uploaded artifacts to SilentMrE/microduck-v4-checkpoints/dagger_act_soccer_v5/", flush=True)
+            print("[Soccer-v5] Uploaded artifacts to eric-rolph/microduck-v4-checkpoints/dagger_act_soccer_v5/", flush=True)
     return summary
 
 
@@ -558,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ood-episodes", type=int, default=10)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--upload-hf", action="store_true")
-    parser.add_argument("--init-from-hf", type=str, default="", help="Optional HF path inside SilentMrE/microduck-v4-checkpoints to warm-start from")
+    parser.add_argument("--init-from-hf", type=str, default="", help="Optional HF path inside eric-rolph/microduck-v4-checkpoints to warm-start from")
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args(argv)
 

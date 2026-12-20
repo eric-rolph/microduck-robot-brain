@@ -2,7 +2,7 @@
 
 Supports `v4_pi_fast` (521 KiB, 15-DOF mouth-v1, 41 kHz), `v5_expressive` (15-DOF, contact-aware),
 `v4_mouth_v1` (15-DOF), and `v3_5k` (14-DOF) on real 50 Hz BAM M6 MuJoCo physics.
-Automatically downloads weights from `SilentMrE/microduck-universal-duckmotion` if not present locally.
+Automatically downloads weights from `eric-rolph/microduck-universal-duckmotion` if not present locally.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ from microduck_brain.universal_duckmotion_player import (
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent if (HERE.parent / "microduck_brain").is_dir() else HERE
-HF_MODEL_REPO = "SilentMrE/microduck-universal-duckmotion"
+HF_MODEL_REPO = "eric-rolph/microduck-universal-duckmotion"
 MJCF_14_XML = ROOT / "microduck_brain" / "sim" / "mjcf" / "microduck_walk.xml"
 MJCF_15_XML = ROOT / "microduck_brain" / "sim" / "mjcf" / "v2026_12" / "scene_walk.xml"
 

@@ -20,8 +20,8 @@ Pretrained ONNX policies, held-out evaluation banks, and synthetic-trained RK356
 
 > **Simulation-Only Scope:** All models, metrics, and desktop CPU timings below were measured in 50 Hz BAM M6 MuJoCo simulation on x86_64/CUDA hosts. Physical RK3566 hardware transfer and on-device ARM Cortex-A55 / 0.8 TOPS NPU timings are unmeasured until unit delivery.
 
-- **Interactive Showcase & Benchmarks:** https://huggingface.co/spaces/SilentMrE/microduck-universal-duckmotion-showcase
-- **3D Browser Twin (Kinematic Joint Surrogate):** https://silentmre-microduck-universal-duckmotion-showcase.static.hf.space/twin.html
+- **Interactive Showcase & Benchmarks:** https://huggingface.co/spaces/eric-rolph/microduck-universal-duckmotion-showcase
+- **3D Browser Twin (Kinematic Joint Surrogate):** https://eric-rolph-microduck-universal-duckmotion-showcase.static.hf.space/twin.html
 - **Source Code, Duck Brain v2 & Day-1 Hardware Kit:** https://github.com/eric-rolph/microduck-robot-brain
 
 <p align="center">
@@ -64,7 +64,7 @@ import numpy as np
 from huggingface_hub import hf_hub_download
 from microduck_brain.universal_duckmotion_player import MotionBankIndex, UniversalDuckMotionPlayer
 
-repo = "SilentMrE/microduck-universal-duckmotion"
+repo = "eric-rolph/microduck-universal-duckmotion"
 onnx_path = hf_hub_download(repo, "v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx")
 bank_path = hf_hub_download(repo, "v7_pi_fast/universal_mocap_5k_held_out_v7_filtered.npz")
 

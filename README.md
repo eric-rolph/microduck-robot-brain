@@ -1,8 +1,8 @@
 # Microduck Robot Brain & Universal DuckMotion
 
 [![CI](https://github.com/eric-rolph/microduck-robot-brain/actions/workflows/ci.yml/badge.svg)](https://github.com/eric-rolph/microduck-robot-brain/actions/workflows/ci.yml)
-[![Interactive Showcase](https://img.shields.io/badge/🤗%20Showcase-Live%20Website-E89B22)](https://huggingface.co/spaces/SilentMrE/microduck-universal-duckmotion-showcase)
-[![HF Models](https://img.shields.io/badge/🤗%20Models-Universal%20DuckMotion-2563EB)](https://huggingface.co/SilentMrE/microduck-universal-duckmotion)
+[![Interactive Showcase](https://img.shields.io/badge/🤗%20Showcase-Live%20Website-E89B22)](https://huggingface.co/spaces/eric-rolph/microduck-universal-duckmotion-showcase)
+[![HF Models](https://img.shields.io/badge/🤗%20Models-Universal%20DuckMotion-2563EB)](https://huggingface.co/eric-rolph/microduck-universal-duckmotion)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![C++20 RT](https://img.shields.io/badge/C%2B%2B20-SCHED__FIFO%20%2B%20SeqLock-00599C?logo=cplusplus&logoColor=white)](CMakeLists.txt)
 [![MuJoCo 3+](https://img.shields.io/badge/MuJoCo-50Hz%20Sim--to--Real-fbbf24)](microduck_brain/sim/env.py)
@@ -22,9 +22,9 @@ Open-source autonomy stack, ONNX motion-tracking policies, local MuJoCo workbenc
 </p>
 
 <p align="center">
-  <a href="https://huggingface.co/spaces/SilentMrE/microduck-universal-duckmotion-showcase"><strong>Interactive Showcase &amp; Benchmarks</strong></a> &middot;
-  <a href="https://silentmre-microduck-universal-duckmotion-showcase.static.hf.space/twin.html"><strong>3D Browser Twin</strong></a> &middot;
-  <a href="https://huggingface.co/SilentMrE/microduck-universal-duckmotion"><strong>Download ONNX Weights</strong></a> &middot;
+  <a href="https://huggingface.co/spaces/eric-rolph/microduck-universal-duckmotion-showcase"><strong>Interactive Showcase &amp; Benchmarks</strong></a> &middot;
+  <a href="https://eric-rolph-microduck-universal-duckmotion-showcase.static.hf.space/twin.html"><strong>3D Browser Twin</strong></a> &middot;
+  <a href="https://huggingface.co/eric-rolph/microduck-universal-duckmotion"><strong>Download ONNX Weights</strong></a> &middot;
   <a href="docs/DAY1_HARDWARE_BRINGUP.md"><strong>Day-1 Hardware Kit</strong></a> &middot;
   <a href="#quick-start"><strong>Quick Start</strong></a>
 </p>
@@ -92,7 +92,7 @@ No single v7 checkpoint clears both the immutable `motion_audit.py` locomotion g
 
 - **Full 51-Clip Bank (`v7_r16_unified`, unclamped, `153` rollouts in `v7_panel_benchmark.json`):** `98.0%` overall (`95.8%` loco / `100.0%` expr) survival, `1.055 [0.932, 1.170]` loco NDR, `0.756 [0.544, 0.946]` signed NDR, `1.460×` foot lift, `0.618` height / `0.544` GRF swing F1, `18.26°` loco RMSE (`20.17°` leg / `11.94°` head) vs. `6.42°` expressive RMSE, `31.06°` mean (`179.81°` max) loco yaw error, `1.19%` torque violations, `5.83` mech CoT. On the `27` untouched clips (`81` rollouts): `97.5%` overall (`92.6%` loco), `0.926` signed NDR, `16.90°` loco / `5.89°` expr RMSE.
 - **Desktop CPU Timing (NOT RK3566):** On desktop AMD Zen 5 x86_64 1-thread CPU, `v7_pi_fast` runs at `11.56 µs` mean (`86.5 kHz`) in C++20 `robotd` and `20.1 µs` p50 (`46.8 kHz`, ORT `1.30.0`) in Python. ARM Cortex-A55 timing on RK3566 is unmeasured until physical hardware arrives.
-- **Training Lineage & Reproducibility Caveat:** `v7_r16_unified` and `v7_r39_slew_safe` come from a multi-stage warm-start PPO + DAgger curriculum (`... -> v7_r9_full_dr -> v7_r16_unified [500 iters + 2,500 DAgger] -> v7_r39_direct_anneal [1,000 iters, stage_iters=200, seed 101 + 3,000 DAgger]`). There is no single-command from-scratch training run that reproduces these checkpoints in one shot; benchmark reproduction starts from the SHA-256-pinned ONNX artifacts via `python scripts/reproduce_all_benchmarks.py`, and stage fine-tuning warm-starts from checkpoints archived in `SilentMrE/microduck-v4-checkpoints`.
+- **Training Lineage & Reproducibility Caveat:** `v7_r16_unified` and `v7_r39_slew_safe` come from a multi-stage warm-start PPO + DAgger curriculum (`... -> v7_r9_full_dr -> v7_r16_unified [500 iters + 2,500 DAgger] -> v7_r39_direct_anneal [1,000 iters, stage_iters=200, seed 101 + 3,000 DAgger]`). There is no single-command from-scratch training run that reproduces these checkpoints in one shot; benchmark reproduction starts from the SHA-256-pinned ONNX artifacts via `python scripts/reproduce_all_benchmarks.py`, and stage fine-tuning warm-starts from checkpoints archived in `eric-rolph/microduck-v4-checkpoints`.
 - **Stateless `v4`/`v5` Comparison (24×3 on shipped 51-clip bank):** `v4_pi_fast` and `v5_expressive` fail the locomotion gate (`sndr = 0.075 / 0.062`, height swing F1 `= 0.001 / 0.000`, `foot_lift = 0.27×`, `running_in_place = True`), showing why low joint RMSE (`8.4°–9.6°` loco) masked shuffling in place.
 
 ### 2. Hierarchical Visual-DR Visuomotor Soccer v5 (`headcam_act_soccer_policy_v5.onnx`, `SHA-256 aa22491647ac4d66`, `1.64 MiB`)
@@ -146,7 +146,7 @@ import numpy as np
 from huggingface_hub import hf_hub_download
 from microduck_brain.universal_duckmotion_player import MotionBankIndex, UniversalDuckMotionPlayer
 
-repo = "SilentMrE/microduck-universal-duckmotion"
+repo = "eric-rolph/microduck-universal-duckmotion"
 # Primary (motion_audit PASS, SHA 8c468dc0f65e4a6e) or hardware-slew companion (universal_duckmotion_v7_r39_slew_safe.onnx)
 player = UniversalDuckMotionPlayer(
     hf_hub_download(repo, "v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx")

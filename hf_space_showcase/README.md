@@ -10,7 +10,7 @@ license: other
 license_name: apache-2.0-code-cc-by-nc-4.0-weights
 license_link: https://github.com/eric-rolph/microduck-robot-brain/blob/main/NOTICE
 models:
-  - SilentMrE/microduck-universal-duckmotion
+  - eric-rolph/microduck-universal-duckmotion
 short_description: Duck Brain v2 and Universal DuckMotion ONNX showcase.
 ---
 
@@ -18,7 +18,7 @@ short_description: Duck Brain v2 and Universal DuckMotion ONNX showcase.
 
 Live static web showcase for **Duck Brain v2**, **Universal DuckMotion v7 (`v7_pi_fast`)**, **Hierarchical Visual-DR Visuomotor Soccer v5**, and the browser-based **Kinematic Joint Surrogate (WASM ONNX)** on 50 Hz BAM M6 MuJoCo physics.
 
-- **Model Weights:** [SilentMrE/microduck-universal-duckmotion](https://huggingface.co/SilentMrE/microduck-universal-duckmotion)
+- **Model Weights:** [eric-rolph/microduck-universal-duckmotion](https://huggingface.co/eric-rolph/microduck-universal-duckmotion)
 - **Source Code:** [eric-rolph/microduck-robot-brain](https://github.com/eric-rolph/microduck-robot-brain)
 
 ## Licensing
@@ -31,7 +31,7 @@ Live static web showcase for **Duck Brain v2**, **Universal DuckMotion v7 (`v7_p
 Large `.mp4` showcase files are gitignored in the GitHub source repository (`*.mp4` in `.gitignore`) and hosted directly on this Hugging Face Space. To preview the full static showcase locally with all video clips:
 
 ```bash
-huggingface-cli download SilentMrE/microduck-universal-duckmotion-showcase \
+huggingface-cli download eric-rolph/microduck-universal-duckmotion-showcase \
   --repo-type space --include "media/*.mp4" --local-dir hf_space_showcase
 python -m http.server 8000 --directory hf_space_showcase
 ```

@@ -1,7 +1,7 @@
 """One-command HuggingFace Hub publisher for Microduck Universal DuckMotion models, benchmarks & showcase media.
 
 Usage:
-    python hf_release/publish_to_hf.py --repo-id SilentMrE/microduck-universal-duckmotion
+    python hf_release/publish_to_hf.py --repo-id eric-rolph/microduck-universal-duckmotion
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo-id", type=str, default="SilentMrE/microduck-universal-duckmotion")
+    parser.add_argument("--repo-id", type=str, default="eric-rolph/microduck-universal-duckmotion")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 

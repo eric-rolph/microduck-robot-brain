@@ -299,10 +299,10 @@ def run_colab_training(
         flush=True,
     )
     train_raw = Path(
-        hf_hub_download("SilentMrE/microduck-v4-checkpoints", "bank_5k/universal_mocap_5k_train.npz", token=hf_tok)
+        hf_hub_download("eric-rolph/microduck-v4-checkpoints", "bank_5k/universal_mocap_5k_train.npz", token=hf_tok)
     )
     ho_raw = Path(
-        hf_hub_download("SilentMrE/microduck-universal-duckmotion", "v3_5k/universal_mocap_5k_held_out.npz", token=hf_tok)
+        hf_hub_download("eric-rolph/microduck-universal-duckmotion", "v3_5k/universal_mocap_5k_held_out.npz", token=hf_tok)
     )
 
     from duckmotion_factory.bank_physics_filter import filter_motion_bank
@@ -341,7 +341,7 @@ def run_colab_training(
     if hf_tok:
         resumed_own = False
         try:
-            ckpt_local = hf_hub_download("SilentMrE/microduck-v4-checkpoints", f"{ckpt_prefix}/model_latest.pt", token=hf_tok)
+            ckpt_local = hf_hub_download("eric-rolph/microduck-v4-checkpoints", f"{ckpt_prefix}/model_latest.pt", token=hf_tok)
             runner.load(ckpt_local)
             done_iters = int(getattr(runner, "current_learning_iteration", 0))
             if done_iters <= 0:
@@ -356,7 +356,7 @@ def run_colab_training(
 
         if (not resumed_own) and init_from_prefix.strip():
             init_pfx = init_from_prefix.strip("/")
-            init_local = hf_hub_download("SilentMrE/microduck-v4-checkpoints", f"{init_pfx}/model_latest.pt", token=hf_tok)
+            init_local = hf_hub_download("eric-rolph/microduck-v4-checkpoints", f"{init_pfx}/model_latest.pt", token=hf_tok)
             # Clean weights-only warm-start (avoids rsl_rl v5 load_optimizer TypeError & resets fresh optimizer cleanly)
             raw_ckpt = torch.load(init_local, map_location="cuda:0", weights_only=False)
             _alg = getattr(runner, "alg", None)
@@ -457,7 +457,7 @@ def run_colab_training(
 
         if (not resumed_own) and (not init_from_prefix.strip()) and bc_init_from_prefix.strip():
             bc_pfx = bc_init_from_prefix.strip("/")
-            bc_local = hf_hub_download("SilentMrE/microduck-v4-checkpoints", f"{bc_pfx}/model_latest.pt", token=hf_tok)
+            bc_local = hf_hub_download("eric-rolph/microduck-v4-checkpoints", f"{bc_pfx}/model_latest.pt", token=hf_tok)
             raw_ckpt = torch.load(bc_local, map_location="cuda:0", weights_only=False)
             _alg = getattr(runner, "alg", None)
             _pol = getattr(_alg, "policy", None)
@@ -642,7 +642,7 @@ def run_colab_training(
             api.upload_file(
                 path_or_fileobj=str(ckpt_path),
                 path_in_repo=f"{ckpt_prefix}/model_latest.pt",
-                repo_id="SilentMrE/microduck-v4-checkpoints",
+                repo_id="eric-rolph/microduck-v4-checkpoints",
                 repo_type="model",
                 commit_message=f"Universal DuckMotion {ckpt_prefix} checkpoint iter {done_iters}",
             )
@@ -650,7 +650,7 @@ def run_colab_training(
                 api.upload_file(
                     path_or_fileobj=str(ckpt_path),
                     path_in_repo=f"{ckpt_prefix}/model_{done_iters}.pt",
-                    repo_id="SilentMrE/microduck-v4-checkpoints",
+                    repo_id="eric-rolph/microduck-v4-checkpoints",
                     repo_type="model",
                     commit_message=f"Universal DuckMotion {ckpt_prefix} milestone checkpoint iter {done_iters}",
                 )
@@ -847,7 +847,7 @@ def run_colab_training(
         api.upload_file(
             path_or_fileobj=str(onnx_out),
             path_in_repo=f"{ckpt_prefix}/universal_duckmotion_v7_pi_fast.onnx",
-            repo_id="SilentMrE/microduck-v4-checkpoints",
+            repo_id="eric-rolph/microduck-v4-checkpoints",
             repo_type="model",
             commit_message=f"Upload Universal DuckMotion {ckpt_prefix} student ({max_iterations} iters)",
         )
@@ -855,14 +855,14 @@ def run_colab_training(
             api.upload_file(
                 path_or_fileobj=str(teacher_onnx_out),
                 path_in_repo=f"{ckpt_prefix}/universal_duckmotion_v7_teacher.onnx",
-                repo_id="SilentMrE/microduck-v4-checkpoints",
+                repo_id="eric-rolph/microduck-v4-checkpoints",
                 repo_type="model",
                 commit_message=f"Upload Universal DuckMotion {ckpt_prefix} teacher ({max_iterations} iters)",
             )
         api.upload_file(
             path_or_fileobj=str(audit_path),
             path_in_repo=f"{ckpt_prefix}/v7_honest_motion_audit.json",
-            repo_id="SilentMrE/microduck-v4-checkpoints",
+            repo_id="eric-rolph/microduck-v4-checkpoints",
             repo_type="model",
             commit_message=f"Upload honest multi-seed audit for Universal DuckMotion {ckpt_prefix}",
         )

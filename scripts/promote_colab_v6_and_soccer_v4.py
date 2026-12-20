@@ -4,7 +4,7 @@ Sources (checked in order):
   1. Local zip archives downloaded by `scripts/launch_colab_v6_and_soccer.ps1`:
      - output/universal_duckmotion_v6_pi_fast_results.zip
      - output/visuomotor_v4_results.zip
-  2. Hugging Face Hub (`SilentMrE/microduck-universal-duckmotion`):
+  2. Hugging Face Hub (`eric-rolph/microduck-universal-duckmotion`):
      - v6_pi_fast/universal_duckmotion_v6_pi_fast.onnx
      - v6_pi_fast/v6_pi_fast_summary.json
      - visuomotor_v4/headcam_soccer_policy_v4.onnx
@@ -39,7 +39,7 @@ if str(ROOT) not in sys.path:
 
 from microduck_brain.universal_duckmotion_player import MotionBankIndex, UniversalDuckMotionPlayer
 
-PUB_REPO = "SilentMrE/microduck-universal-duckmotion"
+PUB_REPO = "eric-rolph/microduck-universal-duckmotion"
 V6_ZIP = ROOT / "output" / "universal_duckmotion_v6_pi_fast_results.zip"
 SOCCER_ZIP = ROOT / "output" / "visuomotor_v4_results.zip"
 

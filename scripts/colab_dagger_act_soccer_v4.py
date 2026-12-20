@@ -332,14 +332,14 @@ def train_dagger_act(
             api.upload_file(
                 path_or_fileobj=str(onnx_path),
                 path_in_repo="visuomotor_v4/headcam_act_soccer_policy_v4.onnx",
-                repo_id="SilentMrE/microduck-v4-checkpoints",
+                repo_id="eric-rolph/microduck-v4-checkpoints",
                 repo_type="model",
                 commit_message="Upload DAgger+ACT headcam_act_soccer_policy_v4.onnx",
             )
             api.upload_file(
                 path_or_fileobj=str(out_dir / "dagger_act_soccer_v4_summary.json"),
                 path_in_repo="visuomotor_v4/dagger_act_soccer_v4_summary.json",
-                repo_id="SilentMrE/microduck-v4-checkpoints",
+                repo_id="eric-rolph/microduck-v4-checkpoints",
                 repo_type="model",
                 commit_message="Upload DAgger+ACT soccer v4 evaluation summary",
             )

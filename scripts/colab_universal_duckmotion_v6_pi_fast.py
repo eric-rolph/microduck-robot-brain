@@ -69,8 +69,8 @@ from universal_duckmotion_v6_task import (
     reset_to_motion_bank_rsi_v6,
 )
 
-CKPT_REPO = "SilentMrE/microduck-v4-checkpoints"
-PUB_REPO = "SilentMrE/microduck-universal-duckmotion"
+CKPT_REPO = "eric-rolph/microduck-v4-checkpoints"
+PUB_REPO = "eric-rolph/microduck-universal-duckmotion"
 HF_TOK = os.environ.get("HF_TOKEN")
 
 

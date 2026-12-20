@@ -53,7 +53,7 @@ from microduck_brain.universal_duckmotion_player import (
     UniversalDuckMotionPlayer,
 )
 
-repo = "SilentMrE/microduck-universal-duckmotion"
+repo = "eric-rolph/microduck-universal-duckmotion"
 # Primary (motion_audit PASS, 8c468dc0f65e4a6e) or hardware-slew companion (v7_r39_slew_safe.onnx)
 onnx_path = hf_hub_download(repo, "v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx")
 bank_path = hf_hub_download(repo, "v7_pi_fast/universal_mocap_5k_held_out_v7_filtered.npz")

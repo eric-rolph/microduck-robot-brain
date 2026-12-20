@@ -1,7 +1,7 @@
 """Fast (~5 min) 100%-Colab Distill, Export & Stress-Audit from Cached Iter-2400 v4 Checkpoint.
 
 Pulls `bank_5k/` and `v4_mouth_v1/model_latest.pt` (iter 2399) from private HF
-(`SilentMrE/microduck-v4-checkpoints`), loads `actor_state_dict` directly into
+(`eric-rolph/microduck-v4-checkpoints`), loads `actor_state_dict` directly into
 `rsl_rl`'s exact `actor` module (zero retraining!), distills the 256->256->128
 Pi-Fast Student, exports BOTH ONNXs, runs the 85-clip unseen zero-shot Clean &
 0.25 m/s Push-Stress Audits + single-thread CPU latency benchmarks, and bundles
@@ -72,7 +72,7 @@ from universal_duckmotion_v4_mouth_v1_task import (
     reset_to_motion_bank_rsi_v4,
 )
 
-HF_REPO = "SilentMrE/microduck-v4-checkpoints"
+HF_REPO = "eric-rolph/microduck-v4-checkpoints"
 HF_TOK = os.environ.get("HF_TOKEN")
 
 class _ActorWrap(nn.Module):

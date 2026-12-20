@@ -590,7 +590,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--epochs", type=int, default=45)
     parser.add_argument("--batch", type=int, default=64)
     parser.add_argument("--upload-hf", action="store_true")
-    parser.add_argument("--hf-repo", type=str, default="SilentMrE/microduck-v4-checkpoints")
+    parser.add_argument("--hf-repo", type=str, default="eric-rolph/microduck-v4-checkpoints")
     parser.add_argument("--skip-rknn", action="store_true")
     args = parser.parse_args(argv)
 

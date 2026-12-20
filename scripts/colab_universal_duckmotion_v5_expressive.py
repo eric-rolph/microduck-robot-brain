@@ -76,7 +76,7 @@ from universal_duckmotion_v5_expressive_task import (
     reset_to_motion_bank_rsi_v5,
 )
 
-HF_REPO = "SilentMrE/microduck-v4-checkpoints"
+HF_REPO = "eric-rolph/microduck-v4-checkpoints"
 HF_TOK = os.environ.get("HF_TOKEN")
 
 class _ActorWrap(nn.Module):
@@ -380,7 +380,7 @@ def main() -> None:
             ".venv/bin/python -c \""
             "import os, shutil; from pathlib import Path; from huggingface_hub import hf_hub_download; "
             "tok = os.environ.get('HF_TOKEN'); out = Path('/content/expressive_bank_v5'); out.mkdir(parents=True, exist_ok=True); "
-            "[shutil.copy2(hf_hub_download('SilentMrE/microduck-v4-checkpoints', f'v5_expressive_bank/{fn}', repo_type='model', token=tok), out / fn) "
+            "[shutil.copy2(hf_hub_download('eric-rolph/microduck-v4-checkpoints', f'v5_expressive_bank/{fn}', repo_type='model', token=tok), out / fn) "
             "for fn in ('expressive_bank_train.npz', 'expressive_bank_held_out.npz', 'expressive_bank_manifest.json')]; "
             "print('[hf-v5] Restored expressive bank from HF cache!')\" || true",
             cwd=WORK,
@@ -393,7 +393,7 @@ def main() -> None:
                 "import os; from pathlib import Path; from huggingface_hub import HfApi; "
                 "api = HfApi(token=os.environ.get('HF_TOKEN')); "
                 "[api.upload_file(path_or_fileobj=str(Path('/content/expressive_bank_v5') / fn), "
-                "path_in_repo=f'v5_expressive_bank/{fn}', repo_id='SilentMrE/microduck-v4-checkpoints', repo_type='model') "
+                "path_in_repo=f'v5_expressive_bank/{fn}', repo_id='eric-rolph/microduck-v4-checkpoints', repo_type='model') "
                 "for fn in ('expressive_bank_train.npz', 'expressive_bank_held_out.npz', 'expressive_bank_manifest.json')]; "
                 "print('[hf-v5] Cached expressive bank to HF!')\"",
                 cwd=WORK,

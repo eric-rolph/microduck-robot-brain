@@ -11,7 +11,7 @@ Resilience features:
     then polls `/content/run_track.log` incrementally every 15 s so transient WebSocket drops
     NEVER abort training or lose GPU progress!
   - Optional `-Detach` mode starts training on Colab and returns immediately (checkpoints + final ONNX
-    auto-upload to `SilentMrE/microduck-v4-checkpoints`).
+    auto-upload to `eric-rolph/microduck-v4-checkpoints`).
 
 Run in your PowerShell terminal (where `colab` can write to ~/.config/colab-cli):
     .\scripts\launch_colab_v7_and_dagger.ps1 -Track both -Gpu T4
@@ -523,8 +523,8 @@ if tok:
     for fn in ("head_camera_detector_v2_320.onnx", "head_camera_detector_v2_320_int8.onnx", "convert_to_rknn_rk3566.py", "calib_images.txt", "rk3566_detector_manifest.json", "head_camera_detector_v2_rk3566_int8.rknn"):
         p = out / fn
         if p.is_file():
-            api.upload_file(path_or_fileobj=str(p), path_in_repo=f"rk3566_detector_v2/{fn}", repo_id="SilentMrE/microduck-v4-checkpoints", repo_type="model")
-    print("[track-c] Uploaded full detector v2 + RKNN bundle to SilentMrE/microduck-v4-checkpoints/rk3566_detector_v2/", flush=True)
+            api.upload_file(path_or_fileobj=str(p), path_in_repo=f"rk3566_detector_v2/{fn}", repo_id="eric-rolph/microduck-v4-checkpoints", repo_type="model")
+    print("[track-c] Uploaded full detector v2 + RKNN bundle to eric-rolph/microduck-v4-checkpoints/rk3566_detector_v2/", flush=True)
 """
 subprocess.call([sys.executable, "-c", upload_py], cwd="/content/repo")
 '@
