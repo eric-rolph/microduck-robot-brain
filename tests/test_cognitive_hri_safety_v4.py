@@ -347,7 +347,7 @@ def test_mock_physical_loop_rpcs_and_tof_camera_wiring() -> None:
     )
     assert summary["ticks_run"] >= 2
     assert summary["rpc_calls"] >= 2
-    assert "hello:microduck_autonomous_runtime" in rd.calls
+    assert "hello:duckbrain" in rd.calls
     assert "subscribe:50" in rd.calls
     assert "move" in rd.calls or "stop" in rd.calls
     assert "close" in rd.calls and td.closed is True

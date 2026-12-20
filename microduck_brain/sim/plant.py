@@ -207,6 +207,19 @@ def _euler_xyz_to_rotmat(roll: float, pitch: float, yaw: float = 0.0) -> np.ndar
     return rz @ ry @ rx
 
 
+def _imu_bias_rotmat(roll: float, pitch: float) -> np.ndarray:
+    """Forward IMU mounting bias rotation `R_x(roll) @ R_y(pitch)`.
+
+    Exact inverse of `HardwareCalibration.apply_to_gravity` (`R_y(-pitch) @ R_x(-roll)`)
+    and C++ `HardwareCalibrationData::apply_imu_bias`.
+    """
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=np.float64)
+    ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=np.float64)
+    return rx @ ry
+
+
 def _euler_rp_to_quat_wxyz(roll: float, pitch: float) -> np.ndarray:
     cr, sr = math.cos(roll * 0.5), math.sin(roll * 0.5)
     cp, sp = math.cos(pitch * 0.5), math.sin(pitch * 0.5)
@@ -253,7 +266,7 @@ def _compile_base_model(variant: Literal["mouth_v1", "legacy_14"], include_socce
         fg.size = [10.0, 10.0, 0.1]
         fg.material = "canonical_floor_mat"
         fg.friction = [0.90, 0.005, 0.0001]
-        fg.condim = 3
+        fg.condim = 4
         fg.contype = 1
         fg.conaffinity = 1
         light = spec.worldbody.add_light()
@@ -398,7 +411,7 @@ class MicroduckPlant:
         self.last_substep_grf_impulse_ns: tuple[float, float] = (0.0, 0.0)
         self._prev_qvel = np.zeros(self.n_dof, dtype=np.float64)
         self._gear_center_q = self.default_qpos.copy()
-        self._motor_qvel = np.zeros(self.n_dof, dtype=np.float64)
+        self._gear_motor_vel = np.zeros(self.n_dof, dtype=np.float64)
         self._mg_joint_mask = np.array(
             [jn in METAL_GEAR_JOINT_NAMES for jn in self.joint_names],
             dtype=bool,
@@ -422,10 +435,12 @@ class MicroduckPlant:
         for gid in (self.left_foot_geom_id, self.right_foot_geom_id):
             if gid >= 0:
                 self.model.geom_friction[gid, 0] = self._nominal_geom_friction[gid, 0] * dr.friction_scale
+                self.model.geom_condim[gid] = 4
         if self.floor_geom_id >= 0:
             self.model.geom_friction[self.floor_geom_id, 0] = (
                 self._nominal_geom_friction[self.floor_geom_id, 0] * dr.friction_scale
             )
+            self.model.geom_condim[self.floor_geom_id] = 4
             self.model.geom_quat[self.floor_geom_id] = _euler_rp_to_quat_wxyz(
                 dr.floor_slope_roll_rad, dr.floor_slope_pitch_rad
             )
@@ -441,6 +456,17 @@ class MicroduckPlant:
         # Recompute MuJoCo precomputed static kinematics/mass constants (world floor geom_quat, body_mass, body_ipos!)
         mujoco.mj_setConst(self.model, self.data)
 
+    def get_floor_height_at(self, x: float, y: float) -> float:
+        """Compute exact world-Z height of the floor plane at `(x, y)` from `floor_geom_id` normal."""
+        if self.floor_geom_id < 0:
+            return 0.0
+        p0 = self.data.geom_xpos[self.floor_geom_id]
+        n = self.data.geom_xmat[self.floor_geom_id].reshape(3, 3)[:, 2]
+        nz = float(n[2])
+        if abs(nz) < 1e-6:
+            return float(p0[2])
+        return float(p0[2] - (float(n[0]) * (x - float(p0[0])) + float(n[1]) * (y - float(p0[1]))) / nz)
+
     def reset(
         self,
         *,
@@ -450,7 +476,7 @@ class MicroduckPlant:
         init_xy: tuple[float, float] = (0.0, 0.0),
         init_yaw_rad: float = 0.0,
         ball_xy: Optional[tuple[float, float]] = None,
-        settle_steps: int = 24,
+        settle_steps: int = 320,
     ) -> SensorPacket:
         """Deterministically reset plant state and physically settle feet onto the ground plane."""
         if seed is not None:
@@ -460,11 +486,12 @@ class MicroduckPlant:
 
         mujoco.mj_resetData(self.model, self.data)
         q0 = self.default_qpos.copy() if init_qpos is None else np.asarray(init_qpos, dtype=np.float64).copy()
+        q_init = q0.copy()
 
         self.data.qpos[self.trunk_qadr : self.trunk_qadr + 3] = [init_xy[0], init_xy[1], self.spawn_height_m]
         cy, sy = math.cos(init_yaw_rad * 0.5), math.sin(init_yaw_rad * 0.5)
         self.data.qpos[self.trunk_qadr + 3 : self.trunk_qadr + 7] = [cy, 0.0, 0.0, sy]
-        self.data.qpos[self.qadr] = q0
+        self.data.qpos[self.qadr] = q_init
         self.data.qvel[:] = 0.0
 
         if self.ball_qadr >= 0:
@@ -473,25 +500,40 @@ class MicroduckPlant:
             self.data.qpos[self.ball_qadr + 3 : self.ball_qadr + 7] = [1.0, 0.0, 0.0, 0.0]
 
         mujoco.mj_forward(self.model, self.data)
-        # Snap trunk z along the true floor normal so the lowest foot sits 1 mm above flat OR tilted floors
-        if self.left_foot_site_id >= 0 and self.right_foot_site_id >= 0:
-            floor_n = (
-                self.data.geom_xmat[self.floor_geom_id].reshape(3, 3)[:, 2]
-                if self.floor_geom_id >= 0
-                else np.array([0.0, 0.0, 1.0], dtype=np.float64)
-            )
-            floor_p = (
-                self.data.geom_xpos[self.floor_geom_id]
-                if self.floor_geom_id >= 0
-                else np.zeros(3, dtype=np.float64)
-            )
-            lf_h = float(np.dot(self.data.site_xpos[self.left_foot_site_id] - floor_p, floor_n))
-            rf_h = float(np.dot(self.data.site_xpos[self.right_foot_site_id] - floor_p, floor_n))
-            min_foot_h = min(lf_h, rf_h)
-            nz = max(0.5, float(floor_n[2]))
-            if abs(min_foot_h - 0.001) > 0.0015:
-                self.data.qpos[self.trunk_qadr + 2] -= (min_foot_h - 0.001) / nz
+        # Adapt initial foot orientation to match sloped floor in the robot's yaw heading
+        pitch_loc = 0.0
+        roll_loc = 0.0
+        if init_qpos is None and self.robot_variant == "mouth_v1" and self.floor_geom_id >= 0:
+            n_w = self.data.geom_xmat[self.floor_geom_id].reshape(3, 3)[:, 2].copy()
+            if n_w[2] < 0.0:
+                n_w = -n_w
+            cy_w, sy_w = math.cos(init_yaw_rad), math.sin(init_yaw_rad)
+            nx_loc = cy_w * float(n_w[0]) + sy_w * float(n_w[1])
+            ny_loc = -sy_w * float(n_w[0]) + cy_w * float(n_w[1])
+            pitch_loc = math.asin(max(-0.5, min(0.5, nx_loc)))
+            roll_loc = math.asin(max(-0.5, min(0.5, -ny_loc)))
+            if abs(pitch_loc) > 1e-6 or abs(roll_loc) > 1e-6:
+                q_init[4] += pitch_loc
+                q_init[14] -= pitch_loc
+                q_init[1] += roll_loc
+                q_init[11] += roll_loc
+                self.data.qpos[self.qadr] = q_init
                 mujoco.mj_forward(self.model, self.data)
+
+        if self.ball_qadr >= 0:
+            bx, by = ball_xy if ball_xy is not None else (0.55, 0.0)
+            self.data.qpos[self.ball_qadr + 2] = self.get_floor_height_at(bx, by) + 0.042
+
+        # Snap trunk z so the lowest foot site sits flush on the (possibly sloped) floor plane
+        if self.left_foot_site_id >= 0 and self.right_foot_site_id >= 0:
+            lf_p = self.data.site_xpos[self.left_foot_site_id]
+            rf_p = self.data.site_xpos[self.right_foot_site_id]
+            gap_l = float(lf_p[2]) - self.get_floor_height_at(float(lf_p[0]), float(lf_p[1]))
+            gap_r = float(rf_p[2]) - self.get_floor_height_at(float(rf_p[0]), float(rf_p[1]))
+            min_gap = min(gap_l, gap_r)
+            if abs(min_gap) > 1e-4:
+                self.data.qpos[self.trunk_qadr + 2] -= min_gap
+        mujoco.mj_forward(self.model, self.data)
 
         self._cmd_queue.clear()
         for _ in range(max(0, int(self.dr.latency_ticks)) + 1):
@@ -504,30 +546,92 @@ class MicroduckPlant:
         self.last_action = np.zeros(self.n_dof, dtype=np.float64)
         self.last_substep_grf_impulse_ns = (0.0, 0.0)
         self._prev_qvel = np.zeros(self.n_dof, dtype=np.float64)
-        self._gear_center_q = q0.copy()
-        self._motor_qvel = np.zeros(self.n_dof, dtype=np.float64)
+        self._gear_center_q = q_init.copy()
+        self._gear_motor_vel = np.zeros(self.n_dof, dtype=np.float64)
         self.sim_time_s = 0.0
         self.step_count = 0
 
-        # Hold balanced standing trim briefly during settle so feet rest on floor with zero drop slam
-        q_settle = q0.copy()
-        if init_qpos is None and self.n_dof >= 15:
-            q_settle[4] += 0.035
-            q_settle[14] -= 0.035
+        robot_mass_kg = float(np.sum(self.model.body_mass))
+        if self.ball_body_id >= 0:
+            robot_mass_kg -= float(self.model.body_mass[self.ball_body_id])
+        mg = robot_mass_kg * GRAVITY_MAG
 
-        for _ in range(max(0, int(settle_steps))):
-            self._step_bam_substep(q_settle)
-            lf_n, rf_n = self.get_foot_normal_forces()
-            vz = abs(float(self.data.qvel[self.trunk_dadr + 2]))
-            if lf_n > 1.0 and rf_n > 1.0 and vz < 0.005:
-                break
+        n_settle = max(0, int(settle_steps))
+        if n_settle > 0 and init_qpos is None and self.robot_variant == "mouth_v1":
+            # Two-phase critically damped equilibrium settle:
+            # Phase 1: gentle gravity-aligned & L/R GRF trim to equalize left/right soles
+            # Phase 2: hold settled trim with static joint friction & damping until |GRF-mg|<=5% and max|qvel|<1e-3
+            phase1_steps = min(60, max(10, n_settle // 4))
+            u_pitch_i = pitch_loc
+            u_roll_i = -0.0045 + roll_loc
+            qt_fixed = q_init.copy()
+            self.model.dof_armature[self.dadr] = self.p["armature"]
+            self.model.dof_damping[self.trunk_dadr : self.trunk_dadr + 3] = 4.0
+            self.model.dof_damping[self.trunk_dadr + 3 : self.trunk_dadr + 6] = 0.25
+            self.model.dof_damping[self.dadr] = 0.08
+            for st in range(n_settle):
+                if st < phase1_steps:
+                    qt = q0.copy()
+                    rot = self.data.xmat[self.trunk_body_id].reshape(3, 3)
+                    gb = rot.T @ WORLD_DOWN
+                    roll = math.atan2(float(gb[1]), float(-gb[2]))
+                    pitch = math.atan2(float(-gb[0]), math.hypot(float(gb[1]), float(gb[2])))
+                    lf_tmp, rf_tmp = self.get_foot_normal_forces()
+                    lr_err = (lf_tmp - rf_tmp) / max(1.0, mg)
+                    u_pitch_i = float(np.clip(u_pitch_i - 0.006 * pitch, -0.25, 0.25))
+                    u_roll_i = float(np.clip(u_roll_i - 0.006 * roll - 0.004 * lr_err, -0.20, 0.20))
+                    qt[4] += u_pitch_i
+                    qt[14] -= u_pitch_i
+                    qt[1] += u_roll_i
+                    qt[11] += u_roll_i
+                    qt_fixed = qt.copy()
+                    self.model.dof_frictionloss[self.dadr] = 0.0
+                else:
+                    qt = qt_fixed
+                    self.model.dof_frictionloss[self.dadr] = 0.045
+                q_j = self.data.qpos[self.qadr]
+                self.data.ctrl[self.act_ids] = np.clip(14.0 * (qt - q_j), -1.0, 1.0)
+                mujoco.mj_step(self.model, self.data)
+                lf_n, rf_n = self.get_foot_normal_forces()
+                max_qv = float(np.max(np.abs(self.data.qvel)))
+                grf_err = abs((lf_n + rf_n) - mg) / max(1e-6, mg)
+                if st >= phase1_steps and lf_n > 1.0 and rf_n > 1.0 and grf_err <= 0.05 and max_qv < 1e-3:
+                    break
+            self.model.dof_damping[self.trunk_dadr : self.trunk_dadr + 6] = 0.0
+            self.model.dof_damping[self.dadr] = self.p["friction_viscous"]
+            self.model.dof_frictionloss[self.dadr] = self.p["friction_base"]
+        else:
+            q_settle = q0.copy()
+            if init_qpos is None and self.n_dof >= 15:
+                q_settle[4] += 0.035
+                q_settle[14] -= 0.035
+            for _ in range(min(n_settle, 24)):
+                self._step_bam_substep(q_settle)
+                lf_n, rf_n = self.get_foot_normal_forces()
+                max_qv = float(np.max(np.abs(self.data.qvel)))
+                grf_err = abs((lf_n + rf_n) - mg) / max(1e-6, mg)
+                if lf_n > 1.0 and rf_n > 1.0 and grf_err <= 0.05 and max_qv < 1e-3:
+                    break
 
         self.data.qvel[self.trunk_dadr : self.trunk_dadr + 6] = 0.0
         self.data.qvel[self.dadr] = 0.0
         self._prev_qvel = np.zeros(self.n_dof, dtype=np.float64)
-        self._gear_center_q = self.data.qpos[self.qadr].copy()
-        self._motor_qvel = np.zeros(self.n_dof, dtype=np.float64)
+        half_db = math.radians(max(0.0, float(self.dr.backlash_deg)) * 0.5)
+        q_settled = self.data.qpos[self.qadr].copy()
+        if half_db > 1e-9:
+            tau_hold = self.data.ctrl[self.act_ids]
+            f_thresh = float(self.p["friction_base"])
+            self._gear_center_q = np.where(
+                tau_hold > f_thresh,
+                q_settled + half_db,
+                np.where(tau_hold < -f_thresh, q_settled - half_db, q_settled),
+            )
+        else:
+            self._gear_center_q = q_settled
+        self._gear_motor_vel = np.zeros(self.n_dof, dtype=np.float64)
         self._imu_queue.clear()
+        self.battery_v = float(self.dr.battery_v_oc)
+        self.battery_current_a = float(self.dr.battery_quiescent_a)
         self.sim_time_s = 0.0
         self.step_count = 0
         mujoco.mj_forward(self.model, self.data)
@@ -542,41 +646,44 @@ class MicroduckPlant:
         err_gain = p["error_gain"]
         max_pwm = p["max_pwm"]
 
-        q_joint = self.data.qpos[self.qadr]
-        qd_joint = self.data.qvel[self.dadr]
+        q_joint = self.data.qpos[self.qadr].copy()
+        qd_joint = self.data.qvel[self.dadr].copy()
 
         # True stateful serial output-side gear backlash free-play with rotor-inertia ODE dynamics:
         # `backlash_deg` is total peak-to-peak play (half-deadband `hb = radians(backlash_deg * 0.5)`).
-        # The internal motor rotor (`_gear_center_q`, `_motor_qvel`) accelerates with XL330 reflected
-        # rotor inertia `J_r` + viscous drag across the deadband `[q_joint - hb, q_joint + hb]`
-        # (never teleporting across the lash in 1 substep) and transmits torque only upon tooth contact.
+        # The internal motor shaft `_gear_center_q` must physically traverse the lash band
+        # `[q_joint - hb, q_joint + hb]` before re-engaging the opposite gear tooth face.
+        # While disengaged (`|q_m - q_joint| < hb`), output link moves freely under external forces
+        # and motor rotor accelerates inside the deadband driven by actual firmware PWM and rotor inertia.
         half_deadband = math.radians(max(0.0, float(self.dr.backlash_deg)) * 0.5)
         vin_eff = max(p["vin_min"], float(self.battery_v))
         if half_deadband > 1e-9:
-            # Output-side magnetic encoder reads `q_joint` (matching Pollen BacklashEncoderBamActuator!)
+            # Output-side AS5601 magnetic encoder on XL330 reads `q_joint` (matches Pollen BacklashEncoderBamActuator)
             pwm_free = np.clip((target_qpos - q_joint) * kp_fw * err_gain, -max_pwm, max_pwm)
-            i_free = (pwm_free * vin_eff - kt * self._motor_qvel) / R
-            tau_free = kt * i_free
-            j_rotor = max(5e-4, float(p["armature"]))
-            b_rotor = max(1e-3, float(p["friction_viscous"]))
-            qdd_m = (tau_free - b_rotor * self._motor_qvel) / j_rotor
-            self._motor_qvel = np.clip(self._motor_qvel + qdd_m * PHYSICS_DT_S, -18.0, 18.0)
-            q_m_next = self._gear_center_q + self._motor_qvel * PHYSICS_DT_S
-            engaged_hi = q_m_next >= (q_joint + half_deadband)
-            engaged_lo = q_m_next <= (q_joint - half_deadband)
+            tau_drive = (kt / R) * (pwm_free * vin_eff)
+            c_damp = (kt * kt) / R + p["friction_viscous"]
+            j_rotor = p["armature"]
+            omega_m_next = (j_rotor * self._gear_motor_vel + PHYSICS_DT_S * tau_drive) / (
+                j_rotor + PHYSICS_DT_S * c_damp
+            )
+            q_m_next = self._gear_center_q + omega_m_next * PHYSICS_DT_S
+            q_joint_est = q_joint + qd_joint * PHYSICS_DT_S
+            # Clamp motor shaft against moving output gear teeth [q_joint_est - hb, q_joint_est + hb]
+            engaged_hi = q_m_next >= (q_joint_est + half_deadband)
+            engaged_lo = q_m_next <= (q_joint_est - half_deadband)
             in_contact_mask = (engaged_hi | engaged_lo).astype(np.float64)
             q_m_clamped = np.clip(q_m_next, q_joint - half_deadband, q_joint + half_deadband)
-            self._gear_center_q = q_m_clamped
-            # Upon gear-tooth engagement, synchronize motor velocity to output joint velocity
-            self._motor_qvel = np.where(in_contact_mask > 0.5, qd_joint, self._motor_qvel)
+            # Engaged tooth transmits torque from output-side magnetic encoder tracking error `(target_qpos - q_joint)`
             eff_err = np.where(
                 engaged_hi,
                 np.maximum(0.0, target_qpos - q_joint),
                 np.where(engaged_lo, np.minimum(0.0, target_qpos - q_joint), 0.0),
             )
         else:
-            self._gear_center_q = q_joint.copy()
-            self._motor_qvel = qd_joint.copy()
+            engaged_hi = np.zeros(self.n_dof, dtype=bool)
+            engaged_lo = np.zeros(self.n_dof, dtype=bool)
+            omega_m_next = qd_joint.copy()
+            q_m_clamped = q_joint.copy()
             eff_err = target_qpos - q_joint
             in_contact_mask = np.ones(self.n_dof, dtype=np.float64)
 
@@ -594,19 +701,34 @@ class MicroduckPlant:
                 pwm = np.clip(pwm, -d_cap, d_cap)
             else:
                 pwm = np.where(self._mg_joint_mask, np.clip(pwm, -d_cap, d_cap), pwm)
-        motor_currents = ((pwm * vin_eff - kt * qd_joint) / R) * in_contact_mask
+        i_driver_limit = float(p.get("max_current", 2.8))
+        i_limit = min(vin_eff / R, i_driver_limit)
         if self.dr.current_limit_a is not None and float(self.dr.current_limit_a) > 0.0:
-            i_cap = float(self.dr.current_limit_a)
-            motor_currents = np.clip(motor_currents, -i_cap, i_cap)
+            i_limit = min(i_limit, float(self.dr.current_limit_a))
+        motor_currents = np.clip(
+            ((pwm * vin_eff - kt * qd_joint) / R) * in_contact_mask,
+            -i_limit,
+            i_limit,
+        )
         tau_motor = kt * motor_currents
 
-        # Couple real H-bridge supply discharge current (|D| * I_motor when motoring) into 2S LiPo bus voltage
+        # Couple real H-bridge supply discharge current (|D| * I_motor when motoring) into 2S LiPo bus voltage.
+        # First-order RC bus-capacitance filter (tau = 10 ms) damps 200 Hz voltage-sag ping-pong.
         supply_currents = np.maximum(0.0, np.abs(pwm) * motor_currents * np.sign(pwm))
         total_current_a = float(self.dr.battery_quiescent_a + np.sum(supply_currents))
         self.battery_current_a = total_current_a
-        self.battery_v = float(
+        v_target = float(
             np.clip(
                 self.dr.battery_v_oc - total_current_a * self.dr.battery_r_int,
+                p["vin_min"],
+                self.dr.battery_v_oc,
+            )
+        )
+        tau_bus_s = 0.010
+        alpha_bus = 1.0 - math.exp(-PHYSICS_DT_S / tau_bus_s)
+        self.battery_v = float(
+            np.clip(
+                self.battery_v + alpha_bus * (v_target - self.battery_v),
                 p["vin_min"],
                 self.dr.battery_v_oc,
             )
@@ -652,6 +774,26 @@ class MicroduckPlant:
         self.data.ctrl[self.act_ids] = tau_cmd
         self.last_torques_nm = tau_cmd.copy()
         mujoco.mj_step(self.model, self.data)
+
+        if half_deadband > 1e-9:
+            q_post = self.data.qpos[self.qadr]
+            qd_post = self.data.qvel[self.dadr]
+            keep_hi = engaged_hi & ((tau_cmd > 0.0) | (q_post <= q_joint))
+            keep_lo = engaged_lo & ((tau_cmd < 0.0) | (q_post >= q_joint))
+            self._gear_center_q = np.where(
+                keep_hi,
+                q_post + half_deadband,
+                np.where(
+                    keep_lo,
+                    q_post - half_deadband,
+                    np.clip(q_m_clamped, q_post - half_deadband, q_post + half_deadband),
+                ),
+            )
+            self._gear_motor_vel = np.where(keep_hi | keep_lo, qd_post, omega_m_next)
+        else:
+            self._gear_center_q = self.data.qpos[self.qadr].copy()
+            self._gear_motor_vel = self.data.qvel[self.dadr].copy()
+
         return self.get_foot_normal_forces()
 
     def step(
@@ -684,6 +826,10 @@ class MicroduckPlant:
             lf_imp += lf_n * PHYSICS_DT_S
             rf_imp += rf_n * PHYSICS_DT_S
         self.last_substep_grf_impulse_ns = (lf_imp, rf_imp)
+
+        # Synchronize derived kinematics, qacc, cacc/cfrc_ext, and imu_accel to the post-step (qpos, qvel) state
+        mujoco.mj_forward(self.model, self.data)
+        mujoco.mj_rnePostConstraint(self.model, self.data)
 
         self.sim_time_s += CONTROL_DT_S
         self.step_count += 1
@@ -736,7 +882,7 @@ class MicroduckPlant:
     def get_sensor_packet(self) -> SensorPacket:
         """Build causal 50 Hz sensor packet with IMU-site lever-arm kinematics, bias & seeded noise."""
         rot = self.data.xmat[self.trunk_body_id].reshape(3, 3)
-        bias_rot = _euler_xyz_to_rotmat(self.dr.imu_roll_bias_rad, self.dr.imu_pitch_bias_rad, 0.0)
+        bias_rot = _imu_bias_rotmat(self.dr.imu_roll_bias_rad, self.dr.imu_pitch_bias_rad)
 
         grav_true = rot.T @ WORLD_DOWN
         gyro_true = self.data.qvel[self.trunk_dadr + 3 : self.trunk_dadr + 6].copy()
@@ -809,11 +955,8 @@ class MicroduckPlant:
         pitch = math.atan2(float(-grav_b[0]), math.hypot(float(grav_b[1]), float(grav_b[2])))
         yaw = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
         tilt_rad = math.acos(max(-1.0, min(1.0, float(-grav_b[2]))))
-        height_above_floor = float(pos[2])
-        if self.floor_geom_id >= 0:
-            n_floor = self.data.geom_xmat[self.floor_geom_id].reshape(3, 3)[:, 2]
-            p_floor = self.data.geom_xpos[self.floor_geom_id]
-            height_above_floor = float(np.dot(pos - p_floor, n_floor))
+        floor_z = self.get_floor_height_at(float(pos[0]), float(pos[1]))
+        height_above_floor = float(pos[2]) - floor_z
         return {
             "pos_xyz": pos,
             "quat_wxyz": quat,
@@ -823,6 +966,7 @@ class MicroduckPlant:
             "pitch_rad": pitch,
             "yaw_rad": yaw,
             "tilt_deg": math.degrees(tilt_rad),
+            "floor_z_m": floor_z,
             "height_above_floor_m": height_above_floor,
             "is_fallen": bool(tilt_rad > math.radians(58.0) or height_above_floor < 0.055),
         }

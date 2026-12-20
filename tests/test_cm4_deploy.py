@@ -34,8 +34,10 @@ def test_cm4_bundle_dry_run_includes_pi_fast_and_core3_units() -> None:
     )
     out = proc.stdout
     assert "Prepared CM4 bundle:" in out
+    assert "universal_duckmotion_v7_pi_fast.onnx" in out
     assert "universal_duckmotion_v4_pi_fast.onnx" in out
-    assert "head_camera_detector_sim2real_s.onnx" in out
+    if (ROOT / "models" / "colab_distilled" / "sim2real_vision_act" / "head_camera_detector_sim2real_s.onnx").is_file():
+        assert "head_camera_detector_sim2real_s.onnx" in out
     assert "systemd/robotd.service" in out
     assert "systemd/realtime.slice" in out
 

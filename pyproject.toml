@@ -42,6 +42,9 @@ vision = [
     "supervision>=0.25.0",
     "trackers>=2.0.0",
 ]
+video = [
+    "imageio[ffmpeg]>=2.34.0",
+]
 dev = [
     "mujoco>=3.0.0",
     "gymnasium>=1.0.0",

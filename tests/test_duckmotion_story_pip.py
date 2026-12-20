@@ -2,13 +2,38 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
+import pytest
+
 from microduck_brain.universal_duckmotion_player import DEFAULT_UNIVERSAL_V7_PI_ONNX, MotionBankIndex
 from scripts.render_duckmotion_story_pip_1080p import (
     BANK_HELD_OUT,
+    ROOT,
     ZERO_SHOT_CHAPTERS,
     _find_bvh_for_clip,
     _rollout_zero_shot_clip,
 )
+
+
+def test_video_scripts_import_cleanly_without_imageio_ffmpeg() -> None:
+    """Importing showcase scripts and video_studio_utils must succeed even when imageio_ffmpeg is absent."""
+    code = (
+        "import sys; sys.modules['imageio_ffmpeg'] = None; "
+        "import scripts.video_studio_utils; "
+        "import scripts.render_duckmotion_story_pip_1080p; "
+        "assert 'imageio_ffmpeg' not in sys.modules or sys.modules['imageio_ffmpeg'] is None"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"Import failed without imageio_ffmpeg:\n{proc.stderr}"
 
 
 def test_all_zero_shot_chapters_exist_in_held_out_bank_and_have_bvh() -> None:
@@ -20,6 +45,13 @@ def test_all_zero_shot_chapters_exist_in_held_out_bank_and_have_bvh() -> None:
     for ch in ZERO_SHOT_CHAPTERS:
         cid = ch["clip_id"]
         assert cid in held_ids, f"Clip {cid} is not in strictly held-out bank!"
+
+    bvh_root = Path(ROOT) / "data" / "raw_mocap" / "bandai_namco"
+    if not bvh_root.is_dir():
+        pytest.skip(f"Raw Bandai-Namco mocap BVH directory absent (gitignored in CI): {bvh_root}")
+
+    for ch in ZERO_SHOT_CHAPTERS:
+        cid = ch["clip_id"]
         bvh_path = _find_bvh_for_clip(cid)
         assert bvh_path.is_file(), f"Missing matching BVH for {cid}: {bvh_path}"
 

@@ -21,7 +21,6 @@ import shutil
 import subprocess
 from typing import Any, Iterable, Optional
 
-import imageio_ffmpeg
 import numpy as np
 from PIL import ImageDraw, ImageFont
 import scipy.io.wavfile as wavfile
@@ -539,6 +538,16 @@ def synth_sfx_whistle(amp: float = 0.18) -> np.ndarray:
     return (np.sin(2.0 * math.pi * 2450.0 * vib * t) * env * amp).astype(np.float32)
 
 
+def resolve_ffmpeg_exe() -> str:
+    """Resolve system `ffmpeg` binary or lazy-imported `imageio_ffmpeg` executable."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    import imageio_ffmpeg
+
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
 def encode_master_and_web_mp4(
     raw_video_mp4: Path,
     mix_float_48k: np.ndarray,
@@ -549,7 +558,7 @@ def encode_master_and_web_mp4(
     crf_web: int = 21,
 ) -> dict[str, Any]:
     """Write 48 kHz WAV, mux 1080p master MP4, and transcode 720p faststart web MP4."""
-    ffmpeg_exe = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+    ffmpeg_exe = resolve_ffmpeg_exe()
     mix_wav = tmp_dir / "final_mix_48k.wav"
     audio_i16 = np.clip(mix_float_48k * 32767.0, -32768, 32767).astype(np.int16)
     wavfile.write(str(mix_wav), SAMPLE_RATE, audio_i16)

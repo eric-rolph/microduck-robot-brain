@@ -30,7 +30,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install onnxruntime for C++ golden-vector verification
-        run: python -m pip install --quiet onnxruntime
+        run: python -m pip install --quiet "onnxruntime==1.20.1"
 
       - name: Configure, build (-Werror), and run CTest
         run: |

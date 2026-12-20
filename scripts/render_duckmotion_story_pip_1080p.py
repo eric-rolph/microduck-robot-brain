@@ -36,7 +36,6 @@ import sys
 import time
 from typing import Any, Optional
 
-import imageio_ffmpeg
 import mujoco
 import numpy as np
 from PIL import Image, ImageDraw
@@ -58,6 +57,7 @@ from scripts.video_studio_utils import (
     encode_master_and_web_mp4,
     load_font,
     mix_voiceovers_with_ducked_music,
+    resolve_ffmpeg_exe,
     synth_sfx_chime,
     synth_sfx_footstep,
     synthesize_verified_voiceover,
@@ -518,7 +518,7 @@ def main() -> int:
     ren = mujoco.Renderer(model, height=HEIGHT, width=WIDTH)
     trail_gids = [int(model.geom(f"trail_{i}").id) for i in range(N_TRAIL_DOTS)]
 
-    ffmpeg_exe = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+    ffmpeg_exe = resolve_ffmpeg_exe()
     raw_vid = tmp_dir / "v04_raw.mp4"
     proc = subprocess.Popen(
         [

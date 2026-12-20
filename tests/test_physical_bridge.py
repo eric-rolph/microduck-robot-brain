@@ -282,3 +282,195 @@ def test_physical_controller_visual_servoing_and_search_timeout():
     ctrl.tick_behavior_tree()
     ctrl.tick_behavior_tree()
     assert "HEAD_TILT" in ctrl.blackboard.data["executed_gestures"]
+
+
+def test_autonomous_runtime_run_physical_loop_with_mock_bridge(monkeypatch):
+    """Verify AutonomousMicroduckRuntime.run_physical_loop wires subscribe_state, last_tof_frame, and PollenRobotdClient API."""
+    import microduck_brain.pollen_bridge as pb
+    from microduck_brain.autonomous_runtime import AutonomousMicroduckRuntime
+    from microduck_brain.autonomous_mind import BehaviorStep, Objective
+
+    instances: dict[str, object] = {}
+
+    class _MockRobotd:
+        def __init__(self, endpoint: str) -> None:
+            self.endpoint = endpoint
+            self.connected = False
+            self.closed = False
+            self.hello_clients: list[str] = []
+            self.subscriptions: list[tuple[object, object]] = []
+            self.moves: list[tuple[float, float, float]] = []
+            self.heads: list[tuple[float, float, float, float]] = []
+            self.mouths: list[float] = []
+            self.skills: list[str] = []
+            self.stops = 0
+            self.pad_driving = False
+            self.tick_i = 0
+            self.last_state = {
+                "battery": {"volts": 7.5, "percent": 90.0},
+                "safety": {"fallen": False, "limp": False, "gravity": [0.0, 0.0, -1.0]},
+                "imu": {"gyro": [0.0, 0.0, 0.0]},
+                "joints": {"position": [0.0] * 15, "velocity": [0.0] * 15},
+            }
+            instances["robotd"] = self
+
+        def connect(self, timeout: float = 2.0) -> bool:
+            self.connected = True
+            return True
+
+        def hello(self, client_name: str = "duckbrain"):
+            self.hello_clients.append(client_name)
+            return {"result": {"ok": True}}
+
+        def subscribe_state(self, callback, hz=None) -> bool:
+            self.subscriptions.append((callback, hz))
+            return True
+
+        def is_pad_driving(self) -> bool:
+            return self.pad_driving
+
+        def move(self, vx: float, vy: float, vyaw: float) -> bool:
+            self.moves.append((vx, vy, vyaw))
+            self.tick_i += 1
+            return True
+
+        def head(self, neck_pitch: float, head_pitch: float, head_yaw: float, head_roll: float) -> bool:
+            self.heads.append((neck_pitch, head_pitch, head_yaw, head_roll))
+            return True
+
+        def mouth(self, open_ratio: float) -> bool:
+            self.mouths.append(open_ratio)
+            return True
+
+        def do_skill(self, skill_name: str):
+            self.skills.append(skill_name)
+            return {"result": {"accepted": True}}
+
+        def stop(self):
+            self.stops += 1
+            return {"result": {"stopped": True}}
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _MockTof:
+        center_mm = 190
+        floor_mm = 450
+
+        def __init__(self, endpoint: str) -> None:
+            self.endpoint = endpoint
+            self.connected = False
+            self.closed = False
+            depths = [1500] * 64
+            for c in range(8):
+                depths[7 * 8 + c] = self.floor_mm
+            for r in range(2, 6):
+                for c in range(2, 6):
+                    depths[r * 8 + c] = self.center_mm
+            self.last_tof_frame = {"rows": 8, "cols": 8, "distance_mm": depths}
+            instances["tofd"] = self
+
+        def connect(self, timeout: float = 2.0) -> bool:
+            self.connected = True
+            return True
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(pb, "PollenRobotdClient", _MockRobotd)
+    monkeypatch.setattr(pb, "PollenTofClient", _MockTof)
+    from microduck_brain.audio.live_audio_io import LiveAudioInteractionBus
+    played_cues: list[str] = []
+    monkeypatch.setattr(LiveAudioInteractionBus, "play_duck_chirp_async", lambda self, cue: played_cues.append(cue))
+
+    rt = AutonomousMicroduckRuntime(enable_duckmotion=False, think_every_ticks=1)
+    # 1. Normal autonomous loop ingests last_tof_frame, subscribes state, sends move/head/mouth, stops cleanly on exit
+    rt.run_physical_loop(
+        robotd_endpoint="127.0.0.1:8088",
+        tofd_endpoint="127.0.0.1:8089",
+        enable_mic=False,
+        max_duration_s=0.14,
+    )
+    r_mock: _MockRobotd = instances["robotd"]  # type: ignore[assignment]
+    t_mock: _MockTof = instances["tofd"]  # type: ignore[assignment]
+    assert r_mock.connected is True and r_mock.closed is True
+    assert t_mock.connected is True and t_mock.closed is True
+    assert r_mock.hello_clients == ["duckbrain"]
+    assert len(r_mock.subscriptions) == 1 and r_mock.subscriptions[0][1] == 50
+    assert rt.world.forward_clearance_m == pytest.approx(0.19, abs=1e-6)
+    assert rt.world.obstacle_close is True
+    assert len(r_mock.moves) >= 1
+    assert len(r_mock.heads) == len(r_mock.moves)
+    assert len(r_mock.mouths) == len(r_mock.moves)
+    assert r_mock.stops >= 1  # Safe stop on exit
+
+    # 2. Episodic skill dispatches do_skill() cleanly when ToF path is clear
+    monkeypatch.setattr(_MockTof, "center_mm", 1500)
+    rt2 = AutonomousMicroduckRuntime(enable_duckmotion=False, think_every_ticks=1)
+    rt2.mind.inject_objective(
+        Objective(
+            title="Test Bow",
+            source="VERBAL_COMMAND",
+            steps=[BehaviorStep(kind="DEEP_BOW", duration_s=1.0)],
+            base_priority=90.0,
+            urgent=True,
+        ),
+        now_s=0.0,
+    )
+    rt2.run_physical_loop(enable_mic=False, max_duration_s=0.06)
+    r2: _MockRobotd = instances["robotd"]  # type: ignore[assignment]
+    assert "bow" in r2.skills
+
+    # 3. Pad-driving yields control (no move/head/mouth sent while human gamepad owns robot.move)
+    rt3 = AutonomousMicroduckRuntime(enable_duckmotion=False, think_every_ticks=1)
+    orig_init = _MockRobotd.__init__
+
+    def _pad_init(self, endpoint: str) -> None:
+        orig_init(self, endpoint)
+        self.pad_driving = True
+
+    monkeypatch.setattr(_MockRobotd, "__init__", _pad_init)
+    rt3.run_physical_loop(enable_mic=False, max_duration_s=0.06)
+    r3: _MockRobotd = instances["robotd"]  # type: ignore[assignment]
+    assert r3.moves == [] and r3.heads == [] and r3.mouths == [] and r3.skills == []
+    assert r3.stops >= 1  # Safe stop on loop exit
+
+    # 4. Brownout state (6.2V < 6.5V) in robotd.last_state triggers safety stop and prevents locomotion
+    rt4 = AutonomousMicroduckRuntime(enable_duckmotion=False, think_every_ticks=1)
+
+    def _low_batt_init(self, endpoint: str) -> None:
+        orig_init(self, endpoint)
+        self.last_state["battery"] = {"volts": 6.2, "percent": 5.0}
+
+    monkeypatch.setattr(_MockRobotd, "__init__", _low_batt_init)
+    rt4.run_physical_loop(enable_mic=False, max_duration_s=0.08)
+    r4: _MockRobotd = instances["robotd"]  # type: ignore[assignment]
+    assert rt4.world.is_brownout_risk is True
+    assert r4.stops >= 1
+    assert all(vx == 0.0 and vy == 0.0 and vyaw == 0.0 for (vx, vy, vyaw) in r4.moves)
+
+
+def test_find_ort_lib_matches_versioned_linux_so(monkeypatch, tmp_path):
+    """Verify _find_ort_lib matches versioned Linux libonnxruntime.so.* and excludes _providers_."""
+    import importlib.util
+    from pathlib import Path
+    import onnxruntime
+
+    hil_path = Path(__file__).resolve().parent / "test_hil_bringup.py"
+    spec = importlib.util.spec_from_file_location("_test_hil_bringup_mod", hil_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _find_ort_lib = mod._find_ort_lib
+
+    capi = tmp_path / "capi"
+    capi.mkdir()
+    (capi / "libonnxruntime_providers_shared.so").write_bytes(b"prov")
+    (capi / "libonnxruntime.so.1.32.0").write_bytes(b"ort")
+    (capi / "onnxruntime_pybind11_state.cpython-312-x86_64-linux-gnu.so").write_bytes(b"pyb")
+
+    fake_init = tmp_path / "__init__.py"
+    fake_init.write_text("", encoding="utf-8")
+    monkeypatch.setattr(onnxruntime, "__file__", str(fake_init))
+    found = _find_ort_lib()
+    assert found.name == "libonnxruntime.so.1.32.0"

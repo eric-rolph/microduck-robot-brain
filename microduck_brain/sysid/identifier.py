@@ -93,18 +93,20 @@ def identify_transport_latency_ticks(
     pre_dm_std = float(np.std(pre_dm)) if len(pre_dm) > 1 else 0.002
     pre_baseline = float(np.median(m[max(0, step_tick - 6) : step_tick])) if step_tick > 1 else float(m[0])
     pre_std = float(np.std(m[max(0, step_tick - 6) : step_tick])) if step_tick > 2 else 0.002
-    step_sign = 1.0 if (step_tick < len(c) and c[step_tick] >= c[max(0, step_tick - 1)]) else -1.0
-    # Single-tick directional velocity jump is drift-invariant under slow pre-step settling
-    # and cleanly pinpoints the exact first tick the delayed servo step engages through backlash.
+    step_delta = float(c[min(len(c) - 1, step_tick)] - c[max(0, step_tick - 1)])
+    step_sign = 1.0 if step_delta >= 0.0 else -1.0
     dm_thresh = max(0.010, 4.0 * pre_dm_std)
-    thresh = max(0.012, 3.8 * pre_std)
+    thresh = max(0.010, 3.8 * pre_std)
     onset_lag = None
     for lag in range(0, max_lag_ticks + 2):
         idx = step_tick + lag
         if idx < len(m):
             vel_jump = step_sign * (float(m[idx]) - float(m[idx - 1])) if idx > 0 else 0.0
             disp_jump = step_sign * (float(m[idx]) - pre_baseline)
-            if vel_jump > dm_thresh or disp_jump > thresh:
+            confirmed_jump = vel_jump > thresh and (
+                idx + 1 >= len(m) or step_sign * (float(m[idx + 1]) - float(m[idx])) > thresh
+            )
+            if vel_jump > dm_thresh or disp_jump > thresh or confirmed_jump:
                 onset_lag = lag
                 break
 
@@ -363,8 +365,9 @@ class SystemIdentifier:
                 grav_samps.append(s.grav.copy())
                 gyro_samps.append(s.gyro.copy())
                 qpos_samps.append(s.qpos.copy())
-            batt_v_samps.append(s.battery_v)
-            batt_i_samps.append(s.battery_current_a)
+            if k >= 2:
+                batt_v_samps.append(s.battery_v)
+                batt_i_samps.append(s.battery_current_a)
 
         roll_b, pitch_b, gyro_b = estimate_imu_bias_from_samples(
             np.asarray(grav_samps), np.asarray(gyro_samps)
@@ -395,14 +398,16 @@ class SystemIdentifier:
             step_val = 0.55 if (step_k <= k < 36) else (-0.25 if (36 <= k < 48) else 0.0)
             q_cmd[j_idx] = q_stand[j_idx] + step_val
             if step_k <= k < 44:
-                q_cmd[5] = q_stand[5] + 0.35 * math.sin(0.5 * k)
-                q_cmd[6] = q_stand[6] + 0.35 * math.cos(0.5 * k)
+                q_cmd[5] = q_stand[5] + 0.35 * math.sin(0.25 * (k - step_k))
+                q_cmd[6] = q_stand[6] + 0.35 * math.cos(0.25 * (k - step_k))
             s = unknown_plant.step(q_cmd)
             cmd_step_full.append(q_cmd)
             cmd_step.append(q_cmd[j_idx])
             meas_step.append(s.qpos[j_idx])
-            batt_v_samps.append(s.battery_v)
-            batt_i_samps.append(s.battery_current_a)
+            # Skip RC bus-capacitance transient edge ticks right after reset or step discontinuities
+            if k >= 2 and k not in (step_k, step_k + 1, 36, 37, 48, 49):
+                batt_v_samps.append(s.battery_v)
+                batt_i_samps.append(s.battery_current_a)
 
         lat_res = identify_transport_latency_ticks(np.asarray(cmd_step), np.asarray(meas_step), step_tick=step_k)
         batt_res = identify_battery_model(np.asarray(batt_v_samps), np.asarray(batt_i_samps))

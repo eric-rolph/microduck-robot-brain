@@ -91,6 +91,33 @@ bool all_finite(const float* arr, size_t n) noexcept {
     return true;
 }
 
+bool parse_strict_float(const char* raw, float& out_val) {
+    if (raw == nullptr || raw[0] == '\0') return false;
+    try {
+        size_t idx = 0;
+        const std::string s(raw);
+        const float val = std::stof(s, &idx);
+        if (idx != s.size() || !std::isfinite(val)) return false;
+        out_val = val;
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool parse_strict_int(const char* raw, int& out_val) {
+    if (raw == nullptr || raw[0] == '\0') return false;
+    try {
+        size_t idx = 0;
+        const std::string s(raw);
+        const int val = std::stoi(s, &idx, 10);
+        if (idx != s.size()) return false;
+        out_val = val;
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -111,41 +138,88 @@ int main(int argc, char** argv) {
     int benchmark_iters = 0;
     uint64_t max_ticks = 0;
 
+    auto require_arg = [&](int& idx, const std::string& flag) -> const char* {
+        if (idx + 1 >= argc) {
+            std::cerr << "[robotd] ERROR: missing argument value for " << flag << "\n";
+            return nullptr;
+        }
+        return argv[++idx];
+    };
+
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--onnx" && i + 1 < argc) {
-            onnx_path = argv[++i];
-        } else if (arg == "--v7-onnx" && i + 1 < argc) {
-            v7_onnx_path = argv[++i];
-        } else if (arg == "--calib" && i + 1 < argc) {
-            calib_path = argv[++i];
-        } else if (arg == "--transport" && i + 1 < argc) {
-            transport_mode = argv[++i];
-        } else if (arg == "--dxl-port" && i + 1 < argc) {
-            dxl_port = argv[++i];
-        } else if (arg == "--pollen-sock" && i + 1 < argc) {
-            pollen_sock = argv[++i];
-        } else if (arg == "--shm-name" && i + 1 < argc) {
-            shm_name = argv[++i];
-        } else if (arg == "--flight-log" && i + 1 < argc) {
-            flight_log_path = argv[++i];
-        } else if (arg == "--max-slew" && i + 1 < argc) {
-            const float v = std::stof(argv[++i]);
-            if (!std::isfinite(v) || v < microduck::MIN_SAFE_SLEW_RAD || v > microduck::MAX_SAFE_SLEW_RAD) {
-                std::cerr << "[robotd] ERROR: --max-slew must be within ["
+        if (arg == "--onnx") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            onnx_path = raw;
+        } else if (arg == "--v7-onnx") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            v7_onnx_path = raw;
+        } else if (arg == "--calib") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            calib_path = raw;
+        } else if (arg == "--transport") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            transport_mode = raw;
+            if (transport_mode != "shm" && transport_mode != "dynamixel" && transport_mode != "pollen_sock"
+                && transport_mode != "synthetic" && transport_mode != "stdio") {
+                std::cerr << "[robotd] ERROR: unsupported --transport '" << transport_mode
+                          << "' (expected shm|dynamixel|pollen_sock|synthetic|stdio)\n";
+                return 1;
+            }
+        } else if (arg == "--dxl-port") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            dxl_port = raw;
+        } else if (arg == "--pollen-sock") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            pollen_sock = raw;
+        } else if (arg == "--shm-name") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            shm_name = raw;
+        } else if (arg == "--flight-log") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            flight_log_path = raw;
+        } else if (arg == "--max-slew") {
+            const char* raw = require_arg(i, arg);
+            float v = 0.0f;
+            if (!raw || !parse_strict_float(raw, v) || v < microduck::MIN_SAFE_SLEW_RAD || v > microduck::MAX_SAFE_SLEW_RAD) {
+                std::cerr << "[robotd] ERROR: invalid --max-slew value (expected finite float within ["
                           << microduck::MIN_SAFE_SLEW_RAD << ", " << microduck::MAX_SAFE_SLEW_RAD
-                          << "] rad/tick (refusing unsafe slew=" << v << ").\n";
-                return 6;
+                          << "] rad/tick)\n";
+                return 1;
             }
             max_slew_rad = v;
-        } else if (arg == "--benchmark" && i + 1 < argc) {
-            benchmark_iters = std::max(1, std::stoi(argv[++i]));
-        } else if (arg == "--max-ticks" && i + 1 < argc) {
-            max_ticks = static_cast<uint64_t>(std::max(0, std::stoi(argv[++i])));
-        } else if (arg == "--verify-golden" && i + 1 < argc) {
-            verify_golden_path = argv[++i];
-        } else if (arg == "--ort-lib" && i + 1 < argc) {
-            ort_lib_path = argv[++i];
+        } else if (arg == "--benchmark") {
+            const char* raw = require_arg(i, arg);
+            int n = 0;
+            if (!raw || !parse_strict_int(raw, n) || n < 1) {
+                std::cerr << "[robotd] ERROR: invalid --benchmark value (expected integer >= 1)\n";
+                return 1;
+            }
+            benchmark_iters = n;
+        } else if (arg == "--max-ticks") {
+            const char* raw = require_arg(i, arg);
+            int n = 0;
+            if (!raw || !parse_strict_int(raw, n) || n < 0) {
+                std::cerr << "[robotd] ERROR: invalid --max-ticks value (expected integer >= 0)\n";
+                return 1;
+            }
+            max_ticks = static_cast<uint64_t>(n);
+        } else if (arg == "--verify-golden") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            verify_golden_path = raw;
+        } else if (arg == "--ort-lib") {
+            const char* raw = require_arg(i, arg);
+            if (!raw) return 1;
+            ort_lib_path = raw;
         } else if (arg == "--require-onnx") {
             require_onnx = true;
         } else if (arg == "--preflight") {
@@ -158,6 +232,9 @@ int main(int argc, char** argv) {
                          "[--flight-log <out.csv>] [--max-slew <0.05..0.55>] [--max-ticks <n>] [--benchmark <iters>] "
                          "[--preflight] [--verify-golden <golden.json>] [--ort-lib <path>] [--require-onnx] [--verbose-heartbeat]\n";
             return 0;
+        } else {
+            std::cerr << "[robotd] ERROR: unknown argument '" << arg << "'\n";
+            return 1;
         }
     }
 
@@ -550,7 +627,9 @@ int main(int argc, char** argv) {
 
         // 4. Policy mode selection, soft-arrest handover, & cosine cross-fade
         uint8_t active_mode = want_v7 ? 1u : 0u;
-        if (dec.tier >= microduck::SAFETY_SOFT_ARREST) {
+        const bool policy_mode_mismatch = has_valid_cmd
+            && ((cmd.policy_mode == 1u && !want_v7) || (cmd.policy_mode == 0u && primary_is_v7));
+        if (dec.tier >= microduck::SAFETY_SOFT_ARREST || policy_mode_mismatch) {
             cmd.vx = 0.0f;
             cmd.vy = 0.0f;
             cmd.wz = 0.0f;

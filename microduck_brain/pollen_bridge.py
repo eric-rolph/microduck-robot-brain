@@ -252,7 +252,7 @@ class PollenRobotdClient:
         self.state_callback = callback
         params = {"hz": int(hz)} if hz is not None else None
         resp = self.send_request("robot.subscribe", params)
-        if resp is None or "error" in resp:
+        if resp is None or resp.get("error") is not None:
             return False
         result = resp.get("result")
         if isinstance(result, dict):
@@ -478,11 +478,17 @@ class PollenTofClient:
                     if method == "tof.frame":
                         self.last_tof_frame = params
                         if self.tof_callback is not None:
-                            self.tof_callback(params)
+                            try:
+                                self.tof_callback(params)
+                            except Exception:
+                                pass
                     elif method == "head_imu.frame":
                         self.last_imu_frame = params
                         if self.imu_callback is not None:
-                            self.imu_callback(params)
+                            try:
+                                self.imu_callback(params)
+                            except Exception:
+                                pass
             except (OSError, ValueError):
                 break
         self._running = False

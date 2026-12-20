@@ -194,6 +194,7 @@ class AutonomousMicroduckRuntime:
         self._prev_qvel = np.zeros(15, dtype=np.float32)
         self._last_cmd_vel = (0.0, 0.0)
         self._last_cmd_vyaw: float = 0.0
+        self._last_cmd_twist: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self.skill_latch = SkillLatch(skills={}, max_ticks=120)
         self._step_min_ball_range_m: Optional[float] = None
         self._approach_grace_ticks: int = 0
@@ -248,11 +249,13 @@ class AutonomousMicroduckRuntime:
         cmd[2] = float(np.clip(vyaw, -2.5, 2.5))
         self._last_cmd_vel = (float(cmd[0]), float(cmd[1]))
         self._last_cmd_vyaw = float(cmd[2])
+        self._last_cmd_twist = (float(cmd[0]), float(cmd[1]), float(cmd[2]))
         return self._skills["velocity"].infer(obs, self._prev_qvel, self._last_action, cmd)
 
     def _step_episodic(
         self, skill_key: str, obs: RobotObservation, local_k: int, total_k: int, *, use_phase: bool
     ) -> tuple[np.ndarray, np.ndarray]:
+        self._last_cmd_twist = (0.0, 0.0, 0.0)
         pol = self._skills[skill_key]
         if use_phase:
             phi = local_k / float(max(1, total_k))
@@ -818,14 +821,15 @@ class AutonomousMicroduckRuntime:
         tofd = tofd_client if tofd_client is not None else PollenTofClient(tofd_endpoint)
         if not robotd.connect():
             raise ConnectionError(f"Could not connect to Pollen robotd at {robotd_endpoint}")
-        robotd.hello("microduck_autonomous_runtime")
-        robotd.subscribe_state(lambda st: self.world.update_from_robot_state(st), hz=50)
+        if hasattr(robotd, "hello"):
+            robotd.hello("duckbrain")
+        if hasattr(robotd, "subscribe_state"):
+            robotd.subscribe_state(lambda st: self.world.update_from_robot_state(st), hz=50)
         tofd.connect()  # Optional: gracefully degrades if ToF daemon not present
 
         if enable_mic:
             self.audio_bus.start_microphone_listener()
 
-        # Map high-level behavior steps to real Pollen robotd episodic skill names
         _SKILL_RPC_MAP: dict[str, str] = {
             "SOMERSAULT": "roulade",
             "FALL_RECOVER": "roulade",
@@ -833,7 +837,8 @@ class AutonomousMicroduckRuntime:
             "DEEP_BOW": "bow",
             "SPIN": "spin",
         }
-        last_dispatched_sig: tuple[str, str, int] = ("", "", -1)
+        last_dispatched_skill_sig: Optional[tuple[str, str, int, int]] = None
+        stop_sent = False
         ticks_run = 0
         rpc_calls = 0
         t0 = time.monotonic()
@@ -879,45 +884,88 @@ class AutonomousMicroduckRuntime:
                         else:
                             self.world.update_person_sighting(False, now_s=elapsed)
 
-                joints = rstate.get("joints", {}) if isinstance(rstate, dict) else {}
-                qpos = np.asarray(joints.get("position", self.default_q), dtype=np.float64)[:15]
-                qvel = np.asarray(joints.get("velocity", np.zeros(15)), dtype=np.float64)[:15]
-                imu = rstate.get("imu", {}) if isinstance(rstate, dict) else {}
-                gyro = np.asarray(imu.get("gyro", [0.0, 0.0, 0.0]), dtype=np.float64)[:3]
-                grav = np.asarray(
-                    (rstate.get("safety", {}) if isinstance(rstate, dict) else {}).get("gravity", [0.0, 0.0, -1.0]),
-                    dtype=np.float64,
-                )[:3]
+                joints = rstate.get("joints", {}) if isinstance(rstate.get("joints"), dict) else {}
+                raw_qpos = joints.get("absolute_position")
+                if raw_qpos is None:
+                    raw_qpos = joints.get("position")
+                if raw_qpos is not None:
+                    qpos_arr = np.asarray(raw_qpos, dtype=np.float64).reshape(-1)
+                    if qpos_arr.size == 14:
+                        qpos = np.insert(qpos_arr, 9, float(self.default_q[9]))
+                    elif qpos_arr.size >= 15:
+                        qpos = qpos_arr[:15]
+                    else:
+                        qpos = self.default_q.copy()
+                        qpos[: qpos_arr.size] = qpos_arr
+                else:
+                    qpos = self.default_q.copy()
+
+                raw_qvel = joints.get("velocity")
+                if raw_qvel is not None:
+                    qvel_arr = np.asarray(raw_qvel, dtype=np.float64).reshape(-1)
+                    if qvel_arr.size == 14:
+                        qvel = np.insert(qvel_arr, 9, 0.0)
+                    elif qvel_arr.size >= 15:
+                        qvel = qvel_arr[:15]
+                    else:
+                        qvel = np.zeros(15, dtype=np.float64)
+                        qvel[: qvel_arr.size] = qvel_arr
+                else:
+                    qvel = np.zeros(15, dtype=np.float64)
+
+                imu = rstate.get("imu", {}) if isinstance(rstate.get("imu"), dict) else {}
+                safety = rstate.get("safety", {}) if isinstance(rstate.get("safety"), dict) else {}
+                raw_gyro = imu.get("gyro") if imu.get("gyro") is not None else safety.get("gyro")
+                raw_grav = safety.get("gravity") if safety.get("gravity") is not None else imu.get("gravity")
+                gyro = np.asarray(raw_gyro if raw_gyro is not None else [0.0, 0.0, 0.0], dtype=np.float64)[:3]
+                grav = np.asarray(raw_grav if raw_grav is not None else [0.0, 0.0, -1.0], dtype=np.float64)[:3]
 
                 res = self.step_tick(RobotObservation(qpos_15=qpos, qvel_15=qvel, gyro_3=gyro, grav_3=grav, now_s=elapsed))
                 ticks_run += 1
                 if res.decision.voice_cue:
                     self.audio_bus.play_duck_chirp_async(res.decision.voice_cue)
 
-                # Yield cleanly if a human gamepad (padd) is actively driving robotd
-                if hasattr(robotd, "is_pad_driving") and robotd.is_pad_driving():
-                    pass
-                else:
-                    step = res.decision.active_step
-                    step_sig = (res.decision.active_objective.objective_id, step.kind, res.decision.active_objective.step_index)
-                    if step.kind in ("STOP", "SAFE_SLEEP"):
+                step_kind = res.decision.active_step.kind
+                safety_halt = (
+                    self.world.is_brownout_risk
+                    or self.world.is_fallen
+                    or res.balance_arrest_active
+                    or step_kind in ("STOP", "SAFE_SLEEP")
+                )
+                if safety_halt:
+                    if not stop_sent:
                         robotd.stop()
+                        stop_sent = True
                         rpc_calls += 1
-                    elif step.kind in _SKILL_RPC_MAP:
-                        if step_sig != last_dispatched_sig:
-                            robotd.do_skill(_SKILL_RPC_MAP[step.kind])
-                            last_dispatched_sig = step_sig
-                            rpc_calls += 1
                     else:
-                        robotd.move(self._last_cmd_vel[0], self._last_cmd_vel[1], self._last_cmd_vyaw)
-                        robotd.head(
-                            float(res.ctrl_target_15[5]),
-                            float(res.ctrl_target_15[6]),
-                            float(res.ctrl_target_15[7]),
-                            float(res.ctrl_target_15[8]),
-                        )
-                        robotd.mouth(float(np.clip(res.ctrl_target_15[9], 0.0, 1.0)))
-                        rpc_calls += 3
+                        robotd.move(0.0, 0.0, 0.0)
+                        rpc_calls += 1
+                elif hasattr(robotd, "is_pad_driving") and robotd.is_pad_driving():
+                    stop_sent = False
+                elif step_kind in _SKILL_RPC_MAP or step_kind == "DUCKMOTION_MOOD":
+                    stop_sent = False
+                    if self._active_step_sig != last_dispatched_skill_sig:
+                        if step_kind == "DUCKMOTION_MOOD":
+                            skill_name = (res.decision.active_step.target or "bow").replace("proud_bow", "bow")
+                        else:
+                            skill_name = _SKILL_RPC_MAP[step_kind]
+                        robotd.do_skill(skill_name)
+                        last_dispatched_skill_sig = self._active_step_sig
+                        rpc_calls += 1
+                else:
+                    stop_sent = False
+                    vx, vy, vyaw = self._last_cmd_twist
+                    robotd.move(float(vx), float(vy), float(vyaw))
+                    head_cmd = res.ctrl_target_15[5:9] - self.default_q[5:9]
+                    robotd.head(
+                        float(head_cmd[0]),
+                        float(head_cmd[1]),
+                        float(head_cmd[2]),
+                        float(head_cmd[3]),
+                    )
+                    mouth_open = float(np.clip((res.ctrl_target_15[9] - self.default_q[9]) / 0.44, 0.0, 1.0))
+                    robotd.mouth(mouth_open)
+                    rpc_calls += 3
 
                 sleep_s = DT_CTRL - (time.monotonic() - tick_start)
                 if sleep_s > 0.0:

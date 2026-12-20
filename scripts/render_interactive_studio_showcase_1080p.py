@@ -25,7 +25,6 @@ import sys
 import time
 from typing import Any, Optional
 
-import imageio_ffmpeg
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -43,6 +42,7 @@ from scripts.video_studio_utils import (
     fit_font_no_ellipsis,
     load_font,
     mix_voiceovers_with_ducked_music,
+    resolve_ffmpeg_exe,
     synth_sfx_chime,
     synth_sfx_footstep,
     synth_sfx_kick_thump,
@@ -528,7 +528,7 @@ def main() -> int:
     total_sim_s = cur_global_t + end_card_s
     sfx_events: list[tuple[float, np.ndarray]] = []
 
-    ffmpeg_exe = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+    ffmpeg_exe = resolve_ffmpeg_exe()
     raw_vid = tmp_dir / "video_no_audio.mp4"
     proc = subprocess.Popen(
         [
