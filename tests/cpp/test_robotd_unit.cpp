@@ -27,7 +27,13 @@ thread_local uint64_t g_alloc_count = 0;
 
 } // namespace
 
-void* operator new(std::size_t sz) {
+#if defined(__GNUC__) || defined(__clang__)
+#define MICRODUCK_TEST_NOINLINE __attribute__((noinline))
+#else
+#define MICRODUCK_TEST_NOINLINE
+#endif
+
+MICRODUCK_TEST_NOINLINE void* operator new(std::size_t sz) {
     if (g_count_allocs) ++g_alloc_count;
     if (sz == 0) sz = 1;
     void* p = std::malloc(sz);
@@ -35,7 +41,7 @@ void* operator new(std::size_t sz) {
     return p;
 }
 
-void* operator new[](std::size_t sz) {
+MICRODUCK_TEST_NOINLINE void* operator new[](std::size_t sz) {
     if (g_count_allocs) ++g_alloc_count;
     if (sz == 0) sz = 1;
     void* p = std::malloc(sz);
@@ -43,10 +49,10 @@ void* operator new[](std::size_t sz) {
     return p;
 }
 
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+MICRODUCK_TEST_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+MICRODUCK_TEST_NOINLINE void operator delete[](void* p) noexcept { std::free(p); }
+MICRODUCK_TEST_NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+MICRODUCK_TEST_NOINLINE void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
