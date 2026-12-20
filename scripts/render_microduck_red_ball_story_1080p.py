@@ -567,7 +567,10 @@ def _load_policy(name: str) -> dict[str, Any]:
     c = inspect_pollen_policy_contract(p)
     jn = c["metadata"]["joint_names"].split(",")
     dq = np.array([float(x) for x in c["metadata"]["default_joint_pos"].split(",")], dtype=np.float64)
-    sess = ort.InferenceSession(str(p), providers=["CPUExecutionProvider"])
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    sess = ort.InferenceSession(str(p), opts, providers=["CPUExecutionProvider"])
     return {
         "name": name,
         "joint_names": jn,

@@ -684,12 +684,16 @@ class AutonomousMicroduckRuntime:
                     step_outcome = "FAILURE"
                     outcome_detail = "kick_missed_target"
         elif step.kind == "SOMERSAULT" and "roulade" in self._skills:
-            # Mark true airborne ballistic flight ONLY during frames 0..72 so intentional inversion completes cleanly
-            self.mind.ballistic_flight_active = self._step_ticks <= 72
+            # Keep ballistic flight latch active through the entire somersault landing so head-tucked ToF rays
+            # pointing at the floor/knees never trigger a phantom obstacle spin right into landing momentum.
             act, tgt = self._step_episodic("roulade", obs, self._step_ticks, 90, use_phase=False)
             step_done = (self._step_ticks >= 70 and gz < -0.78) or self._step_ticks >= 98
+            self.mind.ballistic_flight_active = not step_done
             if step_done:
-                self.mind.ballistic_flight_active = False
+                self.world.obstacle_debouncer.reset()
+                self.world.obstacle_close = False
+                self.world.cliff_debouncer.reset()
+                self.world.cliff_detected = False
         elif step.kind == "DEEP_BOW" and "deep_bow_v2" in self._skills:
             act, tgt = self._step_episodic("deep_bow_v2", obs, self._step_ticks, 80, use_phase=True)
             step_done = self._step_ticks >= 76

@@ -1982,7 +1982,7 @@ class LiveMicroduckSandbox:
                 rot_tof = self.data.xmat[self._trunk_bid].reshape(3, 3)
                 gz_tof = float((rot_tof.T @ WORLD_DOWN)[2])
                 # Skip trunk-mounted ToF obstacle/cliff updates while tilted/inverted mid-somersault
-                if gz_tof < -0.82:
+                if gz_tof < -0.82 and not self.runtime.mind.ballistic_flight_active:
                     self._last_tof_matrix = self._compute_tof_8x8_unlocked()
                     dist_mm = (self._last_tof_matrix * 1000.0).astype(np.int32).flatten().tolist()
                     self.runtime.world.update_from_tof_frame({"rows": 8, "cols": 8, "distance_mm": dist_mm})

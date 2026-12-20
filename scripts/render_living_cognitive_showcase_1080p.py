@@ -873,7 +873,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
                 # Theatrical 3/4 profile (-52 deg) so the full graceful spine/neck bow silhouette reads clearly!
                 target_bow_yaw = math.radians(-52.0)
                 yerr = _wrap_angle(target_bow_yaw - yaw)
-                if st_k < 8:
+                if st_k < 8 or st_k >= 80:
                     vyaw_c = 0.0
                 else:
                     vyaw_c = float(np.clip(1.9 * yerr, -1.6, 1.6)) if abs(yerr) > 0.16 else 0.0
@@ -881,7 +881,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
                         vyaw_c = math.copysign(1.05, yerr)
                 act, tgt = _step_vel(0.0, 0.0, vyaw_c)
                 head_tgt = np.array([0.24, 0.14, 0.0, 0.08])
-                if abs(yerr) <= 0.18:
+                if abs(yerr) <= 0.16:
                     proud_bow_k += 1
                 else:
                     proud_bow_k = 0
@@ -907,20 +907,20 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
 
         elif act_name == "LINE_UP_KICK":
             ang_to_tower = math.atan2(GOAL_Y - float(bpos[1]), (GOAL_X + 0.03) - float(bpos[0]))
-            kick_yaw = ang_to_tower - 0.020
+            kick_yaw = ang_to_tower - 0.028
             c_y, s_y = math.cos(kick_yaw), math.sin(kick_yaw)
             # Clean 11.0 cm behind ball center (clamped safely on mat) -> ZERO ankle straddling & crisp single-motion strike!
             kick_spot = (
-                float(bpos[0]) - (c_y * 0.110 - s_y * 0.044),
-                max(MAT_Y0 + 0.12, min(MAT_Y1 - 0.12, float(bpos[1]) - (s_y * 0.110 + c_y * 0.044))),
+                max(MAT_X0 + 0.16, min(GOAL_X - 0.16, float(bpos[0]) - (c_y * 0.110 - s_y * 0.044))),
+                max(MAT_Y0 + 0.16, min(MAT_Y1 - 0.16, float(bpos[1]) - (s_y * 0.110 + c_y * 0.044))),
             )
             stage_spot = (
-                float(bpos[0]) - c_y * 0.28,
-                max(MAT_Y0 + 0.14, min(MAT_Y1 - 0.14, float(bpos[1]) - s_y * 0.28)),
+                max(MAT_X0 + 0.18, min(GOAL_X - 0.30, float(bpos[0]) - c_y * 0.28)),
+                max(MAT_Y0 + 0.18, min(MAT_Y1 - 0.18, float(bpos[1]) - s_y * 0.28)),
             )
             if kick_aim_k > 0:
                 yerr_a = _wrap_angle(kick_yaw - yaw)
-                vyaw_a = float(np.clip(2.4 * yerr_a, -1.6, 1.6)) if abs(yerr_a) > 0.04 else 0.0
+                vyaw_a = float(np.clip(2.4 * yerr_a, -1.6, 1.6)) if (kick_aim_k <= 8 and abs(yerr_a) > 0.04) else 0.0
                 act, tgt = _step_vel(0.0, 0.0, vyaw_a)
                 head_tgt = _solve_look_at_world(data, tid, tower_target_xyz if kick_aim_k < 8 else bpos, roll=-0.08 if kick_aim_k < 8 else 0.0)
                 beak_tgt = 0.16 * _smoothstep(3, 10, kick_aim_k)
@@ -934,14 +934,14 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
                 act, tgt = _step_vel(vx, vy, vyaw)
                 head_tgt = _solve_look_at_world(data, tid, tower_target_xyz if st_k < 26 else bpos, roll=0.0)
                 beak_tgt = 0.0
-                if sdist < 0.12 or st_k > 165:
+                if sdist < 0.10 or st_k > 165:
                     kick_staged = True
             else:
-                vx, vy, vyaw, dist, yerr = _homing_cmd(kick_spot, kick_yaw, max_vx=0.52, max_vy=0.28)
+                vx, vy, vyaw, dist, yerr = _homing_cmd(kick_spot, kick_yaw, max_vx=0.50, max_vy=0.26)
                 act, tgt = _step_vel(vx, vy, vyaw)
                 head_tgt = _solve_look_at_world(data, tid, bpos, roll=0.0)
                 beak_tgt = 0.0
-                if (dist < 0.032 and yerr < 0.095) or st_k > 320:
+                if (dist < 0.030 and yerr < 0.068) or st_k > 320:
                     kick_aim_k = 1
                     # Pre-cue the strike thought on windup right BEFORE the foot swings!
                     current_thought = "Here goes nothing — strike!"
@@ -969,7 +969,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
                 ball_still_heading_to_tower = (
                     float(bvel[0]) > 0.18 and float(bpos[0]) < GOAL_X + 0.05
                 )
-                if (not strike_detected) and toppled_now < 2 and (not ball_still_heading_to_tower) and kick_retries < 2:
+                if (not strike_detected) and toppled_now < 2 and (not ball_still_heading_to_tower) and kick_retries < 3:
                     kick_retries += 1
                     step_idx = max(0, step_idx - 1)  # Loop cleanly back to LINE_UP_KICK!
                     st_k = 0
@@ -995,7 +995,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
                 displayed_texts.append(current_thought)
                 # Delay victory chime +0.55s after impact so wood THUNK + cascading block clatter rings out completely unmasked!
                 _emit_cue("celebrate", events.get("tower_strike", k) + 27)
-            elif (not strike_detected) and k >= events.get("celebrate_start", k) + 32 and kick_retries < 2:
+            elif (not strike_detected) and k >= events.get("celebrate_start", k) + 32 and kick_retries < 3:
                 # Ball stopped short of the tower -> perceive the miss and autonomously go back for another shot!
                 kick_retries += 1
                 step_idx = max(0, step_idx - 2)  # Back to LINE_UP_KICK!
