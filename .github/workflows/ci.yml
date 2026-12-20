@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   cpp-build:
-    name: C++20 RT daemon, unit tests & 9/9 golden parity
+    name: C++20 RT daemon, unit tests & 10/10 golden parity
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -38,7 +38,7 @@ jobs:
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
 
-      - name: Verify C++20 robotd preflight, 9/9 golden parity & v7 benchmark
+      - name: Verify C++20 robotd preflight, 10/10 golden parity & v7 benchmark
         run: |
           ORT_SO="$(python -c 'import onnxruntime, pathlib; c=sorted(p for p in (pathlib.Path(onnxruntime.__file__).parent / "capi").glob("libonnxruntime.so*") if "_providers_" not in p.name); print(c[0])')"
           ./build/robotd --preflight --transport synthetic
@@ -82,3 +82,53 @@ jobs:
         env:
           MUJOCO_GL: osmesa
         run: python -m pytest tests/ -v
+
+  rk3566-arm64-cross:
+    name: RK3566 ARM64 cross-compile & deploy bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install aarch64 cross-compiler and CMake
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++-aarch64-linux-gnu cmake file
+
+      - name: Configure and cross-compile RK3566 ARM64 binaries (-Werror)
+        run: |
+          cmake -S . -B build-rk3566 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_FIND_ROOT_PATH=/usr/aarch64-linux-gnu \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
+            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+            -DMICRODUCK_TARGET_ARCH=rk3566 \
+            -DMICRODUCK_WARNINGS_AS_ERRORS=ON
+          cmake --build build-rk3566 --target robotd bt_bridge_node --parallel
+
+      - name: Verify ELF 64-bit ARM aarch64 binaries
+        run: |
+          for bin in build-rk3566/robotd build-rk3566/bt_bridge_node; do
+            info="$(file "$bin")"
+            echo "$info"
+            echo "$info" | grep -q "ELF 64-bit"
+            echo "$info" | grep -q "ARM aarch64"
+          done
+
+      - name: Package and verify RK3566 deploy bundle
+        run: |
+          python3 scripts/package_rk3566_bundle.py --bin-dir build-rk3566 --out dist/microduck-rk3566-bundle.tar.gz
+          python3 scripts/package_rk3566_bundle.py --verify-bundle dist/microduck-rk3566-bundle.tar.gz --require-binaries
+
+      - name: Upload RK3566 deploy bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: microduck-rk3566-bundle
+          path: dist/microduck-rk3566-bundle.tar.gz
+          retention-days: 14

@@ -12,16 +12,18 @@ meta-cognitive spoken Q&A ("What are you doing right now and what will you do ne
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 import queue
 import re
 import threading
 import time
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Iterable, Iterator, Literal, Optional
 
 import numpy as np
 import scipy.io.wavfile as wavfile
+from scipy import signal as scipy_signal
 
 from ..autonomous_mind import AutonomousDuckMind, BehaviorStep, Objective
 from ..world_state import WorldState
@@ -550,6 +552,377 @@ class VerbalMissionProcessor:
             return (0.25 * np.sin(2.0 * np.pi * (620.0 + 380.0 * t / 0.16) * t)).astype(np.float32)
 
 
+class AcousticEchoGate:
+    """Thread-safe speaker-to-mic acoustic echo blanking gate with reverb hangover tail.
+
+    Tracks active robot playback (chirps, WAV playback, optional spoken TTS) via either
+    ref-counted scopes (`begin_playback` / `end_playback` / `playback_guard`) or explicit
+    duration blanking (`notify_playback`), plus a configurable reverberation hangover tail.
+    Uses a monotonic clock (injectable via `clock` or per-call `now_s`) for deterministic tests.
+    """
+
+    def __init__(
+        self,
+        hangover_s: float = 0.25,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if hangover_s < 0.0:
+            raise ValueError(f"hangover_s must be >= 0.0, got {hangover_s}")
+        self.hangover_s: float = float(hangover_s)
+        self._clock: Callable[[], float] = clock
+        self._lock = threading.Lock()
+        self._active_count: int = 0
+        self._last_playback_end_s: float = float("-inf")
+        self._mute_until_s: float = float("-inf")
+        self._playback_events: int = 0
+
+    def _resolve_now(self, now_s: Optional[float]) -> float:
+        return float(self._clock()) if now_s is None else float(now_s)
+
+    def begin_playback(self, now_s: Optional[float] = None) -> int:
+        """Increment active playback ref-count, immediately muting mic ingestion."""
+        _ = now_s
+        with self._lock:
+            self._active_count += 1
+            self._playback_events += 1
+            return self._active_count
+
+    def end_playback(
+        self,
+        now_s: Optional[float] = None,
+        extra_hangover_s: float = 0.0,
+        *,
+        include_hangover: bool = True,
+    ) -> int:
+        """Decrement active playback ref-count and start/extend reverb hangover tail."""
+        t = self._resolve_now(now_s)
+        tail = (self.hangover_s + max(0.0, float(extra_hangover_s))) if include_hangover else 0.0
+        with self._lock:
+            if self._active_count > 0:
+                self._active_count -= 1
+            if include_hangover:
+                if t > self._last_playback_end_s:
+                    self._last_playback_end_s = t
+                deadline = t + tail
+                if deadline > self._mute_until_s:
+                    self._mute_until_s = deadline
+            return self._active_count
+
+    @contextmanager
+    def playback_guard(
+        self,
+        extra_hangover_s: float = 0.0,
+        now_s: Optional[float] = None,
+    ) -> Iterator[None]:
+        """Context manager marking speaker playback active and extending hangover on exit."""
+        self.begin_playback(now_s=now_s)
+        try:
+            yield
+        finally:
+            self.end_playback(now_s=now_s, extra_hangover_s=extra_hangover_s)
+
+    def notify_playback(
+        self,
+        duration_s: float,
+        now_s: Optional[float] = None,
+        *,
+        include_hangover: bool = True,
+    ) -> float:
+        """Register a finite-duration playback blanking window (`duration_s + hangover_s`)."""
+        t = self._resolve_now(now_s)
+        dur = max(0.0, float(duration_s))
+        end_s = t + dur
+        tail = self.hangover_s if include_hangover else 0.0
+        deadline = end_s + tail
+        with self._lock:
+            self._playback_events += 1
+            if end_s > self._last_playback_end_s:
+                self._last_playback_end_s = end_s
+            if deadline > self._mute_until_s:
+                self._mute_until_s = deadline
+            return self._mute_until_s
+
+    def is_mic_muted(self, now_s: Optional[float] = None) -> bool:
+        """Return True while any playback is active OR until `last_playback_end_s + hangover_s`."""
+        t = self._resolve_now(now_s)
+        with self._lock:
+            return self._active_count > 0 or ((t + 1e-12) < self._mute_until_s)
+
+    def remaining_mute_s(self, now_s: Optional[float] = None) -> float:
+        """Return remaining mute duration in seconds (`inf` while playback is actively held)."""
+        t = self._resolve_now(now_s)
+        with self._lock:
+            if self._active_count > 0:
+                return float("inf")
+            if self._mute_until_s <= float("-inf"):
+                return 0.0
+            rem = self._mute_until_s - t
+            return 0.0 if rem <= 1e-12 else rem
+
+    def clear(self) -> None:
+        """Reset all active playback locks and hangover deadlines (e.g., on explicit cancellation)."""
+        with self._lock:
+            self._active_count = 0
+            self._last_playback_end_s = float("-inf")
+            self._mute_until_s = float("-inf")
+
+    reset = clear
+
+    @property
+    def active_playbacks(self) -> int:
+        with self._lock:
+            return self._active_count
+
+    @property
+    def last_playback_end_s(self) -> Optional[float]:
+        with self._lock:
+            return None if self._last_playback_end_s <= float("-inf") else self._last_playback_end_s
+
+    @property
+    def mute_until_s(self) -> Optional[float]:
+        with self._lock:
+            return None if self._mute_until_s <= float("-inf") else self._mute_until_s
+
+    @property
+    def playback_events(self) -> int:
+        with self._lock:
+            return self._playback_events
+
+
+@dataclass(frozen=True)
+class VadFrameDecision:
+    """Structured per-frame speech activity decision from `ServoNoiseAdaptiveVAD`."""
+
+    is_speech: bool
+    dropped_for_echo: bool
+    speech_rms: float
+    full_rms: float
+    speech_band_ratio: float
+    noise_floor_rms: float
+    threshold_rms: float
+
+
+class ServoNoiseAdaptiveVAD:
+    """Speech-bandpass (250-3600 Hz) adaptive VAD hardened against servo whine & footstep thumps.
+
+    - Uses a causal Butterworth SOS bandpass filter (`scipy.signal.butter(..., output='sos')`
+      + `sosfilt`) with streaming filter state `zi` preserved across chunks.
+    - Rejects out-of-band energy (<180 Hz biped footstep thumps, >3.5 kHz XL330 PWM/gear whine)
+      via `speech_band_ratio = speech_band_rms / max(full_band_rms, 1e-9)`.
+    - Tracks background `noise_floor_rms` via slow EMA strictly during non-speech quiet frames
+      so human speech never inflates the adaptive threshold.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_speech_rms: float = 0.014,
+        base_noise_floor_rms: Optional[float] = None,
+        snr_margin: float = 2.8,
+        min_speech_band_ratio: float = 0.45,
+        lowcut_hz: float = 250.0,
+        highcut_hz: float = 3600.0,
+        filter_order: int = 4,
+        noise_ema_alpha: float = 0.05,
+        min_noise_floor_rms: float = 1e-4,
+        max_noise_floor_rms: float = 0.25,
+    ) -> None:
+        self.min_speech_rms: float = max(1e-6, float(min_speech_rms))
+        self.snr_margin: float = max(1.0, float(snr_margin))
+        self.min_speech_band_ratio: float = float(np.clip(min_speech_band_ratio, 0.0, 1.0))
+        self.lowcut_hz: float = float(lowcut_hz)
+        self.highcut_hz: float = float(highcut_hz)
+        self.filter_order: int = max(1, int(filter_order))
+        self.noise_ema_alpha: float = float(np.clip(noise_ema_alpha, 0.0, 1.0))
+        self.min_noise_floor_rms: float = max(1e-6, float(min_noise_floor_rms))
+        self.max_noise_floor_rms: float = max(self.min_noise_floor_rms, float(max_noise_floor_rms))
+
+        init_floor = (
+            self.min_speech_rms * 0.6
+            if base_noise_floor_rms is None
+            else float(base_noise_floor_rms)
+        )
+        self._noise_floor_rms: float = float(
+            np.clip(init_floor, self.min_noise_floor_rms, self.max_noise_floor_rms)
+        )
+        self._lock = threading.Lock()
+        self._cached_sr: int = 0
+        self._filter_ready: bool = False
+        self._sos: Optional[np.ndarray] = None
+        self._zi: Optional[np.ndarray] = None
+
+    @property
+    def noise_floor_rms(self) -> float:
+        with self._lock:
+            return self._noise_floor_rms
+
+    @property
+    def threshold_rms(self) -> float:
+        with self._lock:
+            return max(self.min_speech_rms, self._noise_floor_rms * self.snr_margin)
+
+    def _ensure_filter_locked(self, sample_rate: int) -> Optional[np.ndarray]:
+        sr = int(sample_rate)
+        if sr == self._cached_sr and self._filter_ready:
+            return self._sos
+        self._cached_sr = sr
+        self._filter_ready = True
+        if sr <= 0:
+            self._sos = None
+            self._zi = None
+            return None
+        nyquist = 0.5 * float(sr)
+        eff_low = max(1.0, self.lowcut_hz)
+        eff_high = min(self.highcut_hz, nyquist * 0.92)
+        if eff_low >= eff_high * 0.95:
+            # Sample rate too low for a valid speech bandpass; use safe DC-removed fallback
+            self._sos = None
+            self._zi = None
+            return None
+        try:
+            sos = scipy_signal.butter(
+                self.filter_order,
+                [eff_low, eff_high],
+                btype="bandpass",
+                fs=float(sr),
+                output="sos",
+            )
+            self._sos = np.asarray(sos, dtype=np.float64)
+            self._zi = np.zeros((self._sos.shape[0], 2), dtype=np.float64)
+            return self._sos
+        except Exception:
+            self._sos = None
+            self._zi = None
+            return None
+
+    def _bandpass_locked(self, arr: np.ndarray, sample_rate: int) -> np.ndarray:
+        if arr.size == 0:
+            return arr
+        sos = self._ensure_filter_locked(sample_rate)
+        if sos is None or self._zi is None:
+            if arr.size > 1:
+                return (arr - float(np.mean(arr))).astype(np.float32)
+            return arr.astype(np.float32)
+        filtered, next_zi = scipy_signal.sosfilt(sos, arr.astype(np.float64), zi=self._zi)
+        self._zi = next_zi
+        return np.asarray(filtered, dtype=np.float32)
+
+    def reset_filter_state(self) -> None:
+        """Reset streaming bandpass IIR state cleanly."""
+        with self._lock:
+            if self._sos is not None:
+                self._zi = np.zeros((self._sos.shape[0], 2), dtype=np.float64)
+
+    def calibrate_noise_floor(
+        self,
+        pcm_chunks: Iterable[np.ndarray],
+        sample_rate: int = 16000,
+    ) -> float:
+        """Calibrate speech-band background `noise_floor_rms` from representative servo/room chunks."""
+        if isinstance(pcm_chunks, np.ndarray):
+            chunks = [pcm_chunks] if pcm_chunks.ndim == 1 else [row for row in pcm_chunks]
+        else:
+            chunks = list(pcm_chunks)
+
+        with self._lock:
+            sos = self._ensure_filter_locked(sample_rate)
+            if sos is not None:
+                self._zi = np.zeros((sos.shape[0], 2), dtype=np.float64)
+
+            band_rms_samples: list[float] = []
+            for raw in chunks:
+                arr = np.asarray(raw, dtype=np.float32).reshape(-1)
+                if arr.size == 0:
+                    continue
+                if not np.all(np.isfinite(arr)):
+                    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+                filtered = self._bandpass_locked(arr, sample_rate)
+                s_rms = float(np.sqrt(np.mean(filtered * filtered))) if filtered.size > 0 else 0.0
+                band_rms_samples.append(s_rms)
+
+            if band_rms_samples:
+                est = float(np.median(band_rms_samples))
+                self._noise_floor_rms = float(
+                    np.clip(est, self.min_noise_floor_rms, self.max_noise_floor_rms)
+                )
+            return self._noise_floor_rms
+
+    def process_frame(
+        self,
+        pcm_f32: np.ndarray,
+        sample_rate: int = 16000,
+        now_s: Optional[float] = None,
+        echo_muted: bool = False,
+    ) -> VadFrameDecision:
+        """Evaluate one mono PCM frame, dropping echo-muted frames and rejecting servo noise."""
+        _ = now_s
+        arr = np.asarray(pcm_f32, dtype=np.float32).reshape(-1)
+        if arr.size > 0 and not np.all(np.isfinite(arr)):
+            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+        full_rms = float(np.sqrt(np.mean(arr * arr))) if arr.size > 0 else 0.0
+
+        with self._lock:
+            threshold_rms = max(self.min_speech_rms, self._noise_floor_rms * self.snr_margin)
+
+            if echo_muted:
+                if self._sos is not None:
+                    self._zi = np.zeros((self._sos.shape[0], 2), dtype=np.float64)
+                return VadFrameDecision(
+                    is_speech=False,
+                    dropped_for_echo=True,
+                    speech_rms=0.0,
+                    full_rms=full_rms,
+                    speech_band_ratio=0.0,
+                    noise_floor_rms=self._noise_floor_rms,
+                    threshold_rms=threshold_rms,
+                )
+
+            if arr.size == 0:
+                return VadFrameDecision(
+                    is_speech=False,
+                    dropped_for_echo=False,
+                    speech_rms=0.0,
+                    full_rms=0.0,
+                    speech_band_ratio=0.0,
+                    noise_floor_rms=self._noise_floor_rms,
+                    threshold_rms=threshold_rms,
+                )
+
+            filtered = self._bandpass_locked(arr, sample_rate)
+            speech_rms = float(np.sqrt(np.mean(filtered * filtered))) if filtered.size > 0 else 0.0
+            speech_band_ratio = speech_rms / max(full_rms, 1e-9)
+
+            is_speech = (
+                speech_rms >= threshold_rms
+                and speech_band_ratio >= self.min_speech_band_ratio
+            )
+
+            # Update background noise floor via slow EMA ONLY on non-speech quiet frames
+            # so sustained human speech or loud out-of-band impacts never inflate the floor.
+            if not is_speech and speech_rms < threshold_rms:
+                self._noise_floor_rms = float(
+                    np.clip(
+                        (1.0 - self.noise_ema_alpha) * self._noise_floor_rms
+                        + self.noise_ema_alpha * speech_rms,
+                        self.min_noise_floor_rms,
+                        self.max_noise_floor_rms,
+                    )
+                )
+                threshold_rms = max(self.min_speech_rms, self._noise_floor_rms * self.snr_margin)
+
+            return VadFrameDecision(
+                is_speech=is_speech,
+                dropped_for_echo=False,
+                speech_rms=speech_rms,
+                full_rms=full_rms,
+                speech_band_ratio=speech_band_ratio,
+                noise_floor_rms=self._noise_floor_rms,
+                threshold_rms=threshold_rms,
+            )
+
+
 class AdaptiveVoiceActivityDetector:
     """Adaptive noise-floor VAD with > +9 dB SNR barge-in detection (zero 3-4 s deaf window!)."""
 
@@ -608,7 +981,7 @@ class AdaptiveVoiceActivityDetector:
 
 
 class LiveAudioInteractionBus:
-    """Thread-safe non-blocking audio command bus with adaptive VAD, <350 ms barge-in, and serialized playback."""
+    """Thread-safe non-blocking audio command bus with echo gating, servo-hardened VAD, and serialized playback."""
 
     def __init__(
         self,
@@ -618,17 +991,41 @@ class LiveAudioInteractionBus:
         vad_rms_threshold: float = 0.014,
         silence_hang_s: float = 0.65,
         max_utterance_s: float = 6.5,
+        echo_hangover_s: float = 0.25,
+        snr_margin: float = 2.8,
+        min_speech_band_ratio: float = 0.45,
+        echo_gate: Optional[AcousticEchoGate] = None,
+        servo_vad: Optional[ServoNoiseAdaptiveVAD] = None,
+        clock: Callable[[], float] = time.monotonic,
+        enable_speaker_output: bool = True,
     ) -> None:
         self.processor = processor
         self.sample_rate = sample_rate
         self.vad_rms_threshold = vad_rms_threshold
         self.silence_hang_s = silence_hang_s
         self.max_utterance_s = max_utterance_s
+        self._clock: Callable[[], float] = clock
+        self.enable_speaker_output: bool = bool(enable_speaker_output)
+
         self.vad = AdaptiveVoiceActivityDetector(min_rms=vad_rms_threshold)
+        self.echo_gate: AcousticEchoGate = (
+            echo_gate
+            if echo_gate is not None
+            else AcousticEchoGate(hangover_s=echo_hangover_s, clock=clock)
+        )
+        self.servo_vad: ServoNoiseAdaptiveVAD = (
+            servo_vad
+            if servo_vad is not None
+            else ServoNoiseAdaptiveVAD(
+                min_speech_rms=vad_rms_threshold,
+                snr_margin=snr_margin,
+                min_speech_band_ratio=min_speech_band_ratio,
+            )
+        )
 
         self._incoming: queue.Queue[str] = queue.Queue()
         self._pcm_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=4)
-        self._playback_queue: queue.Queue[tuple[str, np.ndarray]] = queue.Queue(maxsize=4)
+        self._playback_queue: queue.Queue[tuple[str, np.ndarray, int]] = queue.Queue(maxsize=4)
         self._playback_cancel = threading.Event()
         self._is_playing: bool = False
         self._playback_ref_rms: float = 0.0
@@ -636,11 +1033,15 @@ class LiveAudioInteractionBus:
         self.barge_in_count: int = 0
         self.last_barge_in_latency_ms: float = 0.0
 
-        # Rolling VAD capture state (exposed via process_audio_frame for deterministic testing)
+        # Rolling VAD capture state & hardening counters (protected by _state_lock)
+        self._state_lock = threading.Lock()
         self._speech_buf: list[np.ndarray] = []
         self._in_speech: bool = False
         self._silence_s: float = 0.0
         self._speech_s: float = 0.0
+        self._frames_dropped_echo: int = 0
+        self._frames_rejected_servo_noise: int = 0
+        self._last_vad_decision: Optional[VadFrameDecision] = None
 
         self._mute_until_mono: float = 0.0
         self._running = False
@@ -650,12 +1051,45 @@ class LiveAudioInteractionBus:
         self._playback_lock = threading.Lock()
         self._sd_active: bool = False
 
-    def suppress_mic_for(self, duration_s: float) -> None:
-        """Short echo-guard window (still interruptible by > +9 dB human barge-in!)."""
-        self._mute_until_mono = max(self._mute_until_mono, time.monotonic() + max(0.0, float(duration_s)))
+    def calibrate_noise_floor(
+        self,
+        pcm_chunks: Iterable[np.ndarray],
+        sample_rate: Optional[int] = None,
+    ) -> float:
+        """Calibrate `servo_vad` background noise floor from representative servo/room chunks."""
+        sr = self.sample_rate if sample_rate is None else int(sample_rate)
+        return self.servo_vad.calibrate_noise_floor(pcm_chunks, sample_rate=sr)
 
-    def is_mic_suppressed(self) -> bool:
-        return self._is_playing or (time.monotonic() < self._mute_until_mono)
+    def is_mic_muted(self, now_s: Optional[float] = None) -> bool:
+        """Return True when the speaker-to-mic acoustic echo gate is blanking microphone input."""
+        t = self._clock() if now_s is None else float(now_s)
+        return self.echo_gate.is_mic_muted(now_s=t) or (
+            self._mute_until_mono > 0.0 and t < self._mute_until_mono
+        )
+
+    def suppress_mic_for(self, duration_s: float, *, now_s: Optional[float] = None) -> None:
+        """Register an explicit mic blanking window (seconds) on the acoustic echo gate."""
+        t = self._clock() if now_s is None else float(now_s)
+        dur = max(0.0, float(duration_s))
+        self._mute_until_mono = max(self._mute_until_mono, t + dur)
+        self.echo_gate.notify_playback(dur, now_s=t, include_hangover=False)
+
+    def is_mic_suppressed(self, now_s: Optional[float] = None) -> bool:
+        t = self._clock() if now_s is None else float(now_s)
+        return bool(self._is_playing or self.is_mic_muted(now_s=t))
+
+    def audio_hardening_status(self, now_s: Optional[float] = None) -> dict[str, Any]:
+        """Compact telemetry snapshot of speaker-to-mic echo blanking and servo-hardened VAD."""
+        with self._state_lock:
+            dropped_echo = self._frames_dropped_echo
+            rejected_servo = self._frames_rejected_servo_noise
+        return {
+            "echo_muted": self.is_mic_muted(now_s=now_s),
+            "frames_dropped_echo": dropped_echo,
+            "frames_rejected_servo_noise": rejected_servo,
+            "noise_floor_rms": self.servo_vad.noise_floor_rms,
+            "adaptive_threshold_rms": self.servo_vad.threshold_rms,
+        }
 
     def cancel_playback(self) -> None:
         """Immediately abort active speaker playback (barge-in) and clear queued audio."""
@@ -663,6 +1097,7 @@ class LiveAudioInteractionBus:
         self._is_playing = False
         self._playback_ref_rms = 0.0
         self._mute_until_mono = 0.0
+        self.echo_gate.clear()
         while True:
             try:
                 self._playback_queue.get_nowait()
@@ -743,49 +1178,120 @@ class LiveAudioInteractionBus:
             except Exception:
                 pass
 
-    def process_audio_frame(self, mono_f32: np.ndarray) -> dict[str, Any]:
-        """Process one PCM frame through adaptive VAD + acoustic barge-in; returns frame status."""
+    def process_audio_frame(
+        self,
+        mono_f32: np.ndarray,
+        *,
+        now_s: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Process one PCM frame through echo blanking + servo-hardened bandpass VAD + barge-in."""
         mono = np.asarray(mono_f32, dtype=np.float32).reshape(-1)
         frame_dur_s = len(mono) / float(max(1, self.sample_rate))
-        playing_now = self._is_playing or (time.monotonic() < self._mute_until_mono)
+        t_now = self._clock() if now_s is None else float(now_s)
         t_eval = time.monotonic()
-        is_speech, barge_in, rms = self.vad.evaluate_frame(
-            mono,
-            is_playing_back=playing_now,
-            playback_ref_rms=self._playback_ref_rms,
-        )
-        if barge_in:
-            self.cancel_playback()
-            self.barge_in_count += 1
-            self.last_barge_in_latency_ms = round((time.monotonic() - t_eval) * 1000.0 + frame_dur_s * 1000.0, 2)
+
+        echo_muted = self.is_mic_muted(now_s=t_now)
+        if echo_muted:
+            decision = self.servo_vad.process_frame(
+                mono,
+                sample_rate=self.sample_rate,
+                now_s=t_now,
+                echo_muted=True,
+            )
+            with self._state_lock:
+                self._frames_dropped_echo += 1
+                self._last_vad_decision = decision
+                # Clear partial speech buffer so self-playback starting mid-frame never leaks echo
+                self._speech_buf = []
+                self._in_speech = False
+                self._silence_s = 0.0
+                self._speech_s = 0.0
+            return {
+                "rms": decision.full_rms,
+                "speech_rms": decision.speech_rms,
+                "speech_band_ratio": decision.speech_band_ratio,
+                "noise_floor": self.vad.noise_floor_rms,
+                "servo_noise_floor": decision.noise_floor_rms,
+                "threshold": decision.threshold_rms,
+                "is_speech": False,
+                "dropped_for_echo": True,
+                "echo_muted": True,
+                "barge_in": False,
+                "clip_ready": False,
+            }
+
+        barge_in = False
+        if self._is_playing:
+            is_speech_barge, barge_in, _ = self.vad.evaluate_frame(
+                mono,
+                is_playing_back=True,
+                playback_ref_rms=self._playback_ref_rms,
+            )
+            if barge_in:
+                self.cancel_playback()
+                self.barge_in_count += 1
+                self.last_barge_in_latency_ms = round(
+                    (time.monotonic() - t_eval) * 1000.0 + frame_dur_s * 1000.0, 2
+                )
+            decision = self.servo_vad.process_frame(
+                mono,
+                sample_rate=self.sample_rate,
+                now_s=t_now,
+                echo_muted=False,
+            )
+            is_speech = bool(is_speech_barge and barge_in)
+        else:
+            decision = self.servo_vad.process_frame(
+                mono,
+                sample_rate=self.sample_rate,
+                now_s=t_now,
+                echo_muted=False,
+            )
+            # Keep full-band ambient tracker synchronized for backward-compatible callers
+            self.vad.evaluate_frame(mono, is_playing_back=False, playback_ref_rms=0.0)
+            is_speech = decision.is_speech
+            if not is_speech and decision.full_rms >= self.servo_vad.min_speech_rms:
+                with self._state_lock:
+                    self._frames_rejected_servo_noise += 1
 
         emitted_clip: Optional[np.ndarray] = None
-        if is_speech:
-            self._in_speech = True
-            self._silence_s = 0.0
-            self._speech_buf.append(mono.copy())
-            self._speech_s += frame_dur_s
-        elif self._in_speech:
-            self._speech_buf.append(mono.copy())
-            self._silence_s += frame_dur_s
-            self._speech_s += frame_dur_s
+        with self._state_lock:
+            self._last_vad_decision = decision
+            if is_speech:
+                self._in_speech = True
+                self._silence_s = 0.0
+                self._speech_buf.append(mono.copy())
+                self._speech_s += frame_dur_s
+            elif self._in_speech:
+                self._speech_buf.append(mono.copy())
+                self._silence_s += frame_dur_s
+                self._speech_s += frame_dur_s
 
-        if self._in_speech and (self._silence_s >= self.silence_hang_s or self._speech_s >= self.max_utterance_s):
-            emitted_clip = np.concatenate(self._speech_buf)
-            self._speech_buf = []
-            self._in_speech = False
-            self._silence_s = 0.0
-            self._speech_s = 0.0
+            if self._in_speech and (
+                self._silence_s >= self.silence_hang_s or self._speech_s >= self.max_utterance_s
+            ):
+                emitted_clip = np.concatenate(self._speech_buf)
+                self._speech_buf = []
+                self._in_speech = False
+                self._silence_s = 0.0
+                self._speech_s = 0.0
+
+        if emitted_clip is not None:
             try:
                 self._pcm_queue.put_nowait(emitted_clip)
             except queue.Full:
                 pass
 
         return {
-            "rms": rms,
+            "rms": decision.full_rms,
+            "speech_rms": decision.speech_rms,
+            "speech_band_ratio": decision.speech_band_ratio,
             "noise_floor": self.vad.noise_floor_rms,
-            "threshold": self.vad.active_threshold,
+            "servo_noise_floor": decision.noise_floor_rms,
+            "threshold": decision.threshold_rms,
             "is_speech": is_speech,
+            "dropped_for_echo": False,
+            "echo_muted": False,
             "barge_in": barge_in,
             "clip_ready": emitted_clip is not None,
         }
@@ -813,23 +1319,30 @@ class LiveAudioInteractionBus:
                 self._playback_thread.start()
 
     def _playback_worker_loop(self) -> None:
-        """Single serialized speaker worker thread (zero overlapping PortAudio streams, barge-in cancellable)."""
+        """Single serialized speaker worker thread (zero overlapping PortAudio streams, echo-gated)."""
         while True:
             try:
-                cue_name, pcm = self._playback_queue.get(timeout=0.5)
+                item = self._playback_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
+            if len(item) == 3:
+                cue_name, pcm, play_sr = item
+            else:
+                cue_name, pcm = item  # type: ignore[misc]
+                play_sr = synth.SR
+            _ = cue_name
             self._playback_cancel.clear()
             self._is_playing = True
-            self._playback_started_mono = time.monotonic()
-            # Estimate acoustic echo bleed amplitude (~22% of speaker RMS) for > +9 dB barge-in threshold
-            self._playback_ref_rms = max(0.015, float(np.sqrt(np.mean(pcm * pcm))) * 0.22)
+            self._playback_started_mono = self._clock()
+            # Estimate acoustic echo bleed amplitude (~22% of speaker RMS)
+            self._playback_ref_rms = max(0.015, float(np.sqrt(np.mean(pcm * pcm))) * 0.22) if pcm.size > 0 else 0.015
+            self.echo_gate.begin_playback()
             try:
                 import sounddevice as sd
 
                 self._sd_active = True
-                sd.play(pcm, samplerate=synth.SR, blocking=False)
-                dur_s = len(pcm) / float(max(1, synth.SR))
+                sd.play(pcm, samplerate=play_sr, blocking=False)
+                dur_s = len(pcm) / float(max(1, play_sr))
                 deadline = time.monotonic() + dur_s + 0.04
                 while time.monotonic() < deadline:
                     if self._playback_cancel.is_set():
@@ -839,19 +1352,64 @@ class LiveAudioInteractionBus:
             except Exception:
                 pass
             finally:
+                self._sd_active = False
                 self._is_playing = False
                 self._playback_ref_rms = 0.0
+                self.echo_gate.end_playback(include_hangover=not self._playback_cancel.is_set())
 
-    def play_duck_chirp_async(self, cue_name: str) -> None:
-        """Queue a procedural duck vocalization on the single serialized playback thread."""
-        pcm = self.processor.synthesize_duck_chirp(cue_name)
+    def play_pcm_async(
+        self,
+        pcm: np.ndarray,
+        *,
+        sample_rate: int = synth.SR,
+        label: str = "pcm",
+        now_s: Optional[float] = None,
+    ) -> float:
+        """Queue mono float32 PCM for speaker output and register its echo-blanking duration."""
+        arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+        sr = max(1, int(sample_rate))
+        dur_s = len(arr) / float(sr)
+        # Register duration + reverb hangover immediately so headless/pre-worker callers are echo-gated
+        self.echo_gate.notify_playback(dur_s, now_s=now_s)
+        if not self.enable_speaker_output:
+            return dur_s
         self._ensure_playback_worker()
         try:
-            self._playback_queue.put_nowait((cue_name, pcm))
+            self._playback_queue.put_nowait((label, arr, sr))
         except queue.Full:
-            # Drop stale queued chirp and enqueue freshest cue
+            # Drop stale queued clip and enqueue freshest cue
             try:
                 self._playback_queue.get_nowait()
-                self._playback_queue.put_nowait((cue_name, pcm))
+                self._playback_queue.put_nowait((label, arr, sr))
             except queue.Empty:
                 pass
+        return dur_s
+
+    def play_duck_chirp_async(self, cue_name: str, *, now_s: Optional[float] = None) -> None:
+        """Queue a procedural duck vocalization on the single serialized playback thread."""
+        pcm = self.processor.synthesize_duck_chirp(cue_name)
+        self.play_pcm_async(pcm, sample_rate=synth.SR, label=cue_name, now_s=now_s)
+
+    def play_wav_async(self, wav_path: str | Path, *, now_s: Optional[float] = None) -> float:
+        """Load a WAV file, queue speaker playback, and register its echo-blanking window."""
+        p = Path(wav_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Audio file not found: {p}")
+        sr, data = wavfile.read(str(p))
+        arr = np.asarray(data)
+        if arr.ndim > 1:
+            arr = np.mean(arr.astype(np.float32), axis=1)
+        if np.issubdtype(data.dtype, np.integer):
+            if data.dtype == np.uint8:
+                mono = (arr.astype(np.float32) - 128.0) / 128.0
+            else:
+                max_abs = float(max(abs(np.iinfo(data.dtype).min), np.iinfo(data.dtype).max))
+                mono = arr.astype(np.float32) / max_abs
+        else:
+            mono = arr.astype(np.float32)
+        mono = np.clip(mono, -1.0, 1.0).astype(np.float32)
+        return self.play_pcm_async(mono, sample_rate=int(sr), label=p.name, now_s=now_s)
+
+    def notify_tts_playback(self, duration_s: float, *, now_s: Optional[float] = None) -> float:
+        """Register an external spoken TTS duration window on the acoustic echo gate."""
+        return self.echo_gate.notify_playback(duration_s, now_s=now_s)

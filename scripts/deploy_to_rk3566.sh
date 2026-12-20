@@ -3,19 +3,167 @@
 # Usage:
 #   ./scripts/deploy_to_rk3566.sh duck@microduck.local
 #   ./scripts/deploy_to_rk3566.sh --dry-run duck@microduck.local
+#   ./scripts/deploy_to_rk3566.sh --bundle dist/microduck-rk3566-bundle.tar.gz duck@microduck.local
+#   ./scripts/deploy_to_rk3566.sh --dry-run --bundle dist/microduck-rk3566-bundle.tar.gz duck@microduck.local
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DRY_RUN=0
+BUNDLE_PATH=""
 TARGET="duck@microduck.local"
-for arg in "$@"; do
-  if [ "${arg}" = "--dry-run" ]; then
-    DRY_RUN=1
-  else
-    TARGET="${arg}"
-  fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --bundle)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        echo "ERROR: --bundle requires a path to a .tar.gz bundle." >&2
+        exit 2
+      fi
+      BUNDLE_PATH="$2"
+      shift 2
+      ;;
+    --bundle=*)
+      BUNDLE_PATH="${1#--bundle=}"
+      if [ -z "${BUNDLE_PATH}" ]; then
+        echo "ERROR: --bundle requires a non-empty path." >&2
+        exit 2
+      fi
+      shift
+      ;;
+    -h|--help)
+      echo "Usage:"
+      echo "  $0 [duck@microduck.local]"
+      echo "  $0 --dry-run [duck@microduck.local]"
+      echo "  $0 --bundle <path/to/microduck-rk3566-bundle.tar.gz> [--dry-run] [duck@microduck.local]"
+      exit 0
+      ;;
+    *)
+      TARGET="$1"
+      shift
+      ;;
+  esac
 done
 
 REMOTE_DIR="/home/duck/microduck-robot-brain"
+
+if [ -n "${BUNDLE_PATH}" ]; then
+  if [ ! -f "${BUNDLE_PATH}" ]; then
+    echo "ERROR: RK3566 bundle not found: ${BUNDLE_PATH}" >&2
+    exit 1
+  fi
+
+  PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || command -v python || true)}"
+  if [ -z "${PYTHON_BIN}" ]; then
+    echo "ERROR: python3 (or python) is required to verify bundle SHA-256 locally." >&2
+    exit 1
+  fi
+
+  echo "[1/3] Verifying prebuilt RK3566 bundle SHA-256 integrity locally..."
+  if [ -f "${SCRIPT_DIR}/package_rk3566_bundle.py" ]; then
+    "${PYTHON_BIN}" "${SCRIPT_DIR}/package_rk3566_bundle.py" --verify-bundle "${BUNDLE_PATH}"
+  else
+    "${PYTHON_BIN}" - "${BUNDLE_PATH}" <<'PY'
+import hashlib, json, sys, tarfile
+with tarfile.open(sys.argv[1], "r:gz") as tf:
+    member = None
+    for name in ("bundle_manifest.json", "rk3566_manifest.json"):
+        try:
+            member = tf.extractfile(name)
+            if member is not None:
+                break
+        except KeyError:
+            continue
+    if member is None:
+        sys.exit("ERROR: missing bundle_manifest.json inside bundle")
+    m = json.loads(member.read().decode("utf-8"))
+    for entry in m["files"]:
+        raw = tf.extractfile(entry["path"]).read()
+        if len(raw) != entry["bytes"]:
+            sys.exit(f"ERROR: byte length mismatch on {entry['path']}")
+        got = hashlib.sha256(raw).hexdigest()
+        if got != entry["sha256"]:
+            sys.exit(f"ERROR: SHA256 mismatch on {entry['path']}")
+    print(f"[verify] Verified {len(m['files'])} files in RK3566 bundle (SHA256 OK).")
+PY
+  fi
+
+  BUNDLE_SHA256="$("${PYTHON_BIN}" - "${BUNDLE_PATH}" <<'PY'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as fh:
+    for chunk in iter(lambda: fh.read(65536), b""):
+        h.update(chunk)
+print(h.hexdigest())
+PY
+)"
+  BUNDLE_BASENAME="$(basename "${BUNDLE_PATH}")"
+  echo "[1/3] Bundle archive SHA-256: ${BUNDLE_SHA256}"
+
+  if [ "${DRY_RUN}" = "1" ]; then
+    echo "[dry-run] Prebuilt RK3566 bundle verified locally (${BUNDLE_PATH}). Skipping upload to ${TARGET}."
+    exit 0
+  fi
+
+  echo "[2/3] Uploading prebuilt RK3566 bundle to ${TARGET}:${REMOTE_DIR}/${BUNDLE_BASENAME}..."
+  ssh "${TARGET}" "mkdir -p '${REMOTE_DIR}'"
+  scp "${BUNDLE_PATH}" "${TARGET}:${REMOTE_DIR}/${BUNDLE_BASENAME}"
+
+  echo "[3/3] Verifying transferred tarball & unpacking cleanly on ${TARGET}..."
+  ssh "${TARGET}" bash -s -- "${REMOTE_DIR}" "${BUNDLE_BASENAME}" "${BUNDLE_SHA256}" <<'EOF'
+set -euo pipefail
+REMOTE_DIR="$1"
+BUNDLE_BASENAME="$2"
+EXPECTED_SHA256="$3"
+cd "${REMOTE_DIR}"
+python3 - "${BUNDLE_BASENAME}" "${EXPECTED_SHA256}" <<'PY'
+import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as fh:
+    for chunk in iter(lambda: fh.read(65536), b""):
+        h.update(chunk)
+got = h.hexdigest()
+if got != sys.argv[2]:
+    sys.exit(f"ERROR: uploaded bundle SHA256 mismatch (got={got}, expected={sys.argv[2]})")
+print(f"[verify] Transferred archive SHA256 OK ({got[:16]}...).")
+PY
+tar -xzf "${BUNDLE_BASENAME}"
+python3 - <<'PY'
+import hashlib, json, pathlib, sys
+manifest_path = pathlib.Path("bundle_manifest.json")
+if not manifest_path.is_file():
+    manifest_path = pathlib.Path("rk3566_manifest.json")
+if not manifest_path.is_file():
+    sys.exit("ERROR: missing bundle_manifest.json after extraction")
+m = json.loads(manifest_path.read_text(encoding="utf-8"))
+for entry in m["files"]:
+    p = pathlib.Path(entry["path"])
+    if not p.is_file():
+        sys.exit(f"ERROR: missing extracted bundle file {p}")
+    raw = p.read_bytes()
+    if len(raw) != entry["bytes"]:
+        sys.exit(f"ERROR: byte length mismatch on {p} (got={len(raw)}, expected={entry['bytes']})")
+    got = hashlib.sha256(raw).hexdigest()
+    if got != entry["sha256"]:
+        sys.exit(f"ERROR: SHA256 mismatch on {p} (got={got}, expected={entry['sha256']})")
+print(f"[verify] Verified {len(m['files'])} extracted files against {manifest_path.name} (SHA256 OK).")
+PY
+if [ -f "bin/robotd" ]; then
+  chmod +x bin/robotd
+fi
+if [ -f "bin/bt_bridge_node" ]; then
+  chmod +x bin/bt_bridge_node
+fi
+if [ -x "bin/robotd" ]; then
+  ./bin/robotd --preflight --transport synthetic
+fi
+EOF
+  echo "RK3566 fast-path bundle deployment complete."
+  exit 0
+fi
+
 BUNDLE_LOCAL="output/microduck_rk3566_bundle.tar.gz"
 INT8_DET="output/rk3566_export/head_camera_detector_sim2real_s_int8.onnx"
 
