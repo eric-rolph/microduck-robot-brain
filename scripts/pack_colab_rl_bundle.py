@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DUCKMOTION_REPO = Path(
     os.environ.get(
         "MICRODUCK_DUCKMOTION_REPO",
-        r"D:\Codex_Archive\2026-09-04\files-pasted-by-the-user-use",
+        str(Path(__file__).resolve().parents[1]),
     )
 )
 

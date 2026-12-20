@@ -2,7 +2,7 @@
 
 Fixes Root Cause #1 (retargeting compression):
   - Replaces cautious in-place dance clamps (45mm foot cap, +-34 deg turn cap, 5 Hz smearing)
-    with unlocked Pixar Expressive RetargetSettings:
+    with unlocked Expressive RetargetSettings:
       * foot_clearance_cap_m = 0.095 (95 mm high kicks & hops!)
       * min_swing_clearance_m = 0.036 (crisp swing lift!)
       * target_cutoff_hz = 9.5 (sharp accents & anticipation!)

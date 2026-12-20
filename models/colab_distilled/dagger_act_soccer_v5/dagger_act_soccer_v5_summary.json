@@ -1,0 +1,380 @@
+{
+  "schema": "microduck-hierarchical-act-soccer-v5",
+  "device": "cuda",
+  "environment": "soccer_pitch",
+  "render_wh": [
+    160,
+    90
+  ],
+  "rounds": 4,
+  "best_val_loss": 0.35444,
+  "best_closed_loop_score": 5.8263,
+  "round_logs": [
+    {
+      "round": 0,
+      "beta_expert": 0.4,
+      "dataset_transitions": 8538,
+      "new_steps": 8538,
+      "student_driven_ticks": 6816,
+      "rollout_goal_rate": 0.775,
+      "train_loss": 0.19298,
+      "val_loss": 0.35444,
+      "probe_nominal": {
+        "visual_mode": "nominal_green_pitch",
+        "episodes": 8,
+        "survival_rate": 1.0,
+        "ball_contact_rate": 0.75,
+        "target_strike_rate": 0.625,
+        "goal_line_rate": 0.5,
+        "mean_ball_forward_m": 0.479,
+        "mean_ball_moved_m": 0.489,
+        "mean_duck_final_y": 0.1618,
+        "mean_steps": 263.5
+      },
+      "probe_random_dr": {
+        "visual_mode": "random_dr",
+        "episodes": 8,
+        "survival_rate": 1.0,
+        "ball_contact_rate": 1.0,
+        "target_strike_rate": 1.0,
+        "goal_line_rate": 0.625,
+        "mean_ball_forward_m": 0.684,
+        "mean_ball_moved_m": 0.754,
+        "mean_duck_final_y": 0.0599,
+        "mean_steps": 245.6
+      },
+      "cl_score": 5.5239
+    },
+    {
+      "round": 1,
+      "beta_expert": 0.26,
+      "dataset_transitions": 18443,
+      "new_steps": 9905,
+      "student_driven_ticks": 9464,
+      "rollout_goal_rate": 0.6,
+      "train_loss": 0.21788,
+      "val_loss": 0.37864,
+      "probe_nominal": {
+        "visual_mode": "nominal_green_pitch",
+        "episodes": 8,
+        "survival_rate": 1.0,
+        "ball_contact_rate": 0.875,
+        "target_strike_rate": 0.75,
+        "goal_line_rate": 0.625,
+        "mean_ball_forward_m": 0.653,
+        "mean_ball_moved_m": 0.715,
+        "mean_duck_final_y": 0.0318,
+        "mean_steps": 233.9
+      },
+      "probe_random_dr": {
+        "visual_mode": "random_dr",
+        "episodes": 8,
+        "survival_rate": 1.0,
+        "ball_contact_rate": 0.875,
+        "target_strike_rate": 0.875,
+        "goal_line_rate": 0.5,
+        "mean_ball_forward_m": 0.574,
+        "mean_ball_moved_m": 0.632,
+        "mean_duck_final_y": 0.0248,
+        "mean_steps": 240.5
+      },
+      "cl_score": 5.4178
+    },
+    {
+      "round": 2,
+      "beta_expert": 0.169,
+      "dataset_transitions": 27682,
+      "new_steps": 9239,
+      "student_driven_ticks": 9753,
+      "rollout_goal_rate": 0.7,
+      "train_loss": 0.22556,
+      "val_loss": 0.39226,
+      "probe_nominal": {
+        "visual_mode": "nominal_green_pitch",
+        "episodes": 8,
+        "survival_rate": 1.0,
+        "ball_contact_rate": 1.0,
+        "target_strike_rate": 0.75,
+        "goal_line_rate": 0.375,
+        "mean_ball_forward_m": 0.708,
+        "mean_ball_moved_m": 0.873,
+        "mean_duck_final_y": 0.076,
+        "mean_steps": 262.9
+      },
+      "probe_random_dr": {
+        "visual_mode": "random_dr",
+        "episodes": 8,
+        "survival_rate": 1.0,
+        "ball_contact_rate": 1.0,
+        "target_strike_rate": 1.0,
+        "goal_line_rate": 0.625,
+        "mean_ball_forward_m": 0.746,
+        "mean_ball_moved_m": 0.871,
+        "mean_duck_final_y": 0.088,
+        "mean_steps": 233.8
+      },
+      "cl_score": 5.2019
+    },
+    {
+      "round": 3,
+      "beta_expert": 0.11,
+      "dataset_transitions": 37365,
+      "new_steps": 9683,
+      "student_driven_ticks": 11073,
+      "rollout_goal_rate": 0.65,
+      "train_loss": 0.241,
+      "val_loss": 0.3949,
+      "probe_nominal": {
+        "visual_mode": "nominal_green_pitch",
+        "episodes": 8,
+        "survival_rate": 1.0,
+        "ball_contact_rate": 0.875,
+        "target_strike_rate": 0.75,
+        "goal_line_rate": 0.75,
+        "mean_ball_forward_m": 0.658,
+        "mean_ball_moved_m": 0.689,
+        "mean_duck_final_y": 0.0806,
+        "mean_steps": 227.5
+      },
+      "probe_random_dr": {
+        "visual_mode": "random_dr",
+        "episodes": 8,
+        "survival_rate": 1.0,
+        "ball_contact_rate": 1.0,
+        "target_strike_rate": 0.75,
+        "goal_line_rate": 0.5,
+        "mean_ball_forward_m": 0.628,
+        "mean_ball_moved_m": 0.692,
+        "mean_duck_final_y": 0.089,
+        "mean_steps": 229.6
+      },
+      "cl_score": 5.8263
+    }
+  ],
+  "nominal_wide_spawn_eval": {
+    "visual_mode": "nominal_green_pitch",
+    "episodes": 30,
+    "survival_rate": 1.0,
+    "ball_contact_rate": 1.0,
+    "target_strike_rate": 0.9667,
+    "goal_line_rate": 0.9333,
+    "mean_ball_forward_m": 0.581,
+    "mean_ball_moved_m": 0.612,
+    "mean_duck_final_y": -0.0389,
+    "mean_steps": 224.7
+  },
+  "privileged_teacher_same_seed_eval": {
+    "visual_mode": "nominal_green_pitch",
+    "episodes": 30,
+    "survival_rate": 1.0,
+    "ball_contact_rate": 1.0,
+    "target_strike_rate": 0.9667,
+    "goal_line_rate": 0.8667,
+    "mean_ball_forward_m": 0.577,
+    "mean_ball_moved_m": 0.6,
+    "mean_duck_final_y": -0.0242,
+    "mean_steps": 223.1
+  },
+  "ood_visual_shift_suite": {
+    "nominal_green_pitch": {
+      "visual_mode": "nominal_green_pitch",
+      "episodes": 10,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "target_strike_rate": 0.8,
+      "goal_line_rate": 0.8,
+      "mean_ball_forward_m": 0.642,
+      "mean_ball_moved_m": 0.689,
+      "mean_duck_final_y": 0.0054,
+      "mean_steps": 244.0
+    },
+    "floor_swap_wood": {
+      "visual_mode": "floor_swap_wood",
+      "episodes": 10,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "target_strike_rate": 0.9,
+      "goal_line_rate": 0.8,
+      "mean_ball_forward_m": 0.72,
+      "mean_ball_moved_m": 0.822,
+      "mean_duck_final_y": 0.0418,
+      "mean_steps": 218.3
+    },
+    "floor_swap_slate": {
+      "visual_mode": "floor_swap_slate",
+      "episodes": 10,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 0.9,
+      "target_strike_rate": 0.9,
+      "goal_line_rate": 0.8,
+      "mean_ball_forward_m": 0.571,
+      "mean_ball_moved_m": 0.616,
+      "mean_duck_final_y": 0.0406,
+      "mean_steps": 236.8
+    },
+    "lighting_dark_0.45x": {
+      "visual_mode": "lighting_dark_0.45x",
+      "episodes": 10,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "target_strike_rate": 0.9,
+      "goal_line_rate": 0.6,
+      "mean_ball_forward_m": 0.662,
+      "mean_ball_moved_m": 0.724,
+      "mean_duck_final_y": 0.1419,
+      "mean_steps": 237.0
+    },
+    "lighting_bright_1.55x": {
+      "visual_mode": "lighting_bright_1.55x",
+      "episodes": 10,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 0.9,
+      "target_strike_rate": 0.7,
+      "goal_line_rate": 0.6,
+      "mean_ball_forward_m": 0.609,
+      "mean_ball_moved_m": 0.631,
+      "mean_duck_final_y": 0.1215,
+      "mean_steps": 231.5
+    },
+    "camera_tilt_jitter": {
+      "visual_mode": "camera_tilt_jitter",
+      "episodes": 10,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "target_strike_rate": 0.9,
+      "goal_line_rate": 0.9,
+      "mean_ball_forward_m": 0.649,
+      "mean_ball_moved_m": 0.689,
+      "mean_duck_final_y": 0.0232,
+      "mean_steps": 198.3
+    },
+    "red_distractor_cones": {
+      "visual_mode": "red_distractor_cones",
+      "episodes": 10,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "target_strike_rate": 0.9,
+      "goal_line_rate": 0.9,
+      "mean_ball_forward_m": 0.656,
+      "mean_ball_moved_m": 0.674,
+      "mean_duck_final_y": -0.0646,
+      "mean_steps": 234.9
+    },
+    "motion_blur_jpeg": {
+      "visual_mode": "motion_blur_jpeg",
+      "episodes": 10,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "target_strike_rate": 0.9,
+      "goal_line_rate": 0.9,
+      "mean_ball_forward_m": 0.629,
+      "mean_ball_moved_m": 0.653,
+      "mean_duck_final_y": 0.0118,
+      "mean_steps": 209.3
+    },
+    "orange_ball": {
+      "visual_mode": "orange_ball",
+      "episodes": 10,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "target_strike_rate": 0.9,
+      "goal_line_rate": 0.8,
+      "mean_ball_forward_m": 0.636,
+      "mean_ball_moved_m": 0.645,
+      "mean_duck_final_y": 0.0248,
+      "mean_steps": 234.0
+    }
+  },
+  "ood_mean_goal_line_rate": 0.7889,
+  "ood_mean_survival_rate": 1.0,
+  "causal_vision_ablations": {
+    "blind_zero_rgb": {
+      "visual_mode": "blind_zero",
+      "episodes": 10,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 0.0,
+      "target_strike_rate": 0.0,
+      "goal_line_rate": 0.0,
+      "mean_ball_forward_m": 0.0,
+      "mean_ball_moved_m": 0.0,
+      "mean_duck_final_y": -0.3328,
+      "mean_steps": 380.0
+    },
+    "blind_gray_rgb": {
+      "visual_mode": "blind_gray",
+      "episodes": 10,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 0.0,
+      "target_strike_rate": 0.0,
+      "goal_line_rate": 0.0,
+      "mean_ball_forward_m": 0.0,
+      "mean_ball_moved_m": 0.0,
+      "mean_duck_final_y": -0.3285,
+      "mean_steps": 380.0
+    },
+    "no_ball_in_fov": {
+      "visual_mode": "nominal_green_pitch",
+      "episodes": 8,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 0.0,
+      "target_strike_rate": 0.0,
+      "goal_line_rate": 0.0,
+      "mean_ball_forward_m": 0.0,
+      "mean_ball_moved_m": 0.0,
+      "mean_duck_final_y": -0.4386,
+      "mean_steps": 200.0
+    },
+    "lateral_right_by_neg020": {
+      "visual_mode": "nominal_green_pitch",
+      "episodes": 8,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "target_strike_rate": 1.0,
+      "goal_line_rate": 1.0,
+      "mean_ball_forward_m": 0.745,
+      "mean_ball_moved_m": 0.77,
+      "mean_duck_final_y": -0.2382,
+      "mean_steps": 184.6
+    },
+    "lateral_left_by_pos020": {
+      "visual_mode": "nominal_green_pitch",
+      "episodes": 8,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "target_strike_rate": 1.0,
+      "goal_line_rate": 1.0,
+      "mean_ball_forward_m": 0.748,
+      "mean_ball_moved_m": 0.772,
+      "mean_duck_final_y": 0.2111,
+      "mean_steps": 150.6
+    },
+    "lateral_duck_y_separation_m": 0.4493,
+    "vision_goal_gain_over_blind_zero": 0.9333
+  },
+  "export": {
+    "onnx_path": "output/dagger_act_soccer_v5/headcam_act_soccer_policy_v5.onnx",
+    "onnx_mib": 1.64,
+    "output_shape": [
+      1,
+      8,
+      4
+    ],
+    "aux_shape": [
+      1,
+      4
+    ],
+    "pt_vs_ort_max_diff": 1.353e-05,
+    "parity_ok": true
+  },
+  "cpu_latency_1thread": {
+    "cpu_model": "x86_64",
+    "os": "Linux 6.6.159+",
+    "ort_version": "1.32.0",
+    "threads": 1,
+    "n_iters": 200,
+    "p50_ms": 0.934,
+    "p95_ms": 1.051,
+    "p99_ms": 1.13,
+    "mean_ms": 0.934
+  }
+}

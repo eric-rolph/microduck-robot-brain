@@ -565,7 +565,7 @@ class _PursuitRunOutAndAimNode(BehaviorNode):
                 c.events["aim_and_glance"] = c.k
             return SkillStatus.RUNNING
 
-        # Crisp 0.28s Pixar glance up at the Wooden Goal + 6-Block Tower while standing rock-steady (<0.3 deg drift!)
+        # Crisp 0.28s studio glance up at the Wooden Goal + 6-Block Tower while standing rock-steady (<0.3 deg drift!)
         # Pure (0, 0, 0) + double-support check prevents mid-step weak kicks on launch!
         c.active_phase = "AIM_AND_GLANCE"
         c.step_vel(0.0, 0.0, 0.0)

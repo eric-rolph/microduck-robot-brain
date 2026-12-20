@@ -2,7 +2,7 @@
   "onnx": "models\\universal_duckmotion\\rtx5090_v1\\universal_duckmotion_rtx5090_v1.onnx",
   "elapsed_s": 28.8,
   "train_438": {
-    "bank": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\data\\universal_duckmotion\\universal_mocap_train.npz",
+    "bank": "data\\universal_duckmotion\\universal_mocap_train.npz",
     "total_clips": 438,
     "completed_clips": 436,
     "completion_pass_rate": 0.9954,
@@ -438,7 +438,7 @@
     ]
   },
   "held_out_zero_shot_40": {
-    "bank": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\data\\universal_duckmotion\\universal_mocap_held_out.npz",
+    "bank": "data\\universal_duckmotion\\universal_mocap_held_out.npz",
     "total_clips": 40,
     "completed_clips": 39,
     "completion_pass_rate": 0.975,

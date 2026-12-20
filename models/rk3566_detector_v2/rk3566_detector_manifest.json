@@ -1,0 +1,173 @@
+{
+  "schema": "microduck-rk3566-detector-v2",
+  "class_names": [
+    "ball",
+    "person",
+    "goalpost",
+    "block_tower",
+    "cone",
+    "obstacle"
+  ],
+  "input_hw": [
+    320,
+    320
+  ],
+  "raw_3scale_predecode": true,
+  "hardware_profile": {
+    "soc": "Rockchip RK3566 (quad-core ARM Cortex-A55 @ 1.8 GHz)",
+    "npu_tops_int8": 0.8,
+    "rt_core_id": 3,
+    "brain_cores": [
+      1,
+      2
+    ],
+    "os_cores": [
+      0,
+      1,
+      2
+    ],
+    "cmake_arch_flags": "-march=armv8.2-a+fp16+dotprod -mtune=cortex-a55",
+    "robotd_socket": "/run/robotd.sock",
+    "tofd_socket": "/run/tofd/tof.sock",
+    "mediad_socket": "/run/mediad.sock",
+    "ram_budget_mb_1gb": {
+      "os_and_daemons": 220,
+      "robotd_onnx_50hz": 65,
+      "rknn_npu_vision_int8": 48,
+      "duck_brain_deterministic": 95,
+      "headroom_mb": 596
+    }
+  },
+  "dataset_summary": {
+    "train_frames": 2400,
+    "val_frames": 400,
+    "calib_frames": 128,
+    "hard_negative_frames": 487,
+    "class_instance_counts": {
+      "ball": 1628,
+      "person": 1531,
+      "goalpost": 613,
+      "block_tower": 914,
+      "cone": 1207,
+      "obstacle": 1015
+    }
+  },
+  "fp32_eval": {
+    "eval_frames": 400,
+    "mAP50": 0.938,
+    "mAP50_95": 0.7843,
+    "per_class_ap50": {
+      "ball": 0.9598,
+      "person": 0.9897,
+      "goalpost": 0.8855,
+      "block_tower": 0.9157,
+      "cone": 0.9655,
+      "obstacle": 0.912
+    },
+    "per_class_ap50_95": {
+      "ball": 0.8056,
+      "person": 0.9228,
+      "goalpost": 0.6812,
+      "block_tower": 0.7049,
+      "cone": 0.8423,
+      "obstacle": 0.7487
+    },
+    "empty_frame_fp_rate": 0.0,
+    "mean_inference_ms": 21.63
+  },
+  "int8_eval": {
+    "eval_frames": 400,
+    "mAP50": 0.9351,
+    "mAP50_95": 0.7709,
+    "per_class_ap50": {
+      "ball": 0.9597,
+      "person": 0.9898,
+      "goalpost": 0.8741,
+      "block_tower": 0.9176,
+      "cone": 0.9649,
+      "obstacle": 0.9046
+    },
+    "per_class_ap50_95": {
+      "ball": 0.7971,
+      "person": 0.9076,
+      "goalpost": 0.6763,
+      "block_tower": 0.6928,
+      "cone": 0.8339,
+      "obstacle": 0.7179
+    },
+    "empty_frame_fp_rate": 0.0,
+    "mean_inference_ms": 21.43
+  },
+  "int8_map50_95_drop": 0.0134,
+  "quantization_report": {
+    "quantization_mode": "static_per_channel_int8_qoperator",
+    "source_onnx": "head_camera_detector_v2_320.onnx",
+    "quantized_onnx": "head_camera_detector_v2_320_int8.onnx",
+    "quantized_sha256_16": "7ba4fea51d218349",
+    "fp32_mib": 9.98,
+    "int8_mib": 2.7,
+    "compression_ratio": 3.69,
+    "calib_source": "real_mujoco_eyecam_pre_overlay",
+    "calib_frames": 128,
+    "eval_source": "real_mujoco_eyecam_pre_overlay",
+    "eval_frames": 32,
+    "raw_3scale_head": true,
+    "bbox_l1_px": 0.4362,
+    "class_score_mae": 5.3e-05,
+    "mean_top1_conf_fp32": 0.7951,
+    "mean_top1_conf_int8": 0.7951,
+    "top1_conf_drift": 0.009,
+    "cpu_1thread_fp32_ms": 20.67,
+    "cpu_1thread_int8_ms": 20.47,
+    "cpu_speedup_x": 1.01,
+    "input_shape": [
+      1,
+      3,
+      320,
+      320
+    ],
+    "target_platform": "rk3566"
+  },
+  "rknn_compilation": {
+    "compiled": true,
+    "rknn_file": "head_camera_detector_v2_rk3566_int8.rknn",
+    "rknn_mib": 3.72,
+    "rknn_sha256_16": "1ec5e5c129707eaf",
+    "simulator_val": {
+      "eval_frames": 64,
+      "mAP50": 0.9861,
+      "mAP50_95": 0.8342,
+      "per_class_ap50": {
+        "ball": 0.9993,
+        "person": 1.0,
+        "block_tower": 0.959
+      },
+      "per_class_ap50_95": {
+        "ball": 0.8089,
+        "person": 0.9219,
+        "block_tower": 0.7719
+      },
+      "empty_frame_fp_rate": 0.0,
+      "mean_sim_ms": 118.77
+    },
+    "map50_95_drop_vs_fp32": -0.0499
+  },
+  "staged_fp32_onnx": "head_camera_detector_v2_320.onnx",
+  "staged_int8_onnx": "head_camera_detector_v2_320_int8.onnx",
+  "calib_images_txt": "calib_images.txt",
+  "calib_image_count": 128,
+  "rknn_converter_script": "convert_to_rknn_rk3566.py",
+  "host_vnni_cpu_1thread_benchmark": {
+    "fp32_p50_ms": 6.32,
+    "int8_p50_ms": 5.45,
+    "speedup_x": 1.16,
+    "ort_version": "1.30.0",
+    "host_note": "Desktop AMD Zen 5 x86_64 1-thread CPU (NOT RK3566 ARM Cortex-A55 or 0.8 TOPS NPU)"
+  },
+  "honest_scope_and_caveats": {
+    "training_and_calibration_data": "100% synthetic MuJoCo renders across 4 Studio arenas (zero physical camera frames until hardware arrives)",
+    "rk3566_hardware_latency_measured": false,
+    "rk3566_hardware_note": "On-device RK3566 ARM Cortex-A55 CPU and 0.8 TOPS INT8 NPU latency/mAP are unmeasured until physical Microduck hardware arrives; use scripts/day1_real_camera_finetune.py on Day 1.",
+    "rknn_simulator_class_coverage": "3/6 classes evaluated (ball, person, block_tower) because the initial 64-frame rknn-toolkit2 simulator slice took val_manifest[:64] before arena stratification; all 6 classes (ball, person, goalpost, block_tower, cone, obstacle) were evaluated in the 400-frame ONNX FP32 and Static INT8 evaluations."
+  }
+}

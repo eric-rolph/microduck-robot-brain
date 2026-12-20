@@ -403,23 +403,28 @@ class PhysicalMicroduckController:
         self.world_state.update_from_tof_frame(frame)
 
     def tick_behavior_tree(self) -> None:
-        """Executes one 20 Hz behavior tree iteration."""
+        """Executes one 20 Hz behavior tree iteration with full hardware safety guards."""
         self.ticks_count += 1
         ws_dict = self.world_state.to_dict()
+        now_mono = time.monotonic()
 
         with self.lock:
-            # 0. Telemetry staleness watchdog (active once telemetry has started)
-            if (
-                not self.dry_run
-                and self.last_telemetry_time > 0.0
-                and (time.monotonic() - self.last_telemetry_time) > self.telemetry_timeout_s
-            ):
-                self._abort_all_trees()
-                self.last_active_node = "TelemetryWatchdog"
-                if self.ticks_count % 40 == 0:
-                    print("[DuckBrain] TELEMETRY WATCHDOG: robotd telemetry stale. Locomotion halted.")
-                self._send_stop()
-                return
+            # 0. Telemetry staleness & initial-telemetry watchdog (fires even if 0 frames ever arrived!)
+            start_ref = getattr(self, "_start_monotonic", now_mono)
+            if not self.dry_run:
+                if self.last_telemetry_time <= 0.0:
+                    if (now_mono - start_ref) > max(2.0, self.telemetry_timeout_s):
+                        self._abort_all_trees()
+                        self.last_active_node = "TelemetryInitWatchdog"
+                        self._send_stop()
+                        return
+                elif (now_mono - self.last_telemetry_time) > self.telemetry_timeout_s:
+                    self._abort_all_trees()
+                    self.last_active_node = "TelemetryWatchdog"
+                    if self.ticks_count % 40 == 0:
+                        print("[DuckBrain] TELEMETRY WATCHDOG: robotd telemetry stale. Locomotion halted.")
+                    self._send_stop()
+                    return
 
             # 1. Hardware brownout safety guardrail
             if ws_dict.get("is_brownout_risk", False):
@@ -430,12 +435,30 @@ class PhysicalMicroduckController:
                 self._send_stop()
                 return
 
-            # 2. Fall detection guardrail
-            if ws_dict.get("is_fallen", False):
+            # 2. Fall detection & limp guardrail
+            if ws_dict.get("is_fallen", False) or ws_dict.get("is_limp", False):
                 self._abort_all_trees()
-                self.last_active_node = "FallGuard"
+                self.last_active_node = "FallGuard" if ws_dict.get("is_fallen", False) else "LimpGuard"
                 if self.ticks_count % 40 == 0:
-                    print("[DuckBrain] FALL GUARD: Robot reports fallen state. Locomotion suspended.")
+                    print(f"[DuckBrain] {self.last_active_node}: Locomotion suspended.")
+                self._send_stop()
+                return
+
+            # 2b. Thermal critical guardrail (>= 68 C)
+            if ws_dict.get("is_thermal_critical", False):
+                self._abort_all_trees()
+                self.last_active_node = "ThermalCriticalGuard"
+                if self.ticks_count % 40 == 0:
+                    print("[DuckBrain] THERMAL CRITICAL GUARD: Servo temp >= 68 C. Locomotion locked.")
+                self._send_stop()
+                return
+
+            # 2c. Cliff/drop-off guardrail (prevents walking off a table edge!)
+            if ws_dict.get("cliff_detected", False):
+                self._abort_all_trees()
+                self.last_active_node = "CliffGuard"
+                if self.ticks_count % 40 == 0:
+                    print("[DuckBrain] CLIFF GUARD: Table edge / drop-off detected. Locomotion locked.")
                 self._send_stop()
                 return
 
@@ -452,14 +475,18 @@ class PhysicalMicroduckController:
             tree.tick(ws_dict)
 
     def run_loop(self) -> None:
-        """Main 20 Hz executive control loop."""
+        """Main 20 Hz monotonic executive control loop (immune to NTP wall-clock jumps)."""
         period = 0.05  # 20 Hz
+        self._start_monotonic = time.monotonic()
+        next_t = self._start_monotonic
         while self.running:
-            start_t = time.time()
             self.tick_behavior_tree()
-            elapsed = time.time() - start_t
-            sleep_t = max(0.001, period - elapsed)
-            time.sleep(sleep_t)
+            next_t += period
+            now_t = time.monotonic()
+            if next_t < now_t:
+                next_t = now_t
+            else:
+                time.sleep(max(0.001, next_t - now_t))
 
 
 def interactive_repl(controller: PhysicalMicroduckController) -> None:

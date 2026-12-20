@@ -1,8 +1,11 @@
-// robotd_main.cpp - 50 Hz Core-3 SCHED_FIFO motor daemon with direct C++20 ONNX Runtime inference,
-// explicit HardwareTransport HAL (ShmSimTransport / DynamixelTransport / SyntheticBenchmarkTransport),
-// hardware calibration offsets, 250 ms command watchdog, 25-deg balance arrest, and XL330 slew clamp.
+// robotd_main.cpp - Hardened 50 Hz Core-3 SCHED_FIFO motor daemon with C++20 ONNX Runtime inference,
+// 3-tier SafetySupervisor (SOFT_ARREST -> DAMPED_STAND -> LIMP_TORQUE_OFF), hard XL330 joint limits,
+// multi-policy cosine cross-fade blending, Protocol 2.0 DynamixelTransport HAL, --preflight bench self-test,
+// lock-free 512-tick black-box FlightRecorder, and zero blocking I/O inside the RT loop.
+#include "flight_recorder.hpp"
 #include "hardware_transport.hpp"
 #include "onnx_policy_runner.hpp"
+#include "safety_controller.hpp"
 #include "shm_client.hpp"
 
 #include <algorithm>
@@ -19,7 +22,13 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -29,22 +38,75 @@ void handle_signal(int) {
     g_running.store(false);
 }
 
-uint64_t get_time_ns() {
+uint64_t get_time_ns() noexcept {
+#ifndef _WIN32
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec);
+#else
     auto now = std::chrono::steady_clock::now().time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+#endif
 }
+
+#ifndef _WIN32
+void configure_linux_rt_thread(int cpu_core, int rt_prio) noexcept {
+    // Pre-fault 64 KiB stack before entering SCHED_FIFO loop to prevent runtime page faults
+    volatile uint8_t stack_prefault[65536];
+    for (size_t i = 0; i < sizeof(stack_prefault); i += 4096) {
+        stack_prefault[i] = 0;
+    }
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(cpu_core, &cpuset);
+    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset);
+
+    sched_param sp{};
+    sp.sched_priority = rt_prio;
+    (void)::sched_setscheduler(0, SCHED_FIFO, &sp);
+}
+
+void sd_notify_raw(const char* msg) noexcept {
+    const std::string sock_path = microduck::get_env_safe("NOTIFY_SOCKET");
+    if (sock_path.empty() || !msg) return;
+    int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (sock_path[0] == '@') {
+        addr.sun_path[0] = '\0';
+        std::strncpy(addr.sun_path + 1, sock_path.c_str() + 1, sizeof(addr.sun_path) - 2);
+    } else {
+        std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+    }
+    (void)::sendto(fd, msg, std::strlen(msg), MSG_NOSIGNAL, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    ::close(fd);
+}
+#endif
+
+bool all_finite(const float* arr, size_t n) noexcept {
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(arr[i])) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::string onnx_path;
+    std::string v7_onnx_path;
     std::string calib_path;
     std::string verify_golden_path;
     std::string ort_lib_path;
     std::string shm_name;
+    std::string flight_log_path;
     bool require_onnx = false;
     bool verbose_heartbeat = false;
-    std::string transport_mode = "shm"; // "shm" | "dynamixel" | "synthetic" | "stdio"
+    bool preflight_only = false;
+    std::string transport_mode = "shm"; // "shm" | "dynamixel" | "pollen_sock" | "synthetic" | "stdio"
     std::string dxl_port = "/dev/ttyAMA0";
+    std::string pollen_sock = "/run/microduck/robotd.sock";
     float max_slew_rad = 0.24f; // ~13.7 deg/tick hardware-safe XL330 slew limit
     int benchmark_iters = 0;
     uint64_t max_ticks = 0;
@@ -53,17 +115,29 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--onnx" && i + 1 < argc) {
             onnx_path = argv[++i];
+        } else if (arg == "--v7-onnx" && i + 1 < argc) {
+            v7_onnx_path = argv[++i];
         } else if (arg == "--calib" && i + 1 < argc) {
             calib_path = argv[++i];
         } else if (arg == "--transport" && i + 1 < argc) {
             transport_mode = argv[++i];
         } else if (arg == "--dxl-port" && i + 1 < argc) {
             dxl_port = argv[++i];
+        } else if (arg == "--pollen-sock" && i + 1 < argc) {
+            pollen_sock = argv[++i];
         } else if (arg == "--shm-name" && i + 1 < argc) {
             shm_name = argv[++i];
+        } else if (arg == "--flight-log" && i + 1 < argc) {
+            flight_log_path = argv[++i];
         } else if (arg == "--max-slew" && i + 1 < argc) {
             const float v = std::stof(argv[++i]);
-            max_slew_rad = (v <= 0.0f) ? 0.0f : std::max(0.05f, v);
+            if (!std::isfinite(v) || v < microduck::MIN_SAFE_SLEW_RAD || v > microduck::MAX_SAFE_SLEW_RAD) {
+                std::cerr << "[robotd] ERROR: --max-slew must be within ["
+                          << microduck::MIN_SAFE_SLEW_RAD << ", " << microduck::MAX_SAFE_SLEW_RAD
+                          << "] rad/tick (refusing unsafe slew=" << v << ").\n";
+                return 6;
+            }
+            max_slew_rad = v;
         } else if (arg == "--benchmark" && i + 1 < argc) {
             benchmark_iters = std::max(1, std::stoi(argv[++i]));
         } else if (arg == "--max-ticks" && i + 1 < argc) {
@@ -74,13 +148,15 @@ int main(int argc, char** argv) {
             ort_lib_path = argv[++i];
         } else if (arg == "--require-onnx") {
             require_onnx = true;
+        } else if (arg == "--preflight") {
+            preflight_only = true;
         } else if (arg == "--verbose-heartbeat") {
             verbose_heartbeat = true;
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: robotd [--onnx <policy.onnx>] [--calib <hardware_calibration.json>] "
-                         "[--transport shm|dynamixel|synthetic|stdio] [--dxl-port /dev/ttyAMA0] [--shm-name <name>] "
-                         "[--max-slew <rad>] [--max-ticks <n>] [--benchmark <iters>] [--verify-golden <golden.json>] "
-                         "[--ort-lib <onnxruntime.dll|libonnxruntime.so>] [--require-onnx] [--verbose-heartbeat]\n";
+            std::cout << "Usage: robotd [--onnx <policy.onnx>] [--v7-onnx <v7_330d.onnx>] [--calib <hardware_calibration.json>] "
+                         "[--transport shm|dynamixel|pollen_sock|synthetic|stdio] [--dxl-port /dev/ttyAMA0] [--shm-name <name>] "
+                         "[--flight-log <out.csv>] [--max-slew <0.05..0.55>] [--max-ticks <n>] [--benchmark <iters>] "
+                         "[--preflight] [--verify-golden <golden.json>] [--ort-lib <path>] [--require-onnx] [--verbose-heartbeat]\n";
             return 0;
         }
     }
@@ -98,30 +174,77 @@ int main(int argc, char** argv) {
         return microduck::OnnxPolicyRunner::verify_golden_json(verify_golden_path, require_onnx, ort_lib_path) ? 0 : 1;
     }
 
-    microduck::OnnxPolicyRunner policy;
-    if (!onnx_path.empty()) {
-        policy.load(onnx_path, ort_lib_path);
+    microduck::HardwareCalibrationData calib{};
+    if (!calib_path.empty()) {
+        if (!calib.load_from_json(calib_path)) {
+            std::cerr << "[robotd] ERROR: failed/rejected calibration file '" << calib_path << "'\n";
+            return 5;
+        }
     }
-    if (require_onnx && !policy.is_onnx_active()) {
-        std::cerr << "[robotd] ERROR: --require-onnx set, but ONNX policy could not be loaded.\n";
+
+    if (preflight_only) {
+        std::unique_ptr<microduck::HardwareTransport> pf_transport;
+        std::unique_ptr<ShmClient> pf_shm;
+        if (transport_mode == "dynamixel") {
+            auto dxl = std::make_unique<microduck::DynamixelTransport>(dxl_port, 1000000);
+            dxl->open();
+            pf_transport = std::move(dxl);
+        } else if (transport_mode == "pollen_sock") {
+            auto ps = std::make_unique<microduck::PollenSocketBridgeTransport>(pollen_sock);
+            ps->open();
+            pf_transport = std::move(ps);
+        } else if (transport_mode == "synthetic") {
+            pf_transport = std::make_unique<microduck::SyntheticBenchmarkTransport>(microduck::MOUTH_V1_DEFAULT_QPOS);
+        } else {
+            pf_shm = std::make_unique<ShmClient>(true, shm_name);
+            pf_transport = std::make_unique<microduck::ShmSimTransport>(pf_shm->get());
+        }
+        const auto rep = microduck::run_preflight_check(*pf_transport, calib);
+        std::cout << "[robotd] Preflight: " << (rep.passed ? "PASS" : "FAIL")
+                  << " | hal=" << pf_transport->backend_name()
+                  << " | servos=" << rep.servos_present << "/15"
+                  << " | batt=" << rep.battery_volts << "V"
+                  << " | max_temp=" << rep.max_temp_c << "C"
+                  << " | hw_errs=" << rep.hw_error_count
+                  << " | max_zoff_err=" << rep.max_zero_offset_err_deg << "deg"
+                  << " | grav_norm=" << rep.grav_norm
+                  << " | tilt=" << rep.tilt_deg << "deg"
+                  << (rep.passed ? "" : (" | reason=" + rep.failure_reason)) << "\n";
+        return rep.passed ? 0 : 7;
+    }
+
+    microduck::OnnxPolicyRunner primary_policy;
+    if (!onnx_path.empty()) {
+        primary_policy.load(onnx_path, ort_lib_path);
+    }
+    if (require_onnx && !primary_policy.is_onnx_active()) {
+        std::cerr << "[robotd] ERROR: --require-onnx set, but primary ONNX policy could not be loaded.\n";
         return 3;
+    }
+
+    microduck::OnnxPolicyRunner secondary_v7_policy;
+    if (!v7_onnx_path.empty()) {
+        if (!secondary_v7_policy.load(v7_onnx_path, ort_lib_path) && require_onnx) {
+            std::cerr << "[robotd] ERROR: --v7-onnx failed to load.\n";
+            return 3;
+        }
     }
 
     if (benchmark_iters > 0) {
         microduck::SyntheticBenchmarkTransport bench_hal(microduck::MOUTH_V1_DEFAULT_QPOS);
         microduck::HalSensorFrame sf{};
         bench_hal.read_sensors(sf);
-        std::vector<float> obs(policy.obs_dim(), 0.0f);
+        std::vector<float> obs(primary_policy.obs_dim(), 0.0f);
         std::array<float, MICRODUCK_NUM_DOFS> act{};
         for (int w = 0; w < 50; ++w) {
-            policy.infer(obs.data(), obs.size(), act.data(), act.size());
+            primary_policy.infer(obs.data(), obs.size(), act.data(), act.size());
         }
         std::vector<double> lat_us;
         lat_us.reserve(static_cast<size_t>(benchmark_iters));
         double sum_us = 0.0;
         for (int k = 0; k < benchmark_iters; ++k) {
             const uint64_t tk0 = get_time_ns();
-            policy.infer(obs.data(), obs.size(), act.data(), act.size());
+            primary_policy.infer(obs.data(), obs.size(), act.data(), act.size());
             const double dt_us = static_cast<double>(get_time_ns() - tk0) / 1000.0;
             lat_us.push_back(dt_us);
             sum_us += dt_us;
@@ -132,65 +255,44 @@ int main(int argc, char** argv) {
             return lat_us[idx];
         };
         const double mean_us = sum_us / static_cast<double>(benchmark_iters);
-        std::cout << "[robotd] Benchmark (" << (policy.is_onnx_active() ? "ONNXRuntime" : "Stub")
+        std::cout << "[robotd] Benchmark (" << (primary_policy.is_onnx_active() ? "ONNXRuntime" : "Stub")
                   << ", hal=" << bench_hal.backend_name()
-                  << ", obs=" << policy.obs_dim() << " -> act=" << policy.act_dim() << "): "
+                  << ", obs=" << primary_policy.obs_dim() << " -> act=" << primary_policy.act_dim() << "): "
                   << "mean=" << mean_us << " us/step (" << (1e6 / std::max(1e-3, mean_us)) << " Hz)"
                   << " | p50=" << pct(0.50) << " us | p95=" << pct(0.95) << " us | p99=" << pct(0.99) << " us\n";
         return 0;
     }
 
-    // Fail-fast on unsupported ONNX observation schema before entering closed-loop control
-    const bool is_v7_330 = (policy.obs_dim() == microduck::ProprioHistory5::OBS_DIM);
-    const bool is_vel_65 = (policy.obs_dim() == 65);
-    if (policy.is_onnx_active() && !is_v7_330 && !is_vel_65) {
-        std::cerr << "[robotd] ERROR: unsupported ONNX obs_dim=" << policy.obs_dim()
-                  << " (supported closed-loop schemas: 65-D velocity_mouth_v1, 330-D universal_duckmotion_v7).\n";
+    const bool primary_is_v7 = (primary_policy.obs_dim() == microduck::ProprioHistory5::OBS_DIM);
+    const bool primary_is_vel = (primary_policy.obs_dim() == 65);
+    if (primary_policy.is_onnx_active() && !primary_is_v7 && !primary_is_vel) {
+        std::cerr << "[robotd] ERROR: unsupported ONNX obs_dim=" << primary_policy.obs_dim() << "\n";
         return 4;
     }
 
-    auto all_finite = [](const float* arr, size_t n) -> bool {
-        for (size_t i = 0; i < n; ++i) {
-            if (!std::isfinite(arr[i])) return false;
-        }
-        return true;
-    };
-
-    // Pre-loop ONNX warmup eliminates first-tick JIT / memory-arena latency spikes inside 50 Hz RT loop
-    if (policy.is_onnx_active()) {
-        std::vector<float> warm_obs(policy.obs_dim(), 0.0f);
+    // Pre-loop ONNX warmup eliminates first-tick latency spikes inside 50 Hz RT loop
+    auto warmup_policy = [](microduck::OnnxPolicyRunner& pol) {
+        if (!pol.is_onnx_active()) return;
+        std::vector<float> warm_obs(pol.obs_dim(), 0.0f);
         std::array<float, MICRODUCK_NUM_DOFS> warm_act{};
         for (int w = 0; w < 5; ++w) {
-            policy.infer(warm_obs.data(), warm_obs.size(), warm_act.data(), warm_act.size());
+            pol.infer(warm_obs.data(), warm_obs.size(), warm_act.data(), warm_act.size());
         }
-    }
+    };
+    warmup_policy(primary_policy);
+    warmup_policy(secondary_v7_policy);
 
-    constexpr float BALANCE_ARREST_DEG = 25.0f;
-    constexpr float V7_HARD_ARREST_DEG = 42.0f;
-    constexpr float FALL_LATCH_DEG = 58.0f;
-    constexpr float FALL_CLEAR_DEG = 15.0f;
-    constexpr int FALL_CLEAR_TICKS = 25;
-    constexpr float BROWNOUT_HYSTERESIS_V = 0.30f;    // 6.5 V trip -> 6.8 V release
-    constexpr int BROWNOUT_PERSIST_TICKS = 4;         // 80 ms consecutive < cutoff filters 20-40 ms stride sag spikes
-    constexpr float BROWNOUT_HARD_COLLAPSE_V = 5.80f; // Immediate 1-tick trip on true bus collapse
+    microduck::SafetyConfig scfg{};
+    scfg.brownout_cutoff_v = calib.brownout_cutoff_v;
 
     if (transport_mode == "stdio") {
-        // Cross-platform closed-loop Hardware-in-the-Loop (HIL) bridge over line-delimited stdin/stdout.
-        // Input  (41 floats for 65-D, 116 floats for 330-D): gyro[3] grav[3] qpos[15] qvel[15] battery_v vx vy wz mouth_cmd [cmd_75]
+        // Cross-platform closed-loop HIL bridge over line-delimited stdin/stdout.
         // Output (18 values): target_q[15] arrest(0|1) tilt_deg inference_us
-        microduck::HardwareCalibrationData hil_calib{};
-        if (!calib_path.empty() && !hil_calib.load_from_json(calib_path)) {
-            std::cerr << "[robotd] ERROR: invalid calibration file '" << calib_path << "'\n";
-            return 5;
-        }
         std::array<float, MICRODUCK_NUM_DOFS> last_act{};
         std::array<float, MICRODUCK_NUM_DOFS> prev_tgt = microduck::MOUTH_V1_DEFAULT_QPOS;
         bool prev_tgt_inited = false;
-        bool brownout_latched = false;
-        int brownout_low_ticks = 0;
-        bool fall_latched = false;
-        int upright_recovery_ticks = 0;
-        std::vector<float> obs_buf(std::max<size_t>(65, policy.obs_dim()), 0.0f);
+        microduck::SafetySupervisor safety(scfg);
+        std::vector<float> obs_buf(std::max<size_t>(65, primary_policy.obs_dim()), 0.0f);
         std::array<float, MICRODUCK_NUM_DOFS> raw_act{};
         std::array<float, MICRODUCK_NUM_DOFS> tgt_out{};
         microduck::ProprioHistory5 hist5{};
@@ -199,117 +301,103 @@ int main(int argc, char** argv) {
         std::ios::sync_with_stdio(false);
         std::cin.tie(nullptr);
         std::string line;
+        uint64_t tick_idx = 0;
         while (std::getline(std::cin, line)) {
             if (line.empty()) continue;
             std::istringstream iss(line);
-            float gyro[3]{}, grav[3]{}, qpos[15]{}, qvel[15]{}, batt_v = 7.4f, cmd_vel[3]{}, mouth_cmd = 0.0f;
+            microduck::HalSensorFrame sf{};
+            float cmd_vel[3]{}, mouth_cmd = 0.0f;
             bool ok = true;
-            for (int k = 0; k < 3; ++k) ok = ok && static_cast<bool>(iss >> gyro[k]);
-            for (int k = 0; k < 3; ++k) ok = ok && static_cast<bool>(iss >> grav[k]);
-            for (int j = 0; j < 15; ++j) ok = ok && static_cast<bool>(iss >> qpos[j]);
-            for (int j = 0; j < 15; ++j) ok = ok && static_cast<bool>(iss >> qvel[j]);
-            ok = ok && static_cast<bool>(iss >> batt_v >> cmd_vel[0] >> cmd_vel[1] >> cmd_vel[2] >> mouth_cmd);
-            if (is_v7_330) {
+            for (int k = 0; k < 3; ++k) ok = ok && static_cast<bool>(iss >> sf.gyro[static_cast<size_t>(k)]);
+            for (int k = 0; k < 3; ++k) ok = ok && static_cast<bool>(iss >> sf.grav[static_cast<size_t>(k)]);
+            for (int j = 0; j < 15; ++j) ok = ok && static_cast<bool>(iss >> sf.joint_pos[static_cast<size_t>(j)]);
+            for (int j = 0; j < 15; ++j) ok = ok && static_cast<bool>(iss >> sf.joint_vel[static_cast<size_t>(j)]);
+            ok = ok && static_cast<bool>(iss >> sf.battery_volts >> cmd_vel[0] >> cmd_vel[1] >> cmd_vel[2] >> mouth_cmd);
+            if (primary_is_v7) {
                 for (size_t k = 0; k < microduck::ProprioHistory5::CMD_DIM; ++k) {
                     ok = ok && static_cast<bool>(iss >> cmd_75[k]);
                 }
             }
             if (!ok) continue;
 
-            const bool sensors_finite = all_finite(gyro, 3) && all_finite(grav, 3)
-                && all_finite(qpos, 15) && all_finite(qvel, 15) && std::isfinite(batt_v)
-                && all_finite(cmd_vel, 3) && std::isfinite(mouth_cmd)
-                && (!is_v7_330 || all_finite(cmd_75.data(), cmd_75.size()));
+            const bool sensors_finite = all_finite(sf.gyro.data(), 3) && all_finite(sf.grav.data(), 3)
+                && all_finite(sf.joint_pos.data(), 15) && all_finite(sf.joint_vel.data(), 15)
+                && std::isfinite(sf.battery_volts) && all_finite(cmd_vel, 3) && std::isfinite(mouth_cmd)
+                && (!primary_is_v7 || all_finite(cmd_75.data(), cmd_75.size()));
+            sf.valid = sensors_finite;
 
-            if (!prev_tgt_inited && all_finite(qpos, 15)) {
-                for (int j = 0; j < 15; ++j) prev_tgt[j] = qpos[j];
+            if (!prev_tgt_inited && all_finite(sf.joint_pos.data(), 15)) {
+                prev_tgt = sf.joint_pos;
                 prev_tgt_inited = true;
             }
 
+            float grav[3] = {sf.grav[0], sf.grav[1], sf.grav[2]};
+            float gyro[3] = {sf.gyro[0], sf.gyro[1], sf.gyro[2]};
             if (sensors_finite) {
-                hil_calib.apply_imu_bias(grav);
-                hil_calib.apply_gyro_bias(gyro);
+                calib.apply_imu_bias(grav);
+                calib.apply_gyro_bias(gyro);
             }
             const float tilt_deg = sensors_finite ? microduck::compute_tilt_deg_from_grav(grav) : 180.0f;
 
-            // Debounced Brownout Schmitt hysteresis (4-tick / 80 ms < 6.5 V trip, immediate < 5.8 V collapse, >= 6.8 V release)
-            if (!sensors_finite || batt_v < BROWNOUT_HARD_COLLAPSE_V) {
-                brownout_low_ticks = BROWNOUT_PERSIST_TICKS;
-                brownout_latched = true;
-            } else if (batt_v < hil_calib.brownout_cutoff_v) {
-                if (++brownout_low_ticks >= BROWNOUT_PERSIST_TICKS) {
-                    brownout_latched = true;
-                }
-            } else {
-                brownout_low_ticks = 0;
-                if (brownout_latched && batt_v >= hil_calib.brownout_cutoff_v + BROWNOUT_HYSTERESIS_V) {
-                    brownout_latched = false;
-                }
-            }
-            // Fall latch (trip > 58 deg, release < 15 deg for 25 consecutive ticks)
-            if (tilt_deg > FALL_LATCH_DEG) {
-                fall_latched = true;
-                upright_recovery_ticks = 0;
-            } else if (fall_latched) {
-                if (tilt_deg < FALL_CLEAR_DEG) {
-                    if (++upright_recovery_ticks >= FALL_CLEAR_TICKS) fall_latched = false;
-                } else {
-                    upright_recovery_ticks = 0;
-                }
+            MotionCommand fake_cmd{};
+            fake_cmd.vx = cmd_vel[0];
+            fake_cmd.vy = cmd_vel[1];
+            fake_cmd.wz = cmd_vel[2];
+            fake_cmd.mouth_cmd = mouth_cmd;
+            fake_cmd.policy_mode = primary_is_v7 ? 1u : 0u;
+            fake_cmd.cmd_seq = static_cast<uint32_t>(++tick_idx);
+            const uint64_t now_ns = tick_idx * 20'000'000ull;
+            fake_cmd.timestamp_ns = now_ns;
+            // Allow stdio HIL tests to clear fall/brownout latches automatically once upright + voltage restored
+            if (sensors_finite && tilt_deg < 15.0f && sf.battery_volts >= calib.brownout_cutoff_v + 0.30f) {
+                fake_cmd.rearm_fault = 1u;
             }
 
-            const bool tilt_arrest = (tilt_deg > BALANCE_ARREST_DEG);
-            const bool arrest = (!sensors_finite) || tilt_arrest || brownout_latched || fall_latched;
-            const bool hard_safe_override = (!sensors_finite) || brownout_latched || fall_latched
-                || (is_v7_330 && (tilt_deg > V7_HARD_ARREST_DEG));
+            const auto dec = safety.evaluate(now_ns, sensors_finite, sf, tilt_deg, true, sensors_finite, fake_cmd);
+            const bool arrest = (dec.tier >= microduck::SAFETY_SOFT_ARREST);
             if (arrest) {
                 cmd_vel[0] = 0.0f;
                 cmd_vel[1] = 0.0f;
                 cmd_vel[2] = 0.0f;
                 mouth_cmd = 0.0f;
-                if (is_v7_330) {
-                    // Soft balance arrest (25..42 deg): zero commanded planar/yaw speed so active RL catches balance
+                if (primary_is_v7) {
                     for (size_t k = 63; k < 69; ++k) cmd_75[k] = 0.0f;
                 }
             }
 
             float inf_us = 0.0f;
-            if (is_v7_330 && sensors_finite) {
-                // Always keep 5-tick proprioception ring buffer temporally fresh, even during transient arrest!
-                hist5.push_tick(gyro, grav, qpos, qvel, last_act.data(), hil_calib);
+            if (primary_is_v7 && sensors_finite) {
+                hist5.push_tick(gyro, grav, sf.joint_pos.data(), sf.joint_vel.data(), last_act.data(), calib);
             }
-            if (hard_safe_override) {
-                // Safe slew-limited return toward calibrated neutral standing pose (zero violent torque jump!)
+            if (dec.force_neutral_targets || !sensors_finite) {
                 raw_act.fill(0.0f);
             } else {
                 std::fill(obs_buf.begin(), obs_buf.end(), 0.0f);
-                if (is_v7_330) {
+                if (primary_is_v7) {
                     hist5.pack_obs_330(cmd_75.data(), obs_buf.data());
                 } else {
                     microduck::assemble_velocity_obs_65(
-                        gyro, grav, qpos, qvel, last_act.data(), cmd_vel, hil_calib, obs_buf.data(), mouth_cmd
+                        gyro, grav, sf.joint_pos.data(), sf.joint_vel.data(), last_act.data(), cmd_vel, calib, obs_buf.data(), mouth_cmd
                     );
                 }
                 const uint64_t t0 = get_time_ns();
-                policy.infer(obs_buf.data(), obs_buf.size(), raw_act.data(), raw_act.size());
+                const bool inf_ok = primary_policy.infer(obs_buf.data(), obs_buf.size(), raw_act.data(), raw_act.size());
                 inf_us = static_cast<float>(get_time_ns() - t0) / 1000.0f;
-                if (!all_finite(raw_act.data(), raw_act.size())) {
-                    raw_act.fill(0.0f);
-                }
+                safety.report_onnx_result(inf_ok);
+                if (!inf_ok) raw_act.fill(0.0f);
             }
 
             microduck::compute_calibrated_targets_15(
-                raw_act.data(), prev_tgt.data(), hil_calib, 1.0f, max_slew_rad, tgt_out.data()
+                raw_act.data(), prev_tgt.data(), calib, 1.0f, max_slew_rad, tgt_out.data(), nullptr, true
             );
             prev_tgt = tgt_out;
-            // Feed back effective slew-clamped action (matches UniversalDuckMotionPlayer.step & hardware reality!)
             for (int j = 0; j < 15; ++j) {
-                last_act[j] = tgt_out[j] - microduck::MOUTH_V1_DEFAULT_QPOS[j] - hil_calib.joint_zero_offsets_rad[j];
+                last_act[static_cast<size_t>(j)] = tgt_out[static_cast<size_t>(j)]
+                    - microduck::MOUTH_V1_DEFAULT_QPOS[static_cast<size_t>(j)]
+                    - calib.joint_zero_offsets_rad[static_cast<size_t>(j)];
             }
 
-            for (int j = 0; j < 15; ++j) {
-                std::cout << tgt_out[j] << ' ';
-            }
+            for (int j = 0; j < 15; ++j) std::cout << tgt_out[static_cast<size_t>(j)] << ' ';
             std::cout << (arrest ? 1 : 0) << ' ' << tilt_deg << ' ' << inf_us << '\n' << std::flush;
         }
         return 0;
@@ -318,67 +406,93 @@ int main(int argc, char** argv) {
     ShmClient shm(true, shm_name);
     DuckSharedMemory* mem = shm.get();
 
-    microduck::HardwareCalibrationData calib{};
-    if (!calib_path.empty()) {
-        if (calib.load_from_json(calib_path)) {
-            std::cout << "[robotd] Loaded calibration '" << calib_path
-                      << "' (roll_bias=" << calib.imu_roll_bias_rad
-                      << " rad, pitch_bias=" << calib.imu_pitch_bias_rad
-                      << " rad, brownout=" << calib.brownout_cutoff_v << " V)\n";
-        } else {
-            std::cerr << "[robotd] ERROR: failed/rejected calibration file '" << calib_path << "'\n";
-            return 5;
-        }
-    }
-
     std::unique_ptr<microduck::HardwareTransport> transport;
     if (transport_mode == "dynamixel") {
         auto dxl = std::make_unique<microduck::DynamixelTransport>(dxl_port, 1000000);
         if (!dxl->open()) {
-            std::cerr << "[robotd] ERROR: DynamixelTransport failed to open '" << dxl_port
-                      << "'. Refusing to run with fabricated zero sensors; connect CM4 bus or use "
-                         "--transport shm for MuJoCo HIL.\n";
+            std::cerr << "[robotd] ERROR: DynamixelTransport failed to open '" << dxl_port << "'.\n";
             return 2;
         }
         transport = std::move(dxl);
+    } else if (transport_mode == "pollen_sock") {
+        auto ps = std::make_unique<microduck::PollenSocketBridgeTransport>(pollen_sock);
+        if (!ps->open()) {
+            std::cerr << "[robotd] ERROR: PollenSocketBridgeTransport failed to open '" << pollen_sock << "'.\n";
+            return 2;
+        }
+        transport = std::move(ps);
     } else if (transport_mode == "synthetic") {
         transport = std::make_unique<microduck::SyntheticBenchmarkTransport>(microduck::MOUTH_V1_DEFAULT_QPOS);
     } else {
         transport = std::make_unique<microduck::ShmSimTransport>(mem);
     }
 
+    microduck::FlightRecorder<512> flight_recorder;
+    std::atomic<bool> fault_dump_requested{false};
+    std::atomic<bool> observer_stop{false};
+
+    // Low-priority non-RT observer thread for heartbeat logging, systemd watchdog kicks, and async black-box dump
+    std::thread observer_thread([&]() {
+        uint64_t ticks_seen = 0;
+        while (!observer_stop.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+#ifndef _WIN32
+            sd_notify_raw("WATCHDOG=1");
+#endif
+            if (fault_dump_requested.exchange(false, std::memory_order_acq_rel) && !flight_log_path.empty()) {
+                flight_recorder.dump_csv(flight_log_path);
+            }
+            if (verbose_heartbeat) {
+                ++ticks_seen;
+                if (ticks_seen % 50 == 0) {
+                    RobotFeedback fb{};
+                    if (mem->feedback_channel.read(fb)) {
+                        std::cout << "[robotd] Heartbeat: tier=" << static_cast<int>(fb.safety_tier)
+                                  << " torque=" << static_cast<int>(fb.torque_enabled)
+                                  << " inf=" << fb.inference_us << "us"
+                                  << " jitter=" << fb.loop_jitter_us << "us"
+                                  << " overruns=" << fb.deadline_overrun_count
+                                  << " faults=0x" << std::hex << fb.fault_flags << std::dec << "\n";
+                    }
+                }
+            }
+        }
+    });
+
+#ifndef _WIN32
+    configure_linux_rt_thread(3, 80);
+    sd_notify_raw("READY=1");
+#endif
+
     MotionCommand cmd{};
     MotionCommand last_valid_cmd{};
     bool has_valid_cmd = false;
     RobotFeedback feedback{};
+    microduck::SafetySupervisor safety(scfg);
+    microduck::CosinePolicyBlender blender(10);
 
     std::array<float, MICRODUCK_NUM_DOFS> last_action{};
     std::array<float, MICRODUCK_NUM_DOFS> prev_target = microduck::MOUTH_V1_DEFAULT_QPOS;
-    bool prev_target_inited = false;
-    bool brownout_latched = false;
-    int brownout_low_ticks = 0;
-    bool fall_latched = false;
-    int upright_recovery_ticks = 0;
-    microduck::ProprioHistory5 hist5{};
-    constexpr float ACTION_SCALE = 1.0f;
-    std::vector<float> obs_vec(std::max<size_t>(65, policy.obs_dim()), 0.0f);
     std::array<float, MICRODUCK_NUM_DOFS> raw_action{};
+    std::array<float, MICRODUCK_NUM_DOFS> desired_target{};
+    std::array<float, MICRODUCK_NUM_DOFS> blended_target{};
+    std::array<float, MICRODUCK_NUM_DOFS> target_out{};
+    bool prev_target_inited = false;
+    bool prev_limp_state = false;
+    microduck::ProprioHistory5 hist5{};
+    std::array<float, 65> obs_65{};
+    std::array<float, microduck::ProprioHistory5::OBS_DIM> obs_330{};
 
-    std::cout << "[robotd] Real-time engine started ("
-              << (policy.is_onnx_active() ? "ONNXRuntime C++ active" : "portable PD fallback")
-              << ", hal=" << transport->backend_name()
-              << ", obs=" << policy.obs_dim() << ", dof=" << MICRODUCK_NUM_DOFS << ").\n";
-
-    constexpr auto LOOP_PERIOD = std::chrono::milliseconds(20); // Exact 50 Hz
-    constexpr uint64_t COMMAND_TIMEOUT_NS = 250'000'000;        // 250 ms watchdog
-
+    constexpr uint64_t PERIOD_NS = 20'000'000ull; // Exact 50 Hz
     uint64_t loop_count = 0;
-    auto next_wakeup = std::chrono::steady_clock::now();
+    uint32_t overrun_count = 0;
+    uint64_t next_wakeup_ns = get_time_ns() + PERIOD_NS;
 
-    while (g_running.load()) {
-        const uint64_t start_time = get_time_ns();
+    // Zero blocking I/O, zero heap allocations inside this 50 Hz RT loop!
+    while (g_running.load(std::memory_order_relaxed)) {
+        const uint64_t start_ns = get_time_ns();
 
-        // 1. Read causal sensors from HardwareTransport HAL (never fabricates zero state if invalid!)
+        // 1. Read causal sensors from HardwareTransport HAL
         microduck::HalSensorFrame sf{};
         bool sensor_ok = transport->read_sensors(sf) && sf.valid;
         if (sensor_ok) {
@@ -389,6 +503,7 @@ int main(int argc, char** argv) {
         }
         if (sensor_ok && !prev_target_inited) {
             prev_target = sf.joint_pos;
+            blender.reset(0, prev_target);
             prev_target_inited = true;
         }
 
@@ -398,27 +513,13 @@ int main(int argc, char** argv) {
             last_valid_cmd = latest_cmd;
             has_valid_cmd = true;
         }
-
         cmd = has_valid_cmd ? last_valid_cmd : MotionCommand{};
+        const bool want_v7 = (cmd.policy_mode == 1u) && (primary_is_v7 || secondary_v7_policy.is_onnx_active());
         const bool cmd_finite = std::isfinite(cmd.vx) && std::isfinite(cmd.vy) && std::isfinite(cmd.wz)
-            && std::isfinite(cmd.mouth_cmd)
-            && (!is_v7_330 || all_finite(cmd.cmd_75, MICRODUCK_V7_CMD_DIM));
-        const bool timed_out = !has_valid_cmd
-            || !cmd_finite
-            || cmd.timestamp_ns == 0
-            || (start_time > cmd.timestamp_ns && (start_time - cmd.timestamp_ns > COMMAND_TIMEOUT_NS));
-        const bool estop = (cmd.emergency_stop != 0);
+            && std::isfinite(cmd.roll_cmd) && std::isfinite(cmd.pitch_cmd) && std::isfinite(cmd.mouth_cmd)
+            && (!want_v7 || all_finite(cmd.cmd_75, MICRODUCK_V7_CMD_DIM));
 
-        if (!sensor_ok || timed_out || estop) {
-            cmd.vx = 0.0f;
-            cmd.vy = 0.0f;
-            cmd.wz = 0.0f;
-            cmd.roll_cmd = 0.0f;
-            cmd.pitch_cmd = 0.0f;
-            cmd.mouth_cmd = 0.0f;
-        }
-
-        // 3. Apply IMU gravity & gyro bias calibration + Schmitt brownout + 25 deg arrest / 58 deg fall latch
+        // 3. Calibration + deterministic 3-tier SafetySupervisor
         float grav[3] = {sf.grav[0], sf.grav[1], sf.grav[2]};
         float gyro[3] = {sf.gyro[0], sf.gyro[1], sf.gyro[2]};
         if (sensor_ok) {
@@ -426,95 +527,114 @@ int main(int argc, char** argv) {
             calib.apply_gyro_bias(gyro);
         }
         const float tilt_deg = sensor_ok ? microduck::compute_tilt_deg_from_grav(grav) : 180.0f;
-        if (sensor_ok) {
-            if (sf.battery_volts < BROWNOUT_HARD_COLLAPSE_V) {
-                brownout_low_ticks = BROWNOUT_PERSIST_TICKS;
-                brownout_latched = true;
-            } else if (sf.battery_volts < calib.brownout_cutoff_v) {
-                if (++brownout_low_ticks >= BROWNOUT_PERSIST_TICKS) {
-                    brownout_latched = true;
-                }
+        auto dec = safety.evaluate(start_ns, sensor_ok, sf, tilt_deg, has_valid_cmd, cmd_finite, cmd);
+
+        // Apply torque & damping profile transitions cleanly to HAL
+        if (dec.tier == microduck::SAFETY_LIMP_TORQUE_OFF) {
+            if (!dec.torque_enable) {
+                transport->emergency_limp();
             } else {
-                brownout_low_ticks = 0;
-                if (brownout_latched && sf.battery_volts >= calib.brownout_cutoff_v + BROWNOUT_HYSTERESIS_V) {
-                    brownout_latched = false;
-                }
+                transport->set_damping_profile(dec.kp_scale, dec.current_limit_ma);
             }
-            if (tilt_deg > FALL_LATCH_DEG) {
-                fall_latched = true;
-                upright_recovery_ticks = 0;
-            } else if (fall_latched) {
-                if (tilt_deg < FALL_CLEAR_DEG) {
-                    if (++upright_recovery_ticks >= FALL_CLEAR_TICKS) fall_latched = false;
-                } else {
-                    upright_recovery_ticks = 0;
-                }
+            if (!prev_limp_state) {
+                fault_dump_requested.store(true, std::memory_order_release);
             }
+            prev_limp_state = true;
+        } else {
+            if (prev_limp_state && dec.torque_enable) {
+                transport->set_torque_enable(true);
+            }
+            prev_limp_state = false;
+            transport->set_damping_profile(dec.kp_scale, dec.current_limit_ma);
         }
 
-        const bool tilt_arrest = sensor_ok && (tilt_deg > BALANCE_ARREST_DEG);
-        const bool arrest = (!sensor_ok) || estop || tilt_arrest || brownout_latched || fall_latched;
-        const bool hard_safe_override = (!sensor_ok) || estop || brownout_latched || fall_latched
-            || (is_v7_330 && (tilt_deg > V7_HARD_ARREST_DEG || timed_out || cmd.policy_mode != 1));
-        if (arrest) {
+        // 4. Policy mode selection, soft-arrest handover, & cosine cross-fade
+        uint8_t active_mode = want_v7 ? 1u : 0u;
+        if (dec.tier >= microduck::SAFETY_SOFT_ARREST) {
             cmd.vx = 0.0f;
             cmd.vy = 0.0f;
             cmd.wz = 0.0f;
+            cmd.roll_cmd = 0.0f;
+            cmd.pitch_cmd = 0.0f;
             cmd.mouth_cmd = 0.0f;
-            if (is_v7_330) {
+            // On soft arrest during v7 playback, hand over to 65-D velocity stand arrest if available!
+            if (active_mode == 1u && primary_is_vel && primary_policy.is_onnx_active()) {
+                active_mode = 0u;
+            } else if (active_mode == 1u) {
                 for (size_t k = 63; k < 69; ++k) cmd.cmd_75[k] = 0.0f;
             }
         }
+        blender.notify_mode(active_mode, prev_target);
 
-        for (int j = 0; j < MICRODUCK_NUM_DOFS; ++j) {
-            feedback.joint_pos[j] = sf.joint_pos[j];
-            feedback.joint_vel[j] = sf.joint_vel[j];
-        }
+        bool joint_clipped = false;
+        feedback.inference_us = 0.0f;
+        target_out = prev_target;
 
-        // 4-5. Assemble 65-D or 330-D observation, infer, and slew-clamp 15-DOF servo targets
-        std::array<float, MICRODUCK_NUM_DOFS> target_out = prev_target;
-        if (sensor_ok) {
-            if (is_v7_330) {
-                // Keep 5-tick proprioception ring buffer temporally fresh even across brief safety overrides
+        if (sensor_ok && dec.torque_enable) {
+            if (primary_is_v7 || secondary_v7_policy.is_onnx_active()) {
                 hist5.push_tick(gyro, grav, sf.joint_pos.data(), sf.joint_vel.data(), last_action.data(), calib);
             }
-            if (hard_safe_override) {
+            if (dec.force_neutral_targets) {
                 raw_action.fill(0.0f);
-                feedback.inference_us = 0.0f;
             } else {
-                std::fill(obs_vec.begin(), obs_vec.end(), 0.0f);
-                if (is_v7_330) {
-                    hist5.pack_obs_330(cmd.cmd_75, obs_vec.data());
+                microduck::OnnxPolicyRunner* active_pol = (active_mode == 1u)
+                    ? (primary_is_v7 ? &primary_policy : &secondary_v7_policy)
+                    : &primary_policy;
+                const uint64_t t_inf0 = get_time_ns();
+                bool inf_ok = true;
+                if (active_pol->obs_dim() == microduck::ProprioHistory5::OBS_DIM) {
+                    hist5.pack_obs_330(cmd.cmd_75, obs_330.data());
+                    inf_ok = active_pol->infer(obs_330.data(), obs_330.size(), raw_action.data(), raw_action.size());
                 } else {
                     const float cmd_vel[3] = {cmd.vx, cmd.vy, cmd.wz};
                     microduck::assemble_velocity_obs_65(
                         gyro, grav, sf.joint_pos.data(), sf.joint_vel.data(),
-                        last_action.data(), cmd_vel, calib, obs_vec.data(), cmd.mouth_cmd
+                        last_action.data(), cmd_vel, calib, obs_65.data(), cmd.mouth_cmd
                     );
+                    inf_ok = active_pol->infer(obs_65.data(), obs_65.size(), raw_action.data(), raw_action.size());
                 }
-                const uint64_t t_inf0 = get_time_ns();
-                policy.infer(obs_vec.data(), obs_vec.size(), raw_action.data(), raw_action.size());
                 feedback.inference_us = static_cast<float>(get_time_ns() - t_inf0) / 1000.0f;
-                if (!all_finite(raw_action.data(), raw_action.size())) {
-                    raw_action.fill(0.0f);
-                }
+                safety.report_onnx_result(inf_ok);
+                if (!inf_ok) raw_action.fill(0.0f);
             }
+
+            // Compute hard-limited target -> apply 10-tick cosine policy blend -> apply scaled slew cap
+            const float eff_slew = std::max(microduck::MIN_SAFE_SLEW_RAD, max_slew_rad * dec.slew_scale);
             microduck::compute_calibrated_targets_15(
-                raw_action.data(), prev_target.data(), calib, ACTION_SCALE, max_slew_rad, target_out.data()
+                raw_action.data(), prev_target.data(), calib, 1.0f, 0.0f, desired_target.data(), &joint_clipped, true
             );
+            blender.blend(desired_target, blended_target);
             for (int j = 0; j < MICRODUCK_NUM_DOFS; ++j) {
-                prev_target[j] = target_out[j];
-                last_action[j] = (target_out[j] - microduck::MOUTH_V1_DEFAULT_QPOS[j] - calib.joint_zero_offsets_rad[j]) / ACTION_SCALE;
-                feedback.joint_target[j] = prev_target[j];
+                const float d = std::clamp(blended_target[static_cast<size_t>(j)] - prev_target[static_cast<size_t>(j)], -eff_slew, eff_slew);
+                target_out[static_cast<size_t>(j)] = std::clamp(
+                    prev_target[static_cast<size_t>(j)] + d,
+                    microduck::MOUTH_V1_Q_MIN[static_cast<size_t>(j)],
+                    microduck::MOUTH_V1_Q_MAX[static_cast<size_t>(j)]
+                );
+                prev_target[static_cast<size_t>(j)] = target_out[static_cast<size_t>(j)];
+                last_action[static_cast<size_t>(j)] = target_out[static_cast<size_t>(j)]
+                    - microduck::MOUTH_V1_DEFAULT_QPOS[static_cast<size_t>(j)]
+                    - calib.joint_zero_offsets_rad[static_cast<size_t>(j)];
             }
             transport->write_targets(target_out);
-        } else {
-            feedback.inference_us = 0.0f;
-            for (int j = 0; j < MICRODUCK_NUM_DOFS; ++j) {
-                feedback.joint_target[j] = prev_target[j];
-            }
         }
 
+        if (joint_clipped) dec.fault_flags |= microduck::FAULT_JOINT_LIMIT_CLIP;
+
+        // 5. Measure loop duration, record overrun / jitter, populate SHM feedback + black-box ring buffer
+        const uint64_t end_ns = get_time_ns();
+        const float loop_us = static_cast<float>(end_ns - start_ns) / 1000.0f;
+        safety.report_loop_duration_us(loop_us);
+        if (loop_us > 20000.0f) ++overrun_count;
+
+        for (int j = 0; j < MICRODUCK_NUM_DOFS; ++j) {
+            feedback.joint_pos[j] = sf.joint_pos[static_cast<size_t>(j)];
+            feedback.joint_vel[j] = sf.joint_vel[static_cast<size_t>(j)];
+            feedback.joint_target[j] = prev_target[static_cast<size_t>(j)];
+            feedback.servo_temp_c[j] = sf.servo_temp_c[static_cast<size_t>(j)];
+            feedback.servo_current_ma[j] = sf.servo_current_ma[static_cast<size_t>(j)];
+            feedback.servo_hw_error[j] = sf.servo_hw_error[static_cast<size_t>(j)];
+        }
         feedback.projected_gravity[0] = grav[0];
         feedback.projected_gravity[1] = grav[1];
         feedback.projected_gravity[2] = grav[2];
@@ -522,36 +642,61 @@ int main(int argc, char** argv) {
         feedback.base_ang_vel[1] = gyro[1];
         feedback.base_ang_vel[2] = gyro[2];
         feedback.battery_volts = sf.battery_volts;
-        feedback.balance_arrest = arrest ? 1 : 0;
-        feedback.stability_state = arrest ? 2 : 0;
-        feedback.roughness_state = 0;
-        feedback.timestamp_ns = get_time_ns();
-
-        // 6. Publish feedback over ARMv8-safe lock-free SeqLock (zero blocking I/O in RT loop!)
+        feedback.safety_tier = static_cast<uint8_t>(dec.tier);
+        feedback.torque_enabled = dec.torque_enable ? 1u : 0u;
+        feedback.balance_arrest = (dec.tier >= microduck::SAFETY_SOFT_ARREST) ? 1u : 0u;
+        feedback.stability_state = (dec.tier == microduck::SAFETY_NORMAL) ? 0u : (dec.tier == microduck::SAFETY_SOFT_ARREST ? 1u : 2u);
+        feedback.roughness_state = 0u;
+        feedback.loop_jitter_us = loop_us;
+        feedback.deadline_overrun_count = overrun_count;
+        feedback.fault_flags = dec.fault_flags;
+        feedback.timestamp_ns = end_ns;
         mem->feedback_channel.write(feedback);
 
-        loop_count++;
-        if (verbose_heartbeat && (loop_count % 250 == 0)) {
-            std::cout << "[robotd] Heartbeat: loop " << loop_count
-                      << " | hal=" << transport->backend_name()
-                      << " sensor_ok=" << (sensor_ok ? 1 : 0)
-                      << " inf=" << feedback.inference_us << "us"
-                      << " arrest=" << static_cast<int>(feedback.balance_arrest) << "\n";
-        }
+        microduck::FlightFrame ff{};
+        ff.tick = loop_count;
+        ff.timestamp_ns = end_ns;
+        ff.fault_flags = dec.fault_flags;
+        ff.safety_tier = static_cast<uint8_t>(dec.tier);
+        ff.torque_enabled = dec.torque_enable ? 1u : 0u;
+        ff.policy_mode = active_mode;
+        ff.sensor_ok = sensor_ok ? 1u : 0u;
+        ff.tilt_deg = tilt_deg;
+        ff.battery_volts = sf.battery_volts;
+        ff.max_temp_c = dec.max_temp_c;
+        ff.max_current_ma = dec.max_current_ma;
+        ff.inference_us = feedback.inference_us;
+        ff.loop_jitter_us = loop_us;
+        ff.joint_pos = sf.joint_pos;
+        ff.joint_target = prev_target;
+        flight_recorder.record(ff);
 
-        if (max_ticks > 0 && loop_count >= max_ticks) {
-            break;
-        }
+        ++loop_count;
+        if (max_ticks > 0 && loop_count >= max_ticks) break;
 
-        next_wakeup += LOOP_PERIOD;
-        const auto now_tp = std::chrono::steady_clock::now();
-        if (next_wakeup < now_tp) {
-            next_wakeup = now_tp; // Resync cleanly after any deadline overrun without spin-burst
+        // 6. Deterministic absolute monotonic sleep (Linux clock_nanosleep TIMER_ABSTIME)
+        const uint64_t now_ns = get_time_ns();
+        if (now_ns >= next_wakeup_ns) {
+            next_wakeup_ns = now_ns + PERIOD_NS;
         } else {
-            std::this_thread::sleep_until(next_wakeup);
+#ifndef _WIN32
+            timespec ts{};
+            ts.tv_sec = static_cast<time_t>(next_wakeup_ns / 1'000'000'000ull);
+            ts.tv_nsec = static_cast<long>(next_wakeup_ns % 1'000'000'000ull);
+            (void)::clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+#else
+            std::this_thread::sleep_for(std::chrono::nanoseconds(next_wakeup_ns - now_ns));
+#endif
+            next_wakeup_ns += PERIOD_NS;
         }
     }
 
-    std::cout << "[robotd] Exiting cleanly.\n";
+    // Safe shutdown: disarm torque + flush black-box flight recorder cleanly
+    transport->emergency_limp();
+    observer_stop.store(true, std::memory_order_release);
+    if (observer_thread.joinable()) observer_thread.join();
+    if (!flight_log_path.empty()) {
+        flight_recorder.dump_csv(flight_log_path);
+    }
     return 0;
 }

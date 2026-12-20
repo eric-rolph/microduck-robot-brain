@@ -18,17 +18,26 @@ Run in your PowerShell terminal (where `colab` can write to ~/.config/colab-cli)
     .\scripts\launch_colab_v7_and_dagger.ps1 -Track both -Gpu L4
 #>
 param(
-    [ValidateSet("v7", "dagger", "both")]
+    [ValidateSet("v7", "dagger", "soccer_v5", "yolo_rknn", "both")]
     [string]$Track = "both",
     [ValidateSet("L4", "A100", "T4", "G4", "H100")]
     [string]$Gpu = "L4",
     [string[]]$FallbackGpus = @("A100", "L4", "G4", "T4"),
     [int]$V7Iters = 2400,
-    [string]$CkptPrefix = "v7_r14_unified",
+    [int]$DistillSteps = 3000,
+    [int]$StageIters = 150,
+    [int]$Seed = 77,
+    [string]$CkptPrefix = "v7_r22_sim2real",
     [string]$InitFromPrefix = "",
+    [string]$BcInitFromPrefix = "",
     [string]$V7SessionName = "duckmotion-v7",
     [switch]$StatelessAblation,
+    [switch]$TrueStateless126,
+    [switch]$ReuseSession,
     [int]$DaggerRounds = 6,
+    [int]$SoccerEpisodesPerRound = 30,
+    [string]$SoccerInitFromHf = "",
+    [int]$YoloEpochs = 45,
     [int]$PollSeconds = 15,
     [switch]$Detach
 )
@@ -341,7 +350,7 @@ if ($HfTok) { Write-Utf8NoBom -Path $HfTokPath -Text $HfTok.Trim() }
 $OverlayTar = Join-Path $env:TEMP "microduck_colab_overlay_${SafeSessTag}.tar.gz"
 if (Test-Path $OverlayTar) { Remove-Item -Force $OverlayTar }
 Invoke-Checked "pack overlay tar" {
-    tar --exclude="__pycache__" --exclude="*.pyc" --exclude="*.stl" -czf $OverlayTar microduck_brain duckmotion_factory scripts/colab_universal_duckmotion_v7_pi_fast.py scripts/colab_dagger_act_soccer_v4.py assets/emotions assets/worlds
+    tar --exclude="__pycache__" --exclude="*.pyc" --exclude="*.stl" -czf $OverlayTar microduck_brain duckmotion_factory scripts/colab_universal_duckmotion_v7_pi_fast.py scripts/colab_dagger_act_soccer_v4.py scripts/colab_dagger_act_soccer_v5.py scripts/colab_train_multiclass_yolo11n_rknn.py scripts/compile_and_eval_rknn_rk3566.py assets/emotions assets/worlds
 }
 
 $V7TrackPy = @'
@@ -375,12 +384,17 @@ if not Path("/content/microduck_rl").exists():
 run("uv sync --frozen || uv sync", cwd="/content/microduck_rl")
 run("uv pip install --python .venv/bin/python -q onnx onnxruntime onnxscript huggingface_hub scipy", cwd="/content/microduck_rl")
 iters = os.environ.get("V7_ITERS", "800")
-ckpt_prefix = os.environ.get("V7_CKPT_PREFIX", "v7_r14_unified")
-distill_steps = os.environ.get("V7_DISTILL_STEPS", "2500")
+ckpt_prefix = os.environ.get("V7_CKPT_PREFIX", "v7_r20_sim2real")
+distill_steps = os.environ.get("V7_DISTILL_STEPS", "3000")
+stage_iters = os.environ.get("V7_STAGE_ITERS", "150")
+seed = os.environ.get("V7_SEED", "77")
 init_pfx = os.environ.get("V7_INIT_FROM_PREFIX", "").strip()
 init_flag = f" --init-from-prefix {init_pfx}" if init_pfx else ""
+bc_init_pfx = os.environ.get("V7_BC_INIT_FROM_PREFIX", "").strip()
+bc_init_flag = f" --bc-init-from-prefix {bc_init_pfx}" if bc_init_pfx else ""
 stateless_flag = " --stateless-ablation" if os.environ.get("V7_STATELESS_ABLATION", "0").strip() == "1" else ""
-run(f"PYTHONPATH=/content/repo:/content/microduck_rl .venv/bin/python /content/repo/scripts/colab_universal_duckmotion_v7_pi_fast.py --iters {iters} --distill-steps {distill_steps} --ckpt-prefix {ckpt_prefix}{init_flag}{stateless_flag}", cwd="/content/microduck_rl")
+true126_flag = " --true-stateless-126" if os.environ.get("V7_TRUE_STATELESS_126", "0").strip() == "1" else ""
+run(f"PYTHONPATH=/content/repo:/content/microduck_rl .venv/bin/python /content/repo/scripts/colab_universal_duckmotion_v7_pi_fast.py --iters {iters} --stage-iters {stage_iters} --distill-steps {distill_steps} --seed {seed} --ckpt-prefix {ckpt_prefix}{init_flag}{bc_init_flag}{stateless_flag}{true126_flag}", cwd="/content/microduck_rl")
 '@
 
 $DaggerTrackPy = @'
@@ -413,28 +427,138 @@ run("nvidia-smi")
 if not Path("/content/repo").exists():
     run("git clone --depth 1 https://github.com/eric-rolph/microduck-robot-brain.git /content/repo")
 run("tar -xzf /content/microduck_colab_overlay.tar.gz -C /content/repo && rm -f /content/microduck_colab_overlay.tar.gz")
-run("pip install -q mujoco scipy onnx onnxruntime onnxscript pillow huggingface_hub supervision opencv-python-headless && pip install -q --no-deps -e /content/repo", cwd="/content/repo")
+run("pip install -q mujoco scipy onnx onnxruntime onnxscript pillow huggingface_hub supervision trackers opencv-python-headless && pip install -q --no-deps -e /content/repo", cwd="/content/repo")
 rounds = os.environ.get("DAGGER_ROUNDS", "5")
 run(f"python3 scripts/colab_dagger_act_soccer_v4.py --rounds {rounds} --upload-hf", cwd="/content/repo")
 '@
 
+$SoccerV5TrackPy = @'
+import os, subprocess, sys
+from pathlib import Path
+
+os.environ["PYTHONUNBUFFERED"] = "1"
+os.environ["MUJOCO_GL"] = "egl"
+nv_egl = Path("/usr/lib64-nvidia/libEGL_nvidia.so.0")
+if nv_egl.is_file():
+    egl_dir = Path("/usr/share/glvnd/egl_vendor.d")
+    egl_dir.mkdir(parents=True, exist_ok=True)
+    (egl_dir / "10_nvidia.json").write_text(
+        '{"file_format_version":"1.0.0","ICD":{"library_path":"/usr/lib64-nvidia/libEGL_nvidia.so.0"}}\n',
+        encoding="utf-8",
+    )
+
+tok_p = Path("/content/.hf_tok")
+if tok_p.is_file():
+    os.environ["HF_TOKEN"] = tok_p.read_text(encoding="utf-8").strip()
+
+def run(cmd: str, cwd: str | None = None) -> None:
+    print(f"\n>>> $ {cmd}", flush=True)
+    rc = subprocess.call(cmd, shell=True, cwd=cwd, env=os.environ.copy())
+    if rc != 0:
+        raise SystemExit(rc)
+
+run("nvidia-smi")
+if not Path("/content/repo").exists():
+    run("git clone --depth 1 https://github.com/eric-rolph/microduck-robot-brain.git /content/repo")
+run("tar -xzf /content/microduck_colab_overlay.tar.gz -C /content/repo && rm -f /content/microduck_colab_overlay.tar.gz")
+run("pip install -q mujoco scipy onnx onnxruntime onnxscript pillow huggingface_hub supervision trackers opencv-python-headless && pip install -q --no-deps -e /content/repo", cwd="/content/repo")
+rounds = os.environ.get("DAGGER_ROUNDS", "6")
+eps = os.environ.get("SOCCER_EPS_PER_ROUND", "30")
+init_hf = os.environ.get("SOCCER_INIT_FROM_HF", "").strip()
+init_flag = f" --init-from-hf {init_hf}" if init_hf else ""
+run(f"python3 scripts/colab_dagger_act_soccer_v5.py --out-dir output/dagger_act_soccer_v5 --rounds {rounds} --episodes-per-round {eps} --eval-episodes 30 --ood-episodes 10{init_flag} --upload-hf", cwd="/content/repo")
+'@
+
+$YoloRknnTrackPy = @'
+import os, subprocess, sys
+from pathlib import Path
+
+os.environ["PYTHONUNBUFFERED"] = "1"
+os.environ["MUJOCO_GL"] = "egl"
+nv_egl = Path("/usr/lib64-nvidia/libEGL_nvidia.so.0")
+if nv_egl.is_file():
+    egl_dir = Path("/usr/share/glvnd/egl_vendor.d")
+    egl_dir.mkdir(parents=True, exist_ok=True)
+    (egl_dir / "10_nvidia.json").write_text(
+        '{"file_format_version":"1.0.0","ICD":{"library_path":"/usr/lib64-nvidia/libEGL_nvidia.so.0"}}\n',
+        encoding="utf-8",
+    )
+
+tok_p = Path("/content/.hf_tok")
+if tok_p.is_file():
+    os.environ["HF_TOKEN"] = tok_p.read_text(encoding="utf-8").strip()
+
+def run(cmd: str, cwd: str | None = None) -> None:
+    print(f"\n>>> $ {cmd}", flush=True)
+    rc = subprocess.call(cmd, shell=True, cwd=cwd, env=os.environ.copy())
+    if rc != 0:
+        raise SystemExit(rc)
+
+run("nvidia-smi")
+if not Path("/content/repo").exists():
+    run("git clone --depth 1 https://github.com/eric-rolph/microduck-robot-brain.git /content/repo")
+run("tar -xzf /content/microduck_colab_overlay.tar.gz -C /content/repo && rm -f /content/microduck_colab_overlay.tar.gz")
+run("pip install -q mujoco scipy onnx onnxruntime onnxscript pillow huggingface_hub supervision trackers opencv-python-headless ultralytics && pip install -q --no-deps -e /content/repo", cwd="/content/repo")
+epochs = os.environ.get("YOLO_EPOCHS", "45")
+run(f"python3 scripts/colab_train_multiclass_yolo11n_rknn.py --out-dir output/rk3566_detector_v2 --train-frames 2400 --val-frames 400 --calib-frames 128 --epochs {epochs} --skip-rknn", cwd="/content/repo")
+# Compile REAL RK3566 .rknn + run RKNN NPU simulator mAP50-95 in an isolated Python 3.10 venv (zero numpy/onnx conflict!)
+rknn_setup = (
+    "which uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; "
+    "export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\"; "
+    "uv venv --python 3.10 /content/rknn_env && "
+    "uv pip install --python /content/rknn_env/bin/python 'setuptools<71' 'numpy<2' pillow 'onnx==1.16.1' rknn-toolkit2 && "
+    "/content/rknn_env/bin/python scripts/compile_and_eval_rknn_rk3566.py --out-dir output/rk3566_detector_v2"
+)
+rc_rknn = subprocess.call(rknn_setup, shell=True, cwd="/content/repo")
+print(f"[track-c] Isolated RKNN compile+sim exit={rc_rknn}", flush=True)
+# Upload ALL artifacts (including real .rknn and updated rk3566_detector_manifest.json) to HF!
+upload_py = """
+import os
+from pathlib import Path
+from huggingface_hub import HfApi
+tok = os.environ.get("HF_TOKEN") or (Path("/content/.hf_tok").read_text().strip() if Path("/content/.hf_tok").is_file() else "")
+if tok:
+    api = HfApi(token=tok)
+    out = Path("/content/repo/output/rk3566_detector_v2")
+    for fn in ("head_camera_detector_v2_320.onnx", "head_camera_detector_v2_320_int8.onnx", "convert_to_rknn_rk3566.py", "calib_images.txt", "rk3566_detector_manifest.json", "head_camera_detector_v2_rk3566_int8.rknn"):
+        p = out / fn
+        if p.is_file():
+            api.upload_file(path_or_fileobj=str(p), path_in_repo=f"rk3566_detector_v2/{fn}", repo_id="SilentMrE/microduck-v4-checkpoints", repo_type="model")
+    print("[track-c] Uploaded full detector v2 + RKNN bundle to SilentMrE/microduck-v4-checkpoints/rk3566_detector_v2/", flush=True)
+"""
+subprocess.call([sys.executable, "-c", upload_py], cwd="/content/repo")
+'@
+
 try {
     if ($Track -in @("v7", "both")) {
-        Write-Host "`n=== Launching Track 1: Universal DuckMotion $CkptPrefix (session=$V7SessionName, preferred=$Gpu, $V7Iters iters, stateless=$StatelessAblation) ===" -ForegroundColor Yellow
-        $usedGpu = New-ColabSessionWithFallback -SessionName $V7SessionName -PreferredGpu $Gpu -Fallbacks $FallbackGpus
+        Write-Host "`n=== Launching Track 1: Universal DuckMotion $CkptPrefix (session=$V7SessionName, preferred=$Gpu, $V7Iters iters, stateless=$StatelessAblation, reuse=$ReuseSession) ===" -ForegroundColor Yellow
+        if (-not $ReuseSession) {
+            $usedGpu = New-ColabSessionWithFallback -SessionName $V7SessionName -PreferredGpu $Gpu -Fallbacks $FallbackGpus
+        } else {
+            Write-Host "[launcher] Reusing warm Colab session '$V7SessionName'..." -ForegroundColor Green
+        }
         try {
             if (Test-Path $HfTokPath) { Invoke-Checked "upload hf_tok" { & $ColabBin upload -s $V7SessionName $HfTokPath /content/.hf_tok } }
             Invoke-Checked "upload overlay" { & $ColabBin upload -s $V7SessionName $OverlayTar /content/microduck_colab_overlay.tar.gz }
-            $v7Envs = @("V7_ITERS=$V7Iters", "V7_CKPT_PREFIX=$CkptPrefix")
-            if ($InitFromPrefix) { $v7Envs += "V7_INIT_FROM_PREFIX=$InitFromPrefix" }
-            if ($StatelessAblation) { $v7Envs += "V7_STATELESS_ABLATION=1" }
+            $v7Envs = @(
+                "V7_ITERS=$V7Iters",
+                "V7_CKPT_PREFIX=$CkptPrefix",
+                "V7_DISTILL_STEPS=$DistillSteps",
+                "V7_STAGE_ITERS=$StageIters",
+                "V7_SEED=$Seed",
+                "V7_INIT_FROM_PREFIX=$InitFromPrefix",
+                "V7_BC_INIT_FROM_PREFIX=$BcInitFromPrefix",
+                "V7_STATELESS_ABLATION=$(if ($StatelessAblation) { '1' } else { '0' })",
+                "V7_TRUE_STATELESS_126=$(if ($TrueStateless126) { '1' } else { '0' })"
+            )
             Invoke-ColabDetachedTrack -SessionName $V7SessionName -TrackScriptPy $V7TrackPy -EnvPairs $v7Envs | Out-Null
             if (-not $Detach) {
                 Restore-ColabSessionEntryIfPruned -SessionName $V7SessionName
-                $outOnnx = if ($StatelessAblation) { "output/${CkptPrefix}.onnx" } else { "output/universal_duckmotion_v7_pi_fast.onnx" }
-                $outAudit = if ($StatelessAblation) { "output/${CkptPrefix}_audit.json" } else { "output/v7_honest_motion_audit.json" }
+                $isAbl = ($StatelessAblation -or $TrueStateless126)
+                $outOnnx = if ($isAbl) { "output/${CkptPrefix}.onnx" } else { "output/universal_duckmotion_v7_pi_fast.onnx" }
+                $outAudit = if ($isAbl) { "output/${CkptPrefix}_audit.json" } else { "output/v7_honest_motion_audit.json" }
                 Invoke-Checked "download v7 onnx" { & $ColabBin download -s $V7SessionName /content/universal_duckmotion_v7_work/universal_duckmotion_v7_pi_fast.onnx $outOnnx }
-                if (-not $StatelessAblation) {
+                if (-not $isAbl) {
                     try { & $ColabBin download -s $V7SessionName /content/universal_duckmotion_v7_work/universal_duckmotion_v7_teacher.onnx output/universal_duckmotion_v7_teacher.onnx } catch {}
                 }
                 Invoke-Checked "download v7 audit" { & $ColabBin download -s $V7SessionName /content/universal_duckmotion_v7_work/v7_honest_motion_audit.json $outAudit }
@@ -463,6 +587,62 @@ try {
             if (-not $Detach) {
                 Restore-ColabSessionEntryIfPruned -SessionName "dagger-soccer-v4"
                 & $ColabBin stop -s dagger-soccer-v4
+            }
+        }
+    }
+
+    if ($Track -eq "soccer_v5") {
+        $sessName = if ($V7SessionName -and $V7SessionName -ne "duckmotion-v7") { $V7SessionName } else { "soccer-v5" }
+        Write-Host "`n=== Launching Track B: Hierarchical Visual-DR Soccer v5 (session=$sessName, preferred=$Gpu, $DaggerRounds rounds x $SoccerEpisodesPerRound eps) ===" -ForegroundColor Yellow
+        if (-not $ReuseSession) {
+            $usedGpuS = New-ColabSessionWithFallback -SessionName $sessName -PreferredGpu $Gpu -Fallbacks $FallbackGpus
+        }
+        try {
+            if (Test-Path $HfTokPath) { Invoke-Checked "upload hf_tok" { & $ColabBin upload -s $sessName $HfTokPath /content/.hf_tok } }
+            Invoke-Checked "upload overlay" { & $ColabBin upload -s $sessName $OverlayTar /content/microduck_colab_overlay.tar.gz }
+            $soccerEnvs = @("DAGGER_ROUNDS=$DaggerRounds", "SOCCER_EPS_PER_ROUND=$SoccerEpisodesPerRound")
+            if ($SoccerInitFromHf) { $soccerEnvs += "SOCCER_INIT_FROM_HF=$SoccerInitFromHf" }
+            Invoke-ColabDetachedTrack -SessionName $sessName -TrackScriptPy $SoccerV5TrackPy -EnvPairs $soccerEnvs | Out-Null
+            if (-not $Detach) {
+                Restore-ColabSessionEntryIfPruned -SessionName $sessName
+                New-Item -ItemType Directory -Force -Path "models/colab_distilled/dagger_act_soccer_v5" | Out-Null
+                Invoke-Checked "download soccer_v5 onnx" { & $ColabBin download -s $sessName /content/repo/output/dagger_act_soccer_v5/headcam_act_soccer_policy_v5.onnx models/colab_distilled/dagger_act_soccer_v5/headcam_act_soccer_policy_v5.onnx }
+                Invoke-Checked "download soccer_v5 summary" { & $ColabBin download -s $sessName /content/repo/output/dagger_act_soccer_v5/dagger_act_soccer_v5_summary.json models/colab_distilled/dagger_act_soccer_v5/dagger_act_soccer_v5_summary.json }
+            }
+        } finally {
+            if (-not $Detach) {
+                Restore-ColabSessionEntryIfPruned -SessionName $sessName
+                & $ColabBin stop -s $sessName
+            }
+        }
+    }
+
+    if ($Track -eq "yolo_rknn") {
+        $sessName = if ($V7SessionName -and $V7SessionName -ne "duckmotion-v7") { $V7SessionName } else { "yolo11n-rknn" }
+        Write-Host "`n=== Launching Track C: Multi-Class YOLO11n 320x320 + Static INT8 + Real RK3566 RKNN (session=$sessName, preferred=$Gpu, $YoloEpochs epochs) ===" -ForegroundColor Yellow
+        if (-not $ReuseSession) {
+            $usedGpuY = New-ColabSessionWithFallback -SessionName $sessName -PreferredGpu $Gpu -Fallbacks $FallbackGpus
+        }
+        try {
+            if (Test-Path $HfTokPath) { Invoke-Checked "upload hf_tok" { & $ColabBin upload -s $sessName $HfTokPath /content/.hf_tok } }
+            Invoke-Checked "upload overlay" { & $ColabBin upload -s $sessName $OverlayTar /content/microduck_colab_overlay.tar.gz }
+            Invoke-ColabDetachedTrack -SessionName $sessName -TrackScriptPy $YoloRknnTrackPy -EnvPairs @("YOLO_EPOCHS=$YoloEpochs") | Out-Null
+            if (-not $Detach) {
+                Restore-ColabSessionEntryIfPruned -SessionName $sessName
+                New-Item -ItemType Directory -Force -Path "models/rk3566_detector_v2" | Out-Null
+                New-Item -ItemType Directory -Force -Path "output/rk3566_export" | Out-Null
+                Invoke-Checked "download yolo fp32 onnx" { & $ColabBin download -s $sessName /content/repo/output/rk3566_detector_v2/head_camera_detector_v2_320.onnx models/rk3566_detector_v2/head_camera_detector_v2_320.onnx }
+                Invoke-Checked "download yolo int8 onnx" { & $ColabBin download -s $sessName /content/repo/output/rk3566_detector_v2/head_camera_detector_v2_320_int8.onnx models/rk3566_detector_v2/head_camera_detector_v2_320_int8.onnx }
+                Invoke-Checked "download yolo summary" { & $ColabBin download -s $sessName /content/repo/output/rk3566_detector_v2/rk3566_detector_manifest.json models/rk3566_detector_v2/rk3566_detector_manifest.json }
+                try { & $ColabBin download -s $sessName /content/repo/output/rk3566_detector_v2/convert_to_rknn_rk3566.py models/rk3566_detector_v2/convert_to_rknn_rk3566.py } catch {}
+                try { & $ColabBin download -s $sessName /content/repo/output/rk3566_detector_v2/calib_images.txt models/rk3566_detector_v2/calib_images.txt } catch {}
+                try { & $ColabBin download -s $sessName /content/repo/output/rk3566_detector_v2/head_camera_detector_v2_rk3566_int8.rknn models/rk3566_detector_v2/head_camera_detector_v2_rk3566_int8.rknn } catch {}
+                Copy-Item -Force models/rk3566_detector_v2/* output/rk3566_export/ -ErrorAction SilentlyContinue
+            }
+        } finally {
+            if (-not $Detach) {
+                Restore-ColabSessionEntryIfPruned -SessionName $sessName
+                & $ColabBin stop -s $sessName
             }
         }
     }

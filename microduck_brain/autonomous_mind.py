@@ -17,10 +17,13 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import json
+from pathlib import Path
 from typing import Any, Literal, Optional
 import uuid
 
-from .cognitive_memory import EpisodicMemory, ObjectiveTelemetryLedger
+from .cognitive_memory import EpisodicMemory, ObjectiveTelemetryLedger, _atomic_write_json
+from .logit_masking import mask_invalid_actions
 from .world_state import WorldState
 
 ObjectiveSource = Literal["SAFETY", "VERBAL_COMMAND", "PERCEPTION_EVENT", "INTRINSIC_DRIVE"]
@@ -38,11 +41,37 @@ MoodName = Literal[
 
 # High-torque acrobatic steps that must be throttled when servos are warm or battery is low
 HIGH_TORQUE_STEPS: set[str] = {"SOMERSAULT", "KICK_BALL", "SPIN"}
-# Physically non-interruptible steps (wait for upright landing unless E-STOP/FALL fires)
-LATCHED_STEPS: set[str] = {"SOMERSAULT", "KICK_BALL", "BEAK_BOOP", "FALL_RECOVER"}
+# Physically non-interruptible steps (only ballistic flight may defer non-ESTOP/non-FALL safety!)
+LATCHED_STEPS: set[str] = {"SOMERSAULT", "KICK_BALL", "FALL_RECOVER"}
 # Closed-loop retryable motor steps (re-attempt on verified miss before abandoning)
-RETRYABLE_STEPS: set[str] = {"APPROACH_BALL", "KICK_BALL", "BEAK_BOOP", "FALL_RECOVER"}
+RETRYABLE_STEPS: set[str] = {"APPROACH_BALL", "KICK_BALL", "BEAK_BOOP", "FALL_RECOVER", "REPOSITION_OPEN_SPACE"}
 SOMERSAULT_MIN_CLEARANCE_M: float = 1.15
+ACROBATIC_MAX_LAUNCH_TILT_DEG: float = 18.0
+ACROBATIC_MAX_LAUNCH_GYRO_RAD_S: float = 1.2
+
+# Canonical action vocabulary for `mask_invalid_actions` safety-mask enforcement
+_STEP_TO_MASK_ACTION: dict[str, str] = {
+    "STOP": "STOP",
+    "SAFE_SLEEP": "SIT",
+    "REST_CROUCH": "SIT",
+    "STABILIZE_UPRIGHT": "STOP",
+    "SOMERSAULT": "SOMERSAULT",
+    "KICK_BALL": "KICK",
+    "SPIN": "SPIN",
+    "PATROL": "WALK",
+    "NAVIGATE_TO": "WALK",
+    "APPROACH_BALL": "WALK",
+    "AVOID_OBSTACLE": "AVOID",
+    "REPOSITION_OPEN_SPACE": "TURN",
+    "GREET_HUMAN": "GREET",
+    "SCAN_ROOM": "SCAN",
+    "DEEP_BOW": "BOW",
+    "DUCKMOTION_MOOD": "MOOD",
+    "BEAK_BOOP": "BOOP",
+    "FALL_RECOVER": "RECOVER",
+    "TURN_TO_SOUND": "TURN",
+}
+_MASK_VOCAB: list[str] = sorted(set(_STEP_TO_MASK_ACTION.values()))
 
 
 def active_policy_for_step(step: "BehaviorStep") -> tuple[str, str]:
@@ -57,7 +86,7 @@ def active_policy_for_step(step: "BehaviorStep") -> tuple[str, str]:
         return ("Spin RL", "spin_mouth_v1 · 50 Hz")
     if step.kind == "DUCKMOTION_MOOD":
         mood_label = (step.target or "bow").replace("proud_bow", "bow").replace("_", " ").title()
-        return (f"DuckMotion {mood_label}", "universal_v4 · 50 Hz")
+        return (f"DuckMotion {mood_label}", "universal_v7_pi_fast · 50 Hz")
     return ("Locomotion RL", "velocity_mouth_v1 · 50 Hz")
 
 
@@ -76,6 +105,8 @@ class BehaviorStep:
     def describe(self) -> str:
         if self.kind == "REPOSITION_OPEN_SPACE":
             return "line up on the open floor"
+        if self.kind == "STABILIZE_UPRIGHT":
+            return "steady my balance upright"
         if self.kind == "NAVIGATE_TO":
             gx = float(self.params.get("x", 0.0))
             gy = float(self.params.get("y", 0.0))
@@ -217,6 +248,8 @@ class AutonomousDuckMind:
         self.active_objective: Optional[Objective] = None
         self.mission_queue: list[Objective] = []  # Verbal + paused resumable missions
         self.estop_active: bool = False
+        self.ballistic_flight_active: bool = False  # True ONLY during airborne SOMERSAULT frames 0..65
+        self.last_refusal_message: Optional[str] = None
         self.last_priority_board: list[dict[str, Any]] = []
 
         self.mind_change_log: deque[dict[str, Any]] = deque(maxlen=40)
@@ -321,6 +354,7 @@ class AutonomousDuckMind:
         *,
         detail: str = "",
         now_s: Optional[float] = None,
+        executed_step_kind: Optional[str] = None,
     ) -> None:
         """Inform the cognitive mind that the active motor step finished or failed."""
         t = self.now_s if now_s is None else float(now_s)
@@ -328,22 +362,24 @@ class AutonomousDuckMind:
         if obj is None:
             return
         step = obj.current_step
+        actual_kind = executed_step_kind or (step.kind if step is not None else "")
+        adapted_from = step.params.get("adapted_from") if (step is not None and isinstance(step.params, dict)) else None
         if outcome == "SUCCESS":
             self.drives.satisfaction = min(1.0, self.drives.satisfaction + 0.14)
-            if step and step.kind in ("BEAK_BOOP", "KICK_BALL"):
+            if actual_kind in ("BEAK_BOOP", "KICK_BALL"):
                 self._last_ball_play_ts = t
                 self.drives.playfulness = max(0.15, self.drives.playfulness - 0.18)
-            elif step and step.kind == "GREET_HUMAN":
+            elif actual_kind == "GREET_HUMAN":
                 self._last_human_greet_ts = t
-            elif step and step.kind == "AVOID_OBSTACLE":
+            elif actual_kind == "AVOID_OBSTACLE":
                 self._last_hazard_avoid_ts = t
-            elif step and step.kind == "REST_CROUCH":
+            elif actual_kind == "REST_CROUCH":
                 self.drives.fatigue = max(0.05, self.drives.fatigue - 0.35)
-            elif step and step.kind == "DUCKMOTION_MOOD":
+            elif actual_kind == "DUCKMOTION_MOOD":
                 self._last_mood_express_ts = t
-            elif step and step.kind == "SOMERSAULT":
-                # Autonomous showmanship: after sticking a somersault (when not already followed by a bow/mood
-                # and when not thermally throttled), Microduck decides on its own to take a bow!
+            elif actual_kind == "SOMERSAULT" and adapted_from is None:
+                # Autonomous showmanship: after sticking a real (non-thermally-downgraded) somersault,
+                # Microduck decides on its own to take a bow!
                 has_upcoming_mood = any(s.kind in ("DUCKMOTION_MOOD", "DEEP_BOW") for s in obj.remaining_steps)
                 if (not has_upcoming_mood) and self.drives.fatigue < 0.70:
                     obj.steps.insert(
@@ -360,6 +396,7 @@ class AutonomousDuckMind:
 
             self.telemetry_ledger.on_step_succeeded(obj.objective_id)
             if step is not None:
+                ep_detail = detail or (f"adapted_from_{adapted_from}" if adapted_from else actual_kind)
                 self.episodic_memory.record_episode(
                     t_s=t,
                     kind="STEP_DONE",
@@ -367,9 +404,9 @@ class AutonomousDuckMind:
                     outcome="SUCCESS",
                     location_xy=self._last_pose_xy,
                     target=step.target,
-                    detail=detail or step.kind,
+                    detail=ep_detail,
                     mood=self.mood,
-                    skill_key=step.kind,
+                    skill_key=actual_kind,
                 )
 
             obj.step_index += 1
@@ -418,6 +455,9 @@ class AutonomousDuckMind:
                 elif step.kind == "APPROACH_BALL" and detail == "ball_not_visible":
                     # Insert a short targeted scan before retrying approach so we re-acquire the landmark
                     step.duration_s = max(step.duration_s, 4.0)
+                elif step.kind == "REPOSITION_OPEN_SPACE":
+                    # Continue sweeping around the compass in the same direction instead of reversing back toward the wall!
+                    step.duration_s = max(step.duration_s, 3.2)
                 obj.step_started_ts = t
                 self._log_mind_change(
                     t,
@@ -427,7 +467,14 @@ class AutonomousDuckMind:
                 )
                 return
 
-            # Exhausted retries or non-retryable failure -> record disappointment and move on cleanly
+            # Exhausted retries or non-retryable failure -> record disappointment & refusal if clearance blocked
+            if step is not None and (
+                detail.startswith("insufficient_clearance") or step.kind == "REPOSITION_OPEN_SPACE"
+            ):
+                self.last_refusal_message = (
+                    f"I cannot safely complete '{obj.title}' here — insufficient open floor clearance "
+                    f"({detail or 'blocked'})."
+                )
             self.drives.satisfaction = max(0.0, self.drives.satisfaction - 0.18)
             self.drives.caution = min(1.0, self.drives.caution + 0.15)
             self.telemetry_ledger.on_objective_finished(
@@ -703,8 +750,7 @@ class AutonomousDuckMind:
             title="Rest & Cool Servos",
             source="INTRINSIC_DRIVE",
             steps=[
-                BehaviorStep(kind="DUCKMOTION_MOOD", target="tired", duration_s=2.4, voice_cue="sigh"),
-                BehaviorStep(kind="REST_CROUCH", duration_s=4.0, voice_cue="coo"),
+                BehaviorStep(kind="REST_CROUCH", duration_s=4.5, voice_cue="sigh"),
             ],
             base_priority=min(88.0, rest_prio),
             reason=f"Fatigue={self.drives.fatigue:.2f}, temp={world.servo_max_temp_c:.1f}C, batt={world.battery_percent:.0f}%",
@@ -729,8 +775,14 @@ class AutonomousDuckMind:
             dedup_key="drive_explore",
         ))
 
-        # 3. Expressive DuckMotion mood flourish when well-rested
-        if (now_s - self._last_mood_express_ts > 16.0) and self.drives.fatigue < 0.60:
+        # 3. Expressive DuckMotion mood flourish when well-rested AND in open floor space
+        if (
+            (now_s - self._last_mood_express_ts > 16.0)
+            and self.drives.fatigue < 0.60
+            and not world.obstacle_close
+            and world.forward_clearance_m > 0.65
+            and min(world.tof_left_clearance_m, world.tof_right_clearance_m) > 0.55
+        ):
             dm_mood = "proud_strut" if self.mood == "PROUD" else ("shy" if self.mood == "SHY" else "excited")
             cands.append(Objective(
                 title=f"Express {self.mood.title()} Mood",
@@ -744,10 +796,36 @@ class AutonomousDuckMind:
             ))
         return cands
 
-    def score_objective(self, obj: Objective, world: WorldState, *, is_active: bool = False) -> float:
-        """Compute live dynamic priority score for an objective given drives, health, and commitment."""
-        score = float(obj.base_priority)
+    def _objective_tier(self, obj: Objective, *, is_active: bool = False) -> int:
+        """Strict lexicographic arbitration tier (higher tier ALWAYS preempts lower tier):
+          4 = SAFETY E-STOP
+          3 = SAFETY (FALL > CLIFF/HAZARD > BROWNOUT/THERMAL_CRIT) — and mid-air ballistic SOMERSAULT only
+          2 = URGENT VERBAL_COMMAND
+          1 = NORMAL VERBAL_COMMAND
+          0 = PERCEPTION_EVENT & INTRINSIC_DRIVE
+        """
+        if obj.source == "SAFETY":
+            return 4 if obj.dedup_key == "safety_estop" else 3
+        # ONLY genuinely airborne ballistic SOMERSAULT (frames 0..65) may defer non-ESTOP/non-FALL safety
+        st = obj.current_step
+        if is_active and self.ballistic_flight_active and st is not None and st.kind == "SOMERSAULT":
+            return 3
+        if obj.source == "VERBAL_COMMAND":
+            return 2 if obj.urgent else 1
+        return 0
 
+    def rank_objective(self, obj: Objective, world: WorldState, *, is_active: bool = False) -> tuple[int, float, float]:
+        """Compute strict lexicographic rank `(tier_rank, sub_score, recency_tiebreak)`."""
+        tier = self._objective_tier(obj, is_active=is_active)
+        if obj.source == "SAFETY":
+            # Strict safety hierarchy: ESTOP (100) > FALL (98) > CLIFF/HAZARD (96) > BROWNOUT/THERMAL (95)
+            return (tier, round(float(obj.base_priority), 2), float(obj.created_ts))
+        st = obj.current_step
+        if tier == 3 and is_active and self.ballistic_flight_active and st is not None and st.kind == "SOMERSAULT":
+            # Above cliff/thermal (96/95) so landing finishes safely, strictly BELOW FALL (98) and ESTOP (Tier 4)!
+            return (3, 97.0, float(obj.created_ts))
+
+        score = float(obj.base_priority)
         if obj.source == "PERCEPTION_EVENT":
             if obj.dedup_key == "percept_ball":
                 score += 12.0 * self.drives.playfulness + 8.0 * self.drives.curiosity - 18.0 * self.drives.fatigue
@@ -756,22 +834,31 @@ class AutonomousDuckMind:
             elif obj.dedup_key == "percept_sound":
                 score += 8.0 * self.drives.curiosity + 6.0 * self.drives.caution
         elif obj.source == "VERBAL_COMMAND":
-            # Verbal missions outrank idle drives & normal curiosity, with urgent boost
             if obj.urgent:
                 score = max(score, 90.0)
 
-        # Penalize high-torque objectives if servos are warm or battery is low
-        st = obj.current_step
-        if st and st.kind in HIGH_TORQUE_STEPS and (world.is_thermal_warn or world.battery_percent < 20.0):
-            if obj.source != "SAFETY":
-                score -= 22.0
+        # Causal episodic memory feedback: downweight repeatedly failing autonomous actions & raise caution
+        if st is not None and obj.source in ("PERCEPTION_EVENT", "INTRINSIC_DRIVE"):
+            recent_fails = self.episodic_memory.recent_failures(st.kind, now_s=self.now_s, window_s=60.0)
+            if recent_fails > 0:
+                score -= 10.0 * min(3, recent_fails)
 
+        # Penalize high-torque objectives if servos are warm or battery is low
+        if st and st.kind in HIGH_TORQUE_STEPS and (world.is_thermal_warn or world.battery_percent < 20.0):
+            score -= 22.0
+
+        # Commitment hysteresis applies ONLY within the same lexicographic tier (never crosses into SAFETY!)
         if is_active:
             score += self.COMMITMENT_HYSTERESIS
             if obj.is_latched_step():
                 score += self.LATCH_BONUS
 
-        return round(score, 2)
+        return (tier, round(score, 2), float(obj.created_ts))
+
+    def score_objective(self, obj: Objective, world: WorldState, *, is_active: bool = False) -> float:
+        """Compute scalar display priority score consistent with strict lexicographic tier ranking."""
+        tier, sub_score, _ = self.rank_objective(obj, world, is_active=is_active)
+        return round(tier * 100.0 + sub_score, 2)
 
     # ------------------------------------------------------------------
     # Main Cognitive Tick
@@ -816,25 +903,27 @@ class AutonomousDuckMind:
         for o in self._generate_intrinsic_candidates(world, now_s):
             _add(o)
 
-        # Score every candidate transparently
-        scored: list[tuple[float, Objective]] = [
-            (self.score_objective(o, world, is_active=(o is self.active_objective)), o)
+        # Rank every candidate using strict lexicographic tiers: SAFETY > URGENT_VERBAL > VERBAL > PERCEPT/INTRINSIC
+        ranked: list[tuple[tuple[int, float, float], Objective]] = [
+            (self.rank_objective(o, world, is_active=(o is self.active_objective)), o)
             for o in pool
         ]
-        scored.sort(key=lambda pair: pair[0], reverse=True)
+        ranked.sort(key=lambda pair: pair[0], reverse=True)
 
         self.last_priority_board = [
             {
                 "title": o.title,
                 "source": o.source,
-                "score": sc,
+                "tier": rk[0],
+                "score": rk[1],
                 "active": o is self.active_objective,
                 "reason": o.reason,
             }
-            for sc, o in scored[:6]
+            for rk, o in ranked[:6]
         ]
 
-        best_score, best_obj = scored[0]
+        best_rank, best_obj = ranked[0]
+        best_score = best_rank[1]
         switched = False
         switch_reason: Optional[str] = None
         voice_cue: Optional[str] = None
@@ -842,7 +931,7 @@ class AutonomousDuckMind:
         if best_obj is not self.active_objective:
             prev = self.active_objective
             prev_title = prev.title if prev is not None else "IDLE"
-            prev_score = self.score_objective(prev, world, is_active=True) if prev is not None else 0.0
+            prev_score = self.rank_objective(prev, world, is_active=True)[1] if prev is not None else 0.0
 
             # Preserve interrupted resumable verbal OR salient perceptual missions in working memory!
             if (
@@ -884,45 +973,114 @@ class AutonomousDuckMind:
         step = self.active_objective.current_step
         assert step is not None
 
-        # Thermal / low-battery safe adaptation of high-torque steps
+        # Thermal / low-battery safe adaptation, causal episodic caution, and launch-tick safety preconditions
         thermal_adapted = False
         spatial_repositioned = False
         exec_step = step
+
+        # 1. Causal episodic memory caution flag for recently-failed motor steps
+        if exec_step.kind in ("APPROACH_BALL", "KICK_BALL", "BEAK_BOOP"):
+            if self.episodic_memory.recent_failures(exec_step.kind, now_s=now_s, window_s=60.0) >= 1:
+                exec_step.params["cautious_alignment"] = True
+
+        # 2. Thermal / low-battery guard (in-place replacement so report_step_outcome logs the ACTUAL executed step!)
         if step.kind in HIGH_TORQUE_STEPS and (world.is_thermal_warn or world.battery_percent < 20.0):
             thermal_adapted = True
-            exec_step = BehaviorStep(
-                kind="DEEP_BOW" if step.kind != "KICK_BALL" else "BEAK_BOOP",
+            adapted_kind = "DEEP_BOW" if step.kind != "KICK_BALL" else "BEAK_BOOP"
+            adapted_step = BehaviorStep(
+                kind=adapted_kind,
                 target=step.target,
                 duration_s=2.0,
                 voice_cue="chirp",
                 params={"adapted_from": step.kind, "reason": "thermal_or_battery_guard"},
             )
+            self.active_objective.steps[self.active_objective.step_index] = adapted_step
+            exec_step = adapted_step
+        # 3. Launch-tick stability precondition before ANY acrobatic skill (not mid-flight!)
+        elif (
+            step.kind in HIGH_TORQUE_STEPS
+            and not self.ballistic_flight_active
+            and (
+                world.is_near_fall
+                or world.stability != "HIGH"
+                or world.tilt_deg > ACROBATIC_MAX_LAUNCH_TILT_DEG
+                or world.gyro_norm_rad_s > ACROBATIC_MAX_LAUNCH_GYRO_RAD_S
+            )
+        ):
+            stab_step = BehaviorStep(
+                kind="STABILIZE_UPRIGHT",
+                duration_s=1.2,
+                voice_cue="inquire",
+                params={
+                    "reason": "pre_acrobatic_stabilize",
+                    "tilt_deg": round(world.tilt_deg, 1),
+                    "gyro_norm": round(world.gyro_norm_rad_s, 2),
+                },
+            )
+            self.active_objective.steps.insert(self.active_objective.step_index, stab_step)
+            exec_step = stab_step
+            self._log_mind_change(
+                now_s,
+                self.active_objective.title,
+                self.active_objective.title,
+                f"Stability guard: tilt={world.tilt_deg:.1f} deg, stability={world.stability} -> stabilizing upright before {step.kind}",
+            )
+        # 4. Launch-tick spatial clearance precondition on EVERY SOMERSAULT launch (zero stale-flag bypass!)
         elif (
             step.kind == "SOMERSAULT"
-            and not step.params.get("spatial_checked", False)
+            and not self.ballistic_flight_active
+            and (world.forward_clearance_m < SOMERSAULT_MIN_CLEARANCE_M or world.cliff_detected)
         ):
-            step.params["spatial_checked"] = True
-            if world.forward_clearance_m < SOMERSAULT_MIN_CLEARANCE_M:
-                # REAL SPATIAL PRECONDITION GUARD: never somersault into a wall, obstacle, or tight ledge!
-                turn_dir = world.best_open_turn_direction()
-                reposition_step = BehaviorStep(
-                    kind="REPOSITION_OPEN_SPACE",
-                    duration_s=2.0,
-                    voice_cue="inquire",
-                    params={
-                        "turn_dir": turn_dir,
-                        "clearance_before_m": round(world.forward_clearance_m, 2),
-                        "min_clearance_m": SOMERSAULT_MIN_CLEARANCE_M,
-                    },
+            attempts = int(step.params.get("reposition_attempts", 0))
+            if attempts >= step.max_retries:
+                # Boxed-in corner or cliff persists after max retries -> REFUSE safely instead of flipping into wall!
+                self.last_refusal_message = (
+                    f"I can't safely somersault here — forward clearance is only {world.forward_clearance_m:.2f} m "
+                    f"(need {SOMERSAULT_MIN_CLEARANCE_M:.2f} m)."
                 )
-                self.active_objective.steps.insert(self.active_objective.step_index, reposition_step)
-                exec_step = reposition_step
-                spatial_repositioned = True
-                self._log_mind_change(
-                    now_s,
-                    self.active_objective.title,
-                    self.active_objective.title,
-                    f"Spatial guard: clearance {world.forward_clearance_m:.2f}m < {SOMERSAULT_MIN_CLEARANCE_M:.2f}m -> repositioning to open floor first",
+                self.report_step_outcome(
+                    "FAILURE",
+                    detail=f"insufficient_clearance_{world.forward_clearance_m:.2f}m",
+                    now_s=now_s,
+                    executed_step_kind="SOMERSAULT",
+                )
+                return self.think(world, now_s=now_s)
+
+            step.params["reposition_attempts"] = attempts + 1
+            turn_dir = world.best_open_turn_direction() * (1.0 if attempts % 2 == 0 else -1.0)
+            reposition_step = BehaviorStep(
+                kind="REPOSITION_OPEN_SPACE",
+                duration_s=3.2,
+                voice_cue="inquire",
+                params={
+                    "turn_dir": turn_dir,
+                    "clearance_before_m": round(world.forward_clearance_m, 2),
+                    "min_clearance_m": SOMERSAULT_MIN_CLEARANCE_M,
+                },
+            )
+            self.active_objective.steps.insert(self.active_objective.step_index, reposition_step)
+            exec_step = reposition_step
+            spatial_repositioned = True
+            self._log_mind_change(
+                now_s,
+                self.active_objective.title,
+                self.active_objective.title,
+                f"Launch-tick spatial guard: clearance {world.forward_clearance_m:.2f}m < {SOMERSAULT_MIN_CLEARANCE_M:.2f}m -> repositioning (attempt {attempts + 1})",
+            )
+
+        # 5. Unified Tier-3 safety action mask verification (`logit_masking.py` wired into the live executive!)
+        if self.active_objective.source != "SAFETY" and not self.ballistic_flight_active:
+            act_token = _STEP_TO_MASK_ACTION.get(exec_step.kind, "STOP")
+            token_to_action = dict(enumerate(_MASK_VOCAB))
+            logits_arr = [1.0 if a == act_token else 0.0 for a in _MASK_VOCAB]
+            masked = mask_invalid_actions(logits_arr, token_to_action, world.to_dict())
+            act_idx = _MASK_VOCAB.index(act_token)
+            if float(masked[act_idx]) < -1e6:
+                exec_step = BehaviorStep(
+                    kind="STOP" if not world.is_brownout_risk else "SAFE_SLEEP",
+                    duration_s=1.0,
+                    voice_cue="inquire",
+                    params={"masked_from": exec_step.kind, "reason": "logit_mask_safety_gate"},
                 )
 
         if (switched or spatial_repositioned) and exec_step.voice_cue:
@@ -1014,12 +1172,23 @@ class AutonomousDuckMind:
             top_next = snap["planned_next_candidates"][0]
             parts.append(f"Next I want to {top_next['title'].lower()}.")
 
-        # Spatial & episodic memory awareness when asked about memory/map/where
+        # Spatial & episodic memory awareness when asked about memory/map/where/history
         if world is not None and any(w in low for w in ("memory", "remember", "map", "where", "room", "explore")):
             cov = world.spatial_map.coverage_pct
             lms = list(world.spatial_map.landmarks.keys())
             lm_str = f" and I remember {', '.join(lms)}" if lms else ""
             parts.append(f"I've mapped {cov:.0f}% of this room{lm_str}.")
+
+        skill_stats = self.episodic_memory.skill_success_rates()
+        if skill_stats and any(w in low for w in ("memory", "remember", "history", "fail", "miss", "score", "did you", "how did")):
+            summary_bits = [
+                f"{k.lower().replace('_', ' ')} ({v['success']}/{v['attempts']})"
+                for k, v in list(skill_stats.items())[:3]
+            ]
+            parts.append(f"From my episodic memory, my recent track record is {', '.join(summary_bits)}.")
+
+        if self.last_refusal_message and any(w in low for w in ("why", "can't", "refuse", "somersault", "mind")):
+            parts.append(self.last_refusal_message)
 
         # Health / feeling details if asked or noteworthy
         if any(w in low for w in ("feel", "mood", "battery", "health", "temp", "tired", "status", "how are")):
@@ -1042,3 +1211,55 @@ class AutonomousDuckMind:
             "to": to_title,
             "reason": reason,
         })
+
+    # ------------------------------------------------------------------
+    # Crash-Safe Atomic Disk Persistence Across Restarts
+    # ------------------------------------------------------------------
+
+    def save_state(self, path: str | Path, *, world: Optional[WorldState] = None) -> None:
+        """Atomically persist drives, mood, episodic memory, telemetry ledger, and optional 2D spatial map."""
+        payload: dict[str, Any] = {
+            "schema": "microduck_mind_state_v1",
+            "now_s": round(self.now_s, 3),
+            "mood": self.mood,
+            "drives": self.drives.to_dict(),
+            "completed_log": list(self.completed_log),
+            "mind_change_log": list(self.mind_change_log),
+            "episodic_memory": self.episodic_memory.to_persist_dict(),
+            "telemetry_ledger": self.telemetry_ledger.to_persist_dict(),
+        }
+        if world is not None:
+            payload["spatial_map"] = world.spatial_map.to_persist_dict()
+        _atomic_write_json(Path(path), payload)
+
+    def load_state(self, path: str | Path, *, world: Optional[WorldState] = None) -> bool:
+        """Restore persisted drives, episodic memory, telemetry ledger, and optional 2D spatial map."""
+        p = Path(path)
+        if not p.is_file():
+            return False
+        data = json.loads(p.read_text(encoding="utf-8"))
+        self.now_s = float(data.get("now_s", self.now_s))
+        mood = str(data.get("mood", self.mood))
+        if mood in ("CURIOUS", "PLAYFUL", "SHY", "EXCITED", "PROUD", "DISAPPOINTED", "TIRED", "CAUTIOUS", "ATTENTIVE"):
+            self.mood = mood  # type: ignore[assignment]
+        drv = data.get("drives")
+        if isinstance(drv, dict):
+            for k in ("curiosity", "playfulness", "social_affection", "fatigue", "caution", "satisfaction"):
+                if k in drv:
+                    setattr(self.drives, k, float(drv[k]))
+            self.drives.clamp()
+        self.completed_log.clear()
+        for c in data.get("completed_log") or []:
+            if isinstance(c, dict):
+                self.completed_log.append(dict(c))
+        self.mind_change_log.clear()
+        for m in data.get("mind_change_log") or []:
+            if isinstance(m, dict):
+                self.mind_change_log.append(dict(m))
+        if isinstance(data.get("episodic_memory"), dict):
+            self.episodic_memory.load_persist_dict(data["episodic_memory"])
+        if isinstance(data.get("telemetry_ledger"), dict):
+            self.telemetry_ledger.load_persist_dict(data["telemetry_ledger"])
+        if world is not None and isinstance(data.get("spatial_map"), dict):
+            world.spatial_map.load_persist_dict(data["spatial_map"])
+        return True

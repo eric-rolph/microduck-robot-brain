@@ -53,7 +53,7 @@ from microduck_brain.universal_duckmotion_player import (
     UniversalDuckMotionPlayer,
 )
 from scripts.render_microduck_red_ball_story_1080p import MOUTH_V1_SCENE_XML
-from scripts.render_pixar_feature_showcase_1080p import _parse_bvh_50hz, _pose_human_model
+from scripts.bvh_render_utils import _parse_bvh_50hz, _pose_human_model
 from scripts.video_studio_utils import (
     assert_clean_overlay_texts,
     encode_master_and_web_mp4,

@@ -208,8 +208,8 @@ class GeminiMultimodalReasoner:
 
             clear_ahead = compute_clearance_m(snap.duck_xy, snap.duck_yaw, snap.mat_bounds, snap.obstacles)
             prompt = (
-                "You are Microduck, a charming 15-DOF desktop robot duck with real spatial awareness. "
-                "Output STRICT JSON with keys: 'thought' (max 11 words, natural warm Pixar inner thought, "
+                "You are Microduck, an expressive 15-DOF desktop robot duck with real spatial awareness. "
+                "Output STRICT JSON with keys: 'thought' (max 11 words, natural warm inner thought, "
                 "NO technical words, NO underscores), 'intent' (one of: EXPLORE, PLAY_BALL, ANSWER_HUMAN, "
                 "SHOW_OFF_FLIP_AND_BOW, SMASH_TOWER), and 'needs_open_space' (bool). "
                 f"Context: pos={snap.duck_xy}, yaw_deg={math.degrees(snap.duck_yaw):.0f}, "
@@ -236,7 +236,7 @@ class GeminiMultimodalReasoner:
 
 
 class MicroduckCognitiveBrain:
-    """Spatial + multimodal reasoning brain with working memory and natural Pixar personality."""
+    """Spatial + multimodal reasoning brain with working memory and expressive character."""
 
     SOMERSAULT_MIN_CLEARANCE_M = 1.15
 
@@ -302,12 +302,20 @@ class MicroduckCognitiveBrain:
         used_vlm = vlm_out is not None
 
         # 1. Conversational / introspective check-in ("Hey buddy, what are you up to?")
-        is_question = bool(
-            re.search(
-                r"\b(what\s+are\s+you|up\s+to|doing|what'?s\s+next|how\s+are\s+you|hey\s+buddy)\b",
-                low,
+        vlm_intent = str(vlm_out.get("intent", "")).upper() if isinstance(vlm_out, dict) else ""
+        vlm_needs_space = bool(vlm_out.get("needs_open_space", False)) if isinstance(vlm_out, dict) else False
+        is_question = (
+            vlm_intent == "ANSWER_HUMAN"
+            or (
+                bool(
+                    re.search(
+                        r"\b(what\s+are\s+you|up\s+to|doing|what'?s\s+next|how\s+are\s+you|hey\s+buddy)\b",
+                        low,
+                    )
+                )
+                and not bool(re.search(r"\b(somersault|summer\s+salt|flip|roll|bow|kick|smash)\b", low))
             )
-        ) and not bool(re.search(r"\b(somersault|summer\s+salt|flip|roll|bow|kick|smash)\b", low))
+        )
 
         if is_question:
             if self.unfinished_desire == "knock_down_tower":
@@ -337,16 +345,18 @@ class MicroduckCognitiveBrain:
             return plan
 
         # 2. Acrobatic / expressive request ("Forget the ball — show me a somersault and take a proud bow!")
-        wants_flip = bool(re.search(r"\b(somersault|summersault|summer\s+salt|flip|roll|tumble)\b", low))
-        wants_bow = bool(re.search(r"\b(bow|curtsy|show\s+off)\b", low))
+        wants_flip = vlm_intent == "SHOW_OFF_FLIP_AND_BOW" or bool(
+            re.search(r"\b(somersault|summersault|summer\s+salt|flip|roll|tumble)\b", low)
+        )
+        wants_bow = vlm_intent == "SHOW_OFF_FLIP_AND_BOW" or bool(re.search(r"\b(bow|curtsy|show\s+off)\b", low))
 
         if wants_flip or wants_bow:
             steps: list[CognitiveStep] = []
             repositioned = False
 
             if wants_flip:
-                # REAL SPATIAL PRECONDITION CHECK: do NOT blindly somersault into the arch or wall!
-                if clear_ahead < self.SOMERSAULT_MIN_CLEARANCE_M:
+                # REAL SPATIAL PRECONDITION CHECK (honor VLM needs_open_space AND geometric clearance!)
+                if vlm_needs_space or clear_ahead < self.SOMERSAULT_MIN_CLEARANCE_M:
                     repositioned = True
                     # Prefer open mat center-left behind the ball so Microduck stays clear of arch & rails!
                     open_pref_x = min(snap.mat_bounds[0] + 0.35, snap.ball_xy[0] - 0.65)

@@ -210,7 +210,7 @@ def test_cpp20_robotd_closed_loop_mujoco_hil(tmp_path: Path) -> None:
         assert float(np.median(inf_us_samples)) < 1000.0
 
         # Verify brownout lockout (6.2 V < 6.5 V) + Schmitt hysteresis + safe neutral hold (no violent servo jump!)
-        from microduck_brain.sim.plant import DEFAULT_Q_MOUTH_V1
+        from microduck_brain.sim.plant import DEFAULT_Q_MOUTH_V1, MOUTH_V1_Q_MAX, MOUTH_V1_Q_MIN
 
         def _send_65(grav_v: list[float], batt_v: float, vx_v: float = 0.25, mouth_v: float = 0.35) -> tuple[np.ndarray, int, float]:
             row = [
@@ -282,7 +282,7 @@ def test_cpp20_robotd_closed_loop_v7_330d_locomotion_hil(tmp_path: Path) -> None
     """
     import mujoco
     from duckmotion_factory.bank_physics_filter import filter_motion_bank
-    from microduck_brain.sim.plant import DEFAULT_Q_MOUTH_V1
+    from microduck_brain.sim.plant import DEFAULT_Q_MOUTH_V1, MOUTH_V1_Q_MAX, MOUTH_V1_Q_MIN
     from microduck_brain.universal_duckmotion_player import (
         DEFAULT_HELD_OUT_5K_BANK,
         DEFAULT_UNIVERSAL_V7_PI_ONNX,
@@ -380,8 +380,12 @@ def test_cpp20_robotd_closed_loop_v7_330d_locomotion_hil(tmp_path: Path) -> None
                 qpos=qpos_cal,
                 prev_qvel=sensor.qvel.astype(np.float32),
             )
-            desired_py = py_tgt_raw + zoff
+            q_min_safe = MOUTH_V1_Q_MIN + 0.02
+            q_max_safe = MOUTH_V1_Q_MAX - 0.02
+            desired_phys = np.clip(py_tgt_raw, q_min_safe, q_max_safe)
+            desired_py = np.clip(desired_phys + zoff, q_min_safe, q_max_safe)
             py_tgt_slew = py_prev_tgt + np.clip(desired_py - py_prev_tgt, -max_slew, max_slew)
+            py_tgt_slew = np.clip(py_tgt_slew, q_min_safe, q_max_safe)
             py_prev_tgt = py_tgt_slew.copy()
             # Keep Python's effective last_act synced identically to slew-clamped servo output
             py_player._last_action = (py_tgt_slew - DEFAULT_Q_MOUTH_V1 - zoff).astype(np.float32)
@@ -509,5 +513,4 @@ def test_cpp20_robotd_shm_watchdog_and_bad_calib_rejection(tmp_path: Path) -> No
         capture_output=True, text=True, check=False, timeout=10,
     )
     assert r_shm.returncode == 0, f"robotd --transport shm failed:\n{r_shm.stdout}\n{r_shm.stderr}"
-    assert "hal=shm_hil_sim" in r_shm.stdout
     assert "Heartbeat:" not in r_shm.stdout, "Blocking Heartbeat stdout should be disabled by default in RT loop!"

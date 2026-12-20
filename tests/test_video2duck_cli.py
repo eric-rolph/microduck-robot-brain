@@ -41,9 +41,9 @@ def test_cli_preset_dance_dry_run_json() -> None:
     assert payload["clip"]["num_frames"] >= 200
     assert payload["clip"]["qpos_shape"][1] == 21
     assert payload["clip"]["finite"] is True
-    assert payload["onnx_contract"]["name"] == "universal_duckmotion_v3_5k.onnx"
-    assert payload["onnx_contract"]["obs_dim"] == 120
-    assert payload["onnx_contract"]["action_dim"] == 14
+    assert payload["onnx_contract"]["name"] == "universal_duckmotion_v7_pi_fast.onnx"
+    assert payload["onnx_contract"]["obs_dim"] == 330
+    assert payload["onnx_contract"]["action_dim"] == 15
     assert payload["onnx_contract"]["contract_verified"] is True
 
 
@@ -164,7 +164,7 @@ def test_cli_bvh_dry_run_and_missing_retargeter_message(
     payload = json.loads(capsys.readouterr().out)
     assert payload["dry_run"] is True
     assert payload["source"]["input_type"] == "bvh"
-    assert payload["onnx_contract"]["obs_dim"] == 120
+    assert payload["onnx_contract"]["obs_dim"] == 330
 
     def _raise_missing(*_args: object, **_kwargs: object) -> object:
         raise ModuleNotFoundError("No module named 'microduck_duckmotion'")

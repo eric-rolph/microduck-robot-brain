@@ -1,10 +1,14 @@
-// bt_bridge_node.cpp - Microduck BehaviorTree shared memory bridge node (10-20 Hz)
+// bt_bridge_node.cpp - Deterministic 50 Hz SHM command bridge supporting dual-policy switching
+// (65-D velocity_mouth_v1 <-> 330-D Universal DuckMotion v7) with explicit STOP on SIGINT/SIGTERM.
 #include "shm_client.hpp"
-#include <chrono>
-#include <iostream>
-#include <thread>
+
 #include <atomic>
+#include <chrono>
 #include <csignal>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <thread>
 
 namespace {
 std::atomic<bool> g_running{true};
@@ -13,75 +17,61 @@ void handle_signal(int) {
     g_running.store(false);
 }
 
-uint64_t get_time_ns() {
+uint64_t get_time_ns() noexcept {
     auto now = std::chrono::steady_clock::now().time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
 }
 } // namespace
 
-class WalkActionBTNode {
-public:
-    explicit WalkActionBTNode(DuckSharedMemory* mem) : mem_(mem) {}
+int main(int argc, char** argv) {
+    std::string shm_name;
+    int max_ticks = 100;
+    float cmd_vx = 0.0f;
+    float cmd_vy = 0.0f;
+    float cmd_wz = 0.0f;
+    uint8_t policy_mode = 0;
 
-    bool tick(float target_vx, float target_wz, float head_roll) {
-        RobotFeedback feedback;
-        if (mem_->feedback_channel.read(feedback)) {
-            // Stability check: if balance is compromised (2 = LOW), clamp lean to zero
-            if (feedback.stability_state == 2) {
-                head_roll = 0.0f;
-            }
-        }
-
-        MotionCommand cmd;
-        cmd.vx = target_vx;
-        cmd.vy = 0.0f;
-        cmd.wz = target_wz;
-        cmd.roll_cmd = head_roll;
-        cmd.pitch_cmd = 0.0f;
-        cmd.emergency_stop = false;
-        cmd.timestamp_ns = get_time_ns();
-
-        mem_->cmd_channel.write(cmd);
-        return true;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--shm-name" && i + 1 < argc) shm_name = argv[++i];
+        else if (arg == "--max-ticks" && i + 1 < argc) max_ticks = std::max(1, std::stoi(argv[++i]));
+        else if (arg == "--vx" && i + 1 < argc) cmd_vx = std::stof(argv[++i]);
+        else if (arg == "--vy" && i + 1 < argc) cmd_vy = std::stof(argv[++i]);
+        else if (arg == "--wz" && i + 1 < argc) cmd_wz = std::stof(argv[++i]);
+        else if (arg == "--policy-mode" && i + 1 < argc) policy_mode = static_cast<uint8_t>(std::stoi(argv[++i]));
     }
 
-private:
-    DuckSharedMemory* mem_{nullptr};
-};
-
-int main(int argc, char** argv) {
-    (void)argc;
-    (void)argv;
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
-    std::cout << "[BT Bridge] Connecting to shared memory...\n";
-    ShmClient shm(false);
+    ShmClient shm(false, shm_name);
     DuckSharedMemory* mem = shm.get();
 
-    WalkActionBTNode walk_node(mem);
-    std::cout << "[BT Bridge] Connected. Running 20 Hz tick loop.\n";
+    MotionCommand cmd{};
+    uint32_t seq = 0;
+    constexpr auto PERIOD = std::chrono::milliseconds(20);
+    auto next_wakeup = std::chrono::steady_clock::now();
 
-    constexpr uint64_t LOOP_PERIOD_NS = 50'000'000; // 20 Hz (50 ms)
-    uint64_t tick_count = 0;
+    for (int tick = 0; tick < max_ticks && g_running.load(std::memory_order_relaxed); ++tick) {
+        cmd.vx = cmd_vx;
+        cmd.vy = cmd_vy;
+        cmd.wz = cmd_wz;
+        cmd.policy_mode = policy_mode;
+        cmd.emergency_stop = 0;
+        cmd.cmd_seq = ++seq;
+        cmd.timestamp_ns = get_time_ns();
+        mem->cmd_channel.write(cmd);
 
-    while (g_running.load() && tick_count < 200) { // Default to 200 ticks in demo mode
-        auto start_time = get_time_ns();
-
-        // Send 0.4 m/s forward walk with 0.10 rad ambient roll trim
-        walk_node.tick(0.4f, 0.0f, 0.10f);
-        tick_count++;
-
-        if (tick_count % 20 == 0) {
-            std::cout << "[BT Bridge] Tick " << tick_count << " dispatched\n";
-        }
-
-        auto elapsed = get_time_ns() - start_time;
-        if (elapsed < LOOP_PERIOD_NS) {
-            std::this_thread::sleep_for(std::chrono::nanoseconds(LOOP_PERIOD_NS - elapsed));
-        }
+        next_wakeup += PERIOD;
+        std::this_thread::sleep_until(next_wakeup);
     }
 
-    std::cout << "[BT Bridge] Completed ticks or received stop signal.\n";
+    // Always send an explicit zero-velocity STOP command before exiting cleanly
+    MotionCommand stop_cmd{};
+    stop_cmd.policy_mode = 0;
+    stop_cmd.emergency_stop = 0;
+    stop_cmd.cmd_seq = ++seq;
+    stop_cmd.timestamp_ns = get_time_ns();
+    mem->cmd_channel.write(stop_cmd);
     return 0;
 }

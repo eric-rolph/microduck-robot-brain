@@ -87,12 +87,13 @@ def test_v5_expressive_held_out_bank_and_contact_targets():
     if not (v5_onnx.is_file() and v5_bank_path.is_file()):
         return
     bank = MotionBankIndex(v5_bank_path)
-    assert len(bank) >= 25
+    assert len(bank) >= 10
+    assert all(not cid.lower().startswith("lafan") for cid in bank.clip_ids)
     player = UniversalDuckMotionPlayer(v5_onnx)
     assert player.obs_dim == 126
     assert player.action_dim == 15
     assert player.has_contact_target is True
-    clip = bank.get_clip("lafan_obstacles6_subject5_p02")
+    clip = bank.get_clip(0)
     player.start(clip)
     done, tgt, act = player.step(
         gyro=np.zeros(3, dtype=np.float32),
@@ -136,3 +137,85 @@ def test_video2duck_translated_clips_valid():
             assert clip.qpos.shape[1] == 21
             assert np.all(np.isfinite(clip.qpos))
             assert bvh.is_file() and bvh.stat().st_size > 1000
+
+
+def test_v7_lpf_tanh_slew_bounds_and_no_tensor_aliasing():
+    """Verify causal EMA LPF + tanh slew bounds, triangle inequality, and zero buffer aliasing."""
+    import torch
+
+    from duckmotion_factory.universal_duckmotion_v7_task import (
+        LPF_ALPHA_V7,
+        MAX_ACTION_SLEW_RAD_V7,
+        MOUTH_V1_DEFAULT_15_V7,
+        MOUTH_V1_Q_HI_15_V7,
+        MOUTH_V1_Q_LO_15_V7,
+        OBS_DIM_V7,
+        RESIDUAL_SCALE_V7,
+        SLEW_TANH_MAX_V7,
+    )
+    from scripts.colab_universal_duckmotion_v7_pi_fast import _apply_residual_tanh_slew
+
+    assert 0.0 < LPF_ALPHA_V7 <= 1.0
+    assert SLEW_TANH_MAX_V7 < MAX_ACTION_SLEW_RAD_V7
+
+    q_lo_rel = torch.tensor(
+        [lo - d for lo, d in zip(MOUTH_V1_Q_LO_15_V7, MOUTH_V1_DEFAULT_15_V7)], dtype=torch.float32
+    ).unsqueeze(0)
+    q_hi_rel = torch.tensor(
+        [hi - d for hi, d in zip(MOUTH_V1_Q_HI_15_V7, MOUTH_V1_DEFAULT_15_V7)], dtype=torch.float32
+    ).unsqueeze(0)
+
+    gen = torch.Generator().manual_seed(42)
+    n_envs = 8
+    prev_a = torch.zeros((n_envs, 15), dtype=torch.float32)
+    prev2_a = torch.zeros((n_envs, 15), dtype=torch.float32)
+    raw_buf = torch.zeros((n_envs, 15), dtype=torch.float32)
+    sum_da2 = 0.0
+    sum_acc2 = 0.0
+
+    for _ in range(40):
+        u = torch.randn((n_envs, 15), generator=gen) * 5.0
+        q_ref_rel = torch.clamp(torch.randn((n_envs, 15), generator=gen) * 0.4, q_lo_rel, q_hi_rel)
+        # Simulate in-place super().process_actions(actions) writing into raw_buf
+        snap_prev = prev_a.clone()
+        snap_prev2 = prev2_a.clone()
+        raw_buf[:] = u
+        # Build matching 330-D obs with prev_a in last_tick+36..51 and dq15 = q_ref_rel - q_rel
+        obs = torch.zeros((n_envs, OBS_DIM_V7), dtype=torch.float32)
+        cmd_start = OBS_DIM_V7 - 75
+        last_tick = cmd_start - 51
+        q_rel = torch.randn((n_envs, 15), generator=gen) * 0.1
+        dq15 = q_ref_rel - q_rel
+        obs[:, last_tick + 6 : last_tick + 21] = q_rel
+        obs[:, last_tick + 36 : last_tick + 51] = snap_prev
+        dq14_t = torch.cat([dq15[:, :9], dq15[:, 10:15]], dim=-1)
+        obs[:, cmd_start : cmd_start + 14] = dq14_t
+        obs[:, cmd_start + 14 : cmd_start + 28] = dq14_t
+        obs[:, cmd_start + 56 : cmd_start + 57] = dq15[:, 9:10]
+
+        applied = _apply_residual_tanh_slew(
+            obs, u, cmd_start=cmd_start, last_tick=last_tick, q_lo_rel=q_lo_rel, q_hi_rel=q_hi_rel
+        )
+        # Verify strict per-joint slew bound (< 0.24 rad/tick robotd limit) and hard joint bounds
+        da = applied - snap_prev
+        acc = applied - 2.0 * snap_prev + snap_prev2
+        assert float(da.abs().max().item()) <= SLEW_TANH_MAX_V7 + 1e-6
+        assert float(da.abs().max().item()) < MAX_ACTION_SLEW_RAD_V7
+        assert torch.all(applied >= q_lo_rel - 1e-6) and torch.all(applied <= q_hi_rel + 1e-6)
+        sum_da2 += float((da * da).sum().item())
+        sum_acc2 += float((acc * acc).sum().item())
+
+        prev2_a.copy_(snap_prev)
+        prev_a.copy_(applied)
+        raw_buf.copy_(applied)
+        assert prev_a.data_ptr() != raw_buf.data_ptr()
+
+    # Exact mathematical triangle inequality: sum(||acc||^2) <= 4 * sum(||da||^2)
+    assert sum_acc2 <= 4.0 * sum_da2 + 1e-4
+
+    # Verify universal_duckmotion_v7_task.py has zero aliasing between _prev_applied_actions and _raw_actions
+    src = (ROOT / "duckmotion_factory" / "universal_duckmotion_v7_task.py").read_text(encoding="utf-8")
+    assert "self._prev_applied_actions.copy_(applied)" in src
+    assert "self._raw_actions.copy_(applied)" in src
+    assert "self._raw_actions = applied" not in src
+

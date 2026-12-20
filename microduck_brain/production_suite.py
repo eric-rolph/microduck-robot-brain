@@ -1,10 +1,10 @@
 """Unified Production Model Registry & Runtime Helpers for all 5 Microduck Workstreams.
 
 Provides clean, contract-validated access to:
-  - Workstream 1: Microduck Arena Grand Slam ONNX Champions
+  - Workstream 1: Microduck Arena Event Champion ONNX Policies
   - Workstream 2: Dec 2026 `mouth-v1` (65->15, model_api=3, ir=8) Actuated-Mouth Suite
-  - Workstream 3: Visual-Critic RSI + DuckMotion Choreography Skills (`deep_bow_v2`, `got_a_talent`)
-  - Workstream 4: Zero-Privilege Head-Camera Visuomotor Controller (`headcam_soccer_policy_v3.onnx`)
+  - Workstream 3: DuckMotion Expressive Choreography Skills (`deep_bow_v2`, `got_a_talent`)
+  - Workstream 4: Zero-Privilege Head-Camera Visuomotor Controllers (`headcam_act_soccer_policy_v4.onnx` & `v3`)
   - Workstream 5: Pi CM4 Multi-Step Executive SLM (`microduck_executive_v3_q4_k_m.gguf`)
 """
 
@@ -39,6 +39,7 @@ MOUTH_V1_SUITE_PATHS: dict[str, Path] = {
     "spin": MODELS_DIR / "official_pollen_v2026_12" / "spin_mouth_v1.onnx",
 }
 
+DEFAULT_VISUOMOTOR_V4_ACT_ONNX: Path = MODELS_DIR / "colab_visuomotor" / "headcam_act_soccer_policy_v4.onnx"
 DEFAULT_VISUOMOTOR_V3_ONNX: Path = MODELS_DIR / "colab_visuomotor" / "headcam_soccer_policy_v3.onnx"
 DEFAULT_EXECUTIVE_V3_GGUF: Path = MODELS_DIR / "colab_distilled" / "executive_v3" / "microduck_executive_v3_q4_k_m.gguf"
 
@@ -111,6 +112,8 @@ class VisuomotorHeadcamController:
         arr = np.asarray(rgb_hwc)
         if arr.shape != (64, 64, 3):
             raise ValueError(f"Expected 64x64x3 RGB frame, got {arr.shape}")
+        if not (np.all(np.isfinite(arr)) and np.all(np.isfinite(gyro)) and np.all(np.isfinite(grav))):
+            return VisuomotorPrediction(0.0, 0.0, 0.0, -10.0, 0.0, 0.0, False)
         if arr.dtype == np.uint8:
             img = (arr.transpose(2, 0, 1).astype(np.float32) / 255.0)[None, ...]
         else:
@@ -119,6 +122,8 @@ class VisuomotorHeadcamController:
             None, ...
         ]
         out = np.asarray(self._sess.run(None, {"image": img, "proprio": prop})[0][0], dtype=np.float32)
+        if not np.all(np.isfinite(out)):
+            return VisuomotorPrediction(0.0, 0.0, 0.0, -10.0, 0.0, 0.0, False)
         vx = float(np.clip(out[0], -0.25, 0.50))
         vy = float(np.clip(out[1], -0.22, 0.22))
         vyaw = float(np.clip(out[2], -0.80, 0.80))

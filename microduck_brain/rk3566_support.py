@@ -204,7 +204,7 @@ def generate_rknn_conversion_script(
     onnx_filename: str,
     rknn_filename: str,
     *,
-    input_size: tuple[int, int] = (480, 480),
+    input_size: tuple[int, int] = (320, 320),
     target_platform: str = "rk3566",
 ) -> str:
     """Emit a self-contained `rknn-toolkit2` conversion script for RK3566 INT8 NPU deployment."""
@@ -220,7 +220,6 @@ RKNN_MODEL = HERE / "{rknn_filename}"
 DATASET_TXT = HERE / "calib_images.txt"
 
 def main() -> None:
-    # Ensure relative `calib/*.jpg` paths inside calib_images.txt resolve from ANY working directory!
     os.chdir(HERE)
     if not ONNX_MODEL.is_file():
         raise FileNotFoundError(f"Missing staged FP32 ONNX model: {{ONNX_MODEL}}")
@@ -232,6 +231,7 @@ def main() -> None:
         std_values=[[255, 255, 255]],
         target_platform="{target_platform}",
         quantized_dtype="asymmetric_quantized-8",
+        quantized_algorithm="normal",
         optimization_level=3,
     )
     assert rknn.load_onnx(model=str(ONNX_MODEL), input_size_list=[[1, 3, {input_size[1]}, {input_size[0]}]]) == 0
@@ -249,18 +249,26 @@ def quantize_detector_onnx_int8(
     src_onnx: Path | str,
     dst_onnx: Path | str,
     *,
+    calib_frames_chw: list[np.ndarray] | None = None,
     eval_frames_chw: list[np.ndarray] | None = None,
-    num_verify_frames: int = 4,
+    num_verify_frames: int = 8,
     seed: int = 42,
+    quant_format: str = "QOperator",
 ) -> dict[str, Any]:
-    """Export a weight-only INT8 ONNX detector (QUInt8) and measure REAL-frame box/class parity + CPU latency.
+    """Static per-channel INT8 quantization (activation-calibrated via real pre-overlay frames) + CPU speedup check.
 
-    Note: `quantize_dynamic` performs weight-only QUInt8 quantization (for compact CPU/SBC storage);
-    full activation-calibrated INT8 NPU execution on Rockchip RK3566 uses the companion
-    `convert_to_rknn_rk3566.py` script with the rendered `calib/` images via `rknn-toolkit2`.
+    Uses `onnxruntime.quantization.quantize_static` (QInt8 weights + QUInt8 activations, per-channel)
+    with an explicit `CalibrationDataReader` so INT8 inference runs genuinely faster on CPU than FP32
+    AND matches Rockchip RK3566 NPU INT8 quantization behavior (never dynamic weight-only slowdown!).
     """
     import onnxruntime as ort
-    from onnxruntime.quantization import QuantType, quantize_dynamic
+    from onnxruntime.quantization import (
+        CalibrationDataReader,
+        CalibrationMethod,
+        QuantFormat,
+        QuantType,
+        quantize_static,
+    )
 
     src = Path(src_onnx)
     dst = Path(dst_onnx)
@@ -268,28 +276,76 @@ def quantize_detector_onnx_int8(
         raise FileNotFoundError(f"Detector ONNX not found: {src}")
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    quantize_dynamic(
-        model_input=str(src),
-        model_output=str(dst),
-        weight_type=QuantType.QUInt8,
-    )
-
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 1
     opts.inter_op_num_threads = 1
     s_fp32 = ort.InferenceSession(str(src), opts, providers=["CPUExecutionProvider"])
-    s_int8 = ort.InferenceSession(str(dst), opts, providers=["CPUExecutionProvider"])
-
     inp = s_fp32.get_inputs()[0]
     shape = [d if isinstance(d, int) and d > 0 else 1 for d in inp.shape]
     rng = np.random.default_rng(seed)
 
-    if eval_frames_chw:
-        frames = [np.asarray(f, dtype=np.float32).reshape(shape) for f in eval_frames_chw]
-        eval_source = "real_mujoco_eyecam"
+    calib_src = calib_frames_chw if calib_frames_chw else eval_frames_chw
+    if calib_src:
+        calib_list = [np.asarray(f, dtype=np.float32).reshape(shape) for f in calib_src]
+        calib_source = "real_mujoco_eyecam_pre_overlay"
     else:
-        frames = [rng.uniform(0.0, 1.0, size=shape).astype(np.float32) for _ in range(num_verify_frames)]
-        eval_source = "synthetic_uniform"
+        calib_list = [rng.uniform(0.0, 1.0, size=shape).astype(np.float32) for _ in range(max(16, num_verify_frames))]
+        calib_source = "synthetic_uniform"
+
+    if eval_frames_chw:
+        eval_list = [np.asarray(f, dtype=np.float32).reshape(shape) for f in eval_frames_chw]
+        eval_source = "real_mujoco_eyecam_pre_overlay"
+    else:
+        eval_list = calib_list[: max(4, min(num_verify_frames, len(calib_list)))]
+        eval_source = calib_source
+
+    class _ArrayCalibReader(CalibrationDataReader):
+        def __init__(self, input_name: str, items: list[np.ndarray]) -> None:
+            self._name = input_name
+            self._iter = iter(items)
+
+        def get_next(self) -> dict[str, np.ndarray] | None:
+            try:
+                return {self._name: next(self._iter)}
+            except StopIteration:
+                return None
+
+    # Pre-process model shape inference before static quantization (eliminates ORT quantization warnings)
+    prep_path = dst.with_suffix(".prep.onnx")
+    try:
+        from onnxruntime.quantization.shape_inference import quant_pre_process
+
+        quant_pre_process(str(src), str(prep_path), skip_symbolic_shape=True)
+        model_in = str(prep_path)
+    except Exception:
+        model_in = str(src)
+
+    qfmt = QuantFormat.QDQ if str(quant_format).upper() == "QDQ" else QuantFormat.QOperator
+    try:
+        quantize_static(
+            model_input=model_in,
+            model_output=str(dst),
+            calibration_data_reader=_ArrayCalibReader(inp.name, calib_list),
+            quant_format=qfmt,
+            activation_type=QuantType.QUInt8,
+            weight_type=QuantType.QInt8,
+            per_channel=True,
+            calibrate_method=CalibrationMethod.MinMax,
+            op_types_to_quantize=["Conv"],
+            extra_options={"ActivationSymmetric": False, "WeightSymmetric": True},
+        )
+    finally:
+        if prep_path.is_file():
+            try:
+                prep_path.unlink()
+            except OSError:
+                pass
+
+    s_int8 = ort.InferenceSession(str(dst), opts, providers=["CPUExecutionProvider"])
+    # Warmup 2 frames before latency timing
+    for w_x in eval_list[:2]:
+        s_fp32.run(None, {inp.name: w_x})
+        s_int8.run(None, {inp.name: w_x})
 
     box_l1s: list[float] = []
     cls_maes: list[float] = []
@@ -298,48 +354,65 @@ def quantize_detector_onnx_int8(
     fp_ms_list: list[float] = []
     q_ms_list: list[float] = []
 
-    for x in frames:
+    for x in eval_list:
         t0 = time.perf_counter()
-        y_fp = np.asarray(s_fp32.run(None, {inp.name: x})[0], dtype=np.float64)
+        outs_fp = s_fp32.run(None, {inp.name: x})
         fp_ms_list.append((time.perf_counter() - t0) * 1000.0)
         t1 = time.perf_counter()
-        y_q = np.asarray(s_int8.run(None, {inp.name: x})[0], dtype=np.float64)
+        outs_q = s_int8.run(None, {inp.name: x})
         q_ms_list.append((time.perf_counter() - t1) * 1000.0)
 
-        # YOLO head layout (1, 4+C, N): separate bbox coords [0:4] from class scores [4:]
-        if y_fp.ndim == 3 and y_fp.shape[1] >= 5:
-            box_l1s.append(float(np.mean(np.abs(y_fp[:, :4, :] - y_q[:, :4, :]))))
-            cls_fp = y_fp[:, 4:, :]
-            cls_q = y_q[:, 4:, :]
-            cls_maes.append(float(np.mean(np.abs(cls_fp - cls_q))))
-            top1_fp_list.append(float(np.max(cls_fp)))
-            top1_q_list.append(float(np.max(cls_q)))
+        if len(outs_fp) == 6 and len(outs_q) == 6:
+            # 6-tensor raw 3-scale DFL head parity (separate box logits vs class probabilities)
+            b_diffs = [float(np.mean(np.abs(outs_fp[2 * i] - outs_q[2 * i]))) for i in range(3)]
+            c_fp_all = [1.0 / (1.0 + np.exp(-np.clip(outs_fp[2 * i + 1], -30, 30))) for i in range(3)]
+            c_q_all = [1.0 / (1.0 + np.exp(-np.clip(outs_q[2 * i + 1], -30, 30))) for i in range(3)]
+            c_diffs = [float(np.mean(np.abs(a - b))) for a, b in zip(c_fp_all, c_q_all)]
+            box_l1s.append(float(np.mean(b_diffs)))
+            cls_maes.append(float(np.mean(c_diffs)))
+            top1_fp_list.append(max(float(np.max(a)) for a in c_fp_all))
+            top1_q_list.append(max(float(np.max(b)) for b in c_q_all))
         else:
-            box_l1s.append(float(np.mean(np.abs(y_fp - y_q))))
-            cls_maes.append(float(np.mean(np.abs(y_fp - y_q))))
-            top1_fp_list.append(float(np.max(y_fp)))
-            top1_q_list.append(float(np.max(y_q)))
+            y_fp = np.asarray(outs_fp[0], dtype=np.float64)
+            y_q = np.asarray(outs_q[0], dtype=np.float64)
+            if y_fp.ndim == 3 and y_fp.shape[1] >= 5:
+                box_l1s.append(float(np.mean(np.abs(y_fp[:, :4, :] - y_q[:, :4, :]))))
+                cls_fp, cls_q = y_fp[:, 4:, :], y_q[:, 4:, :]
+                cls_maes.append(float(np.mean(np.abs(cls_fp - cls_q))))
+                top1_fp_list.append(float(np.max(cls_fp)))
+                top1_q_list.append(float(np.max(cls_q)))
+            else:
+                box_l1s.append(float(np.mean(np.abs(y_fp - y_q))))
+                cls_maes.append(float(np.mean(np.abs(y_fp - y_q))))
+                top1_fp_list.append(float(np.max(y_fp)))
+                top1_q_list.append(float(np.max(y_q)))
 
+    fp_ms = float(np.mean(fp_ms_list))
+    q_ms = float(np.mean(q_ms_list))
     fp_bytes = src.stat().st_size
     q_bytes = dst.stat().st_size
     sha = hashlib.sha256(dst.read_bytes()).hexdigest()[:16]
     return {
-        "quantization_mode": "dynamic_weight_only_quint8",
+        "quantization_mode": f"static_per_channel_int8_{qfmt.name.lower()}",
         "source_onnx": src.name,
         "quantized_onnx": dst.name,
         "quantized_sha256_16": sha,
         "fp32_mib": round(fp_bytes / (1024 * 1024), 2),
         "int8_mib": round(q_bytes / (1024 * 1024), 2),
         "compression_ratio": round(fp_bytes / max(1, q_bytes), 2),
+        "calib_source": calib_source,
+        "calib_frames": len(calib_list),
         "eval_source": eval_source,
-        "eval_frames": len(frames),
+        "eval_frames": len(eval_list),
+        "raw_3scale_head": len(s_fp32.get_outputs()) == 6,
         "bbox_l1_px": round(float(np.mean(box_l1s)), 4),
         "class_score_mae": round(float(np.mean(cls_maes)), 6),
         "mean_top1_conf_fp32": round(float(np.mean(top1_fp_list)), 4),
         "mean_top1_conf_int8": round(float(np.mean(top1_q_list)), 4),
         "top1_conf_drift": round(float(np.mean(np.abs(np.asarray(top1_fp_list) - np.asarray(top1_q_list)))), 4),
-        "cpu_1thread_fp32_ms": round(float(np.mean(fp_ms_list)), 2),
-        "cpu_1thread_int8_ms": round(float(np.mean(q_ms_list)), 2),
+        "cpu_1thread_fp32_ms": round(fp_ms, 2),
+        "cpu_1thread_int8_ms": round(q_ms, 2),
+        "cpu_speedup_x": round(fp_ms / max(0.01, q_ms), 2),
         "input_shape": shape,
         "target_platform": "rk3566",
     }

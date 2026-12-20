@@ -42,7 +42,7 @@ from microduck_brain.universal_duckmotion_player import (
     MotionClipTrajectory,
     UniversalDuckMotionPlayer,
 )
-from render_duckmotion_brain_rsi_showcase_1080p import _write_frame
+from bvh_render_utils import _write_frame
 from render_duckmotion_master_spectacular_1080p import _add_checker_floor, _synthesize_cinematic_audio
 from render_real_physics_arena_showcase_1080p import (
     FPS,

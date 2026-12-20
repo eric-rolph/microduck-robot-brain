@@ -191,6 +191,7 @@ class WorldState:
         self.battery_trigger = SchmittTrigger(low_threshold=6.5, high_threshold=6.8, initial_state="HIGH")
         self.thermal_warn_trigger = SchmittTrigger(low_threshold=54.0, high_threshold=58.0, initial_state="LOW")
         self.thermal_crit_trigger = SchmittTrigger(low_threshold=64.0, high_threshold=68.0, initial_state="LOW")
+        self.near_fall_trigger = SchmittTrigger(low_threshold=22.0, high_threshold=26.0, initial_state="LOW")
         self.ball_debouncer = TemporalDebouncer(window_size=5, required_ratio=0.8)
         self.obstacle_debouncer = TemporalDebouncer(window_size=5, required_ratio=0.8)
         self.person_debouncer = TemporalDebouncer(window_size=4, required_ratio=0.75)
@@ -210,8 +211,12 @@ class WorldState:
         self.is_fallen: bool = False
         self.is_limp: bool = False
         self.forward_clearance_m: float = 2.0
+        self.roll_rad: float = 0.0
+        self.pitch_rad: float = 0.0
+        self.gyro_norm_rad_s: float = 0.0
         self.tilt_deg: float = 0.0
         self.is_near_fall: bool = False
+        self.last_partner_tone: str = ""
 
         # Visual tracking & rich scene perception state
         self.target_locked: bool = False
@@ -239,18 +244,25 @@ class WorldState:
         self.tof_center_clearance_m: float = 2.0
         self.tof_right_clearance_m: float = 2.0
 
-        # Egocentric short-term spatial memory + persistent 2D allocentric cognitive map
+        # Egocentric short-term spatial memory + persistent 0.05 m 2D allocentric SLAM map
         self.spatial_memory = SpatialObjectMemory(half_life_s=20.0)
-        self.spatial_map = AllocentricSpatialMap(size_m=4.0, resolution_m=0.10, landmark_half_life_s=65.0)
+        self.spatial_map = AllocentricSpatialMap(size_m=4.0, resolution_m=0.05, landmark_half_life_s=65.0)
         self._last_world_ts: float = 0.0
 
-    def update_orientation(self, roll: float, pitch: float) -> StateLevel:
-        """Update stability, near-fall arrest, and autonomous fall-recovery flag from IMU roll/pitch."""
+    def update_orientation(
+        self, roll: float, pitch: float, *, gyro_norm_rad_s: Optional[float] = None
+    ) -> StateLevel:
+        """Update stability, hysteresis-filtered near-fall arrest, and fall-recovery flag from IMU."""
+        self.roll_rad = float(roll)
+        self.pitch_rad = float(pitch)
+        if gyro_norm_rad_s is not None:
+            self.gyro_norm_rad_s = float(gyro_norm_rad_s)
         # Exact spherical tilt angle from gravity z-component: cos(tilt) = cos(roll) * cos(pitch)
-        cos_tilt = max(-1.0, min(1.0, math.cos(roll) * math.cos(pitch)))
+        cos_tilt = max(-1.0, min(1.0, math.cos(self.roll_rad) * math.cos(self.pitch_rad)))
         tilt_rad = math.acos(cos_tilt)
         self.tilt_deg = math.degrees(tilt_rad)
-        self.is_near_fall = (self.tilt_deg > 25.0)
+        # Dual-threshold Schmitt hysteresis (22 deg / 26 deg) eliminates boundary chatter!
+        self.is_near_fall = self.near_fall_trigger.update(self.tilt_deg) == "HIGH"
         # Latch fall state above 58 deg tilt; clear cleanly once upright below 38 deg
         if self.tilt_deg > 58.0:
             self.is_fallen = True
@@ -345,12 +357,14 @@ class WorldState:
         dyaw_rad: float,
         dt_s: float,
         now_s: Optional[float] = None,
+        *,
+        yaw_rad: Optional[float] = None,
     ) -> None:
-        """Advance both egocentric yaw memory and 2D allocentric cognitive map via odometry."""
+        """Advance both egocentric yaw memory and 2D allocentric SLAM map via odometry + SO(3) yaw."""
         if now_s is not None:
             self._last_world_ts = float(now_s)
         self.spatial_memory.integrate_yaw_delta(dyaw_rad)
-        self.spatial_map.integrate_motion(vx_body, vy_body, dyaw_rad, dt_s)
+        self.spatial_map.integrate_motion(vx_body, vy_body, dyaw_rad, dt_s, yaw_rad=yaw_rad)
 
     def sync_world_pose(self, x: float, y: float, yaw: float, now_s: Optional[float] = None) -> None:
         """Anchor 2D cognitive map pose (e.g. from visual odometry or simulator state)."""
@@ -455,27 +469,63 @@ class WorldState:
                     self.tof_left_clearance_m = min(left_m)
                 if right_m:
                     self.tof_right_clearance_m = min(right_m)
-                # Project full 8-column horizontal ToF azimuth fan into Microduck's 2D cognitive map
+                # Project ALL obstacle-height ToF rows rotated by live IMU roll/pitch (z_hit in [0.03, 0.38] m)
+                # into the 2D occupancy SLAM map so low furniture & baseboards are never missed!
+                z_sensor_m = 0.145
+                cr, sr = math.cos(self.roll_rad), math.sin(self.roll_rad)
+                cp, sp = math.cos(self.pitch_rad), math.sin(self.pitch_rad)
                 beams: list[tuple[float, float]] = []
                 for c in range(cols):
-                    col_vals = [
-                        distance_mm[r * cols + c] / 1000.0
-                        for r in range(mid_r0, mid_r1)
-                        if distance_mm[r * cols + c] > 10
-                    ]
-                    if col_vals:
-                        az = math.radians(24.0 - c * (48.0 / max(1, cols - 1)))
-                        beams.append((az, min(col_vals)))
+                    az = math.radians(24.0 - c * (48.0 / max(1, cols - 1)))
+                    c_az, s_az = math.cos(az), math.sin(az)
+                    col_obs_horiz: list[float] = []
+                    for r in range(rows):
+                        d_mm = distance_mm[r * cols + c]
+                        if d_mm <= 10:
+                            continue
+                        d_m = d_mm / 1000.0
+                        elev = math.radians(24.0 - r * (48.0 / max(1, rows - 1)))
+                        c_el, s_el = math.cos(elev), math.sin(elev)
+                        # Body-frame ray vector (x forward, y left, z up)
+                        bx = d_m * c_el * c_az
+                        by = d_m * c_el * s_az
+                        bz = d_m * s_el
+                        # Rotate by body roll & pitch into level world frame: R_y(pitch) @ R_x(roll)
+                        by1 = cr * by - sr * bz
+                        bz1 = sr * by + cr * bz
+                        wx = cp * bx + sp * bz1
+                        wz = -sp * bx + cp * bz1
+                        z_hit = z_sensor_m + wz
+                        if 0.03 <= z_hit <= 0.38:
+                            col_obs_horiz.append(math.hypot(wx, by1))
+                    if col_obs_horiz:
+                        beams.append((az, min(col_obs_horiz)))
                 if beams:
                     self.spatial_map.update_from_tof_fan(beams)
 
-                # Bottom-row cliff check: sudden steep drop (> 0.65m looking downward) indicates table edge/stairs
-                bottom_depths_m = [
-                    distance_mm[(rows - 1) * cols + c] / 1000.0
-                    for c in range(cols // 4, (3 * cols) // 4)
-                    if distance_mm[(rows - 1) * cols + c] > 10
-                ]
-                raw_cliff = bool(bottom_depths_m and (sum(bottom_depths_m) / len(bottom_depths_m)) > 0.65 and min_center_dist > 0.45)
+                # Pitch/roll-compensated bottom-row cliff detection:
+                # Transform each bottom-row ray into level world Z and flag a genuine drop (z_hit < -0.15 m),
+                # eliminating false cliffs during nose-up/nose-down gait pitching on flat ground!
+                bottom_z_hits: list[float] = []
+                elev_bot = math.radians(-24.0)
+                c_eb, s_eb = math.cos(elev_bot), math.sin(elev_bot)
+                for c in range(cols // 4, (3 * cols) // 4):
+                    d_mm = distance_mm[(rows - 1) * cols + c]
+                    if d_mm <= 10:
+                        continue
+                    d_m = d_mm / 1000.0
+                    az = math.radians(24.0 - c * (48.0 / max(1, cols - 1)))
+                    bx = d_m * c_eb * math.cos(az)
+                    by = d_m * c_eb * math.sin(az)
+                    bz = d_m * s_eb
+                    bz1 = sr * by + cr * bz
+                    wz = -sp * bx + cp * bz1
+                    bottom_z_hits.append(z_sensor_m + wz)
+                raw_cliff = bool(
+                    bottom_z_hits
+                    and (sum(bottom_z_hits) / len(bottom_z_hits)) < -0.15
+                    and min_center_dist > 0.45
+                )
                 self.cliff_detected = self.cliff_debouncer.update(raw_cliff)
                 return min_center_dist
 

@@ -372,14 +372,14 @@
       ox.outName = session.outputNames[0] || "actions";
       ox.ready = true;
       resetOnnxStateForClip();
-      if (onnxModeBtn) onnxModeBtn.textContent = `Live WASM ONNX (v7 · ${sizeKib} KiB)`;
+      if (onnxModeBtn) onnxModeBtn.textContent = `WASM ONNX Surrogate (v7 · ${sizeKib} KiB)`;
       return true;
     } catch (err) {
       ox.error = err?.message || String(err);
       ox.ready = false;
       state.driveMode = "kinematic";
       const sizeKib = Math.round(state.data?.onnx_meta?.size_kib || 819);
-      if (onnxModeBtn) onnxModeBtn.textContent = `Live WASM ONNX (v7 · ${sizeKib} KiB)`;
+      if (onnxModeBtn) onnxModeBtn.textContent = `WASM ONNX Surrogate (v7 · ${sizeKib} KiB)`;
       document.querySelectorAll("#mode-group button").forEach((el) => el.classList.toggle("is-active", el.dataset.mode === "kinematic"));
       return false;
     } finally {
@@ -987,7 +987,7 @@
     const cadLabel = state.rendererKind === "webgl" ? "15-DOF CAD (WebGL)" : "15-DOF Fallback (2D)";
     if (state.driveMode === "onnx" && state.onnx.ready) {
       const dimTag = (state.data?.onnx_meta?.obs_dim || 330) === 330 ? "v7_pi_fast 330-D" : "v4_pi_fast 124-D";
-      hudModeVal.textContent = `Live WASM ONNX (${dimTag} · ${state.onnx.lastInferMs.toFixed(2)} ms)`;
+      hudModeVal.textContent = `Kinematic Joint Surrogate · WASM ONNX (${dimTag} · ${state.onnx.lastInferMs.toFixed(2)} ms · not rigid-body MuJoCo)`;
       hudModeTail.textContent = ` · Track RMSE ${state.onnx.trackRmseDeg.toFixed(1)}° · ${cadLabel}`;
     } else if (state.driveMode === "onnx" && state.onnx.loading) {
       const sizeKib = Math.round(state.data?.onnx_meta?.size_kib || 819);

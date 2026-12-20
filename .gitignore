@@ -30,6 +30,8 @@ events.out.tfevents.*
 !models/official_pollen/*.onnx
 !models/official_pollen_v2026_12/*.onnx
 !models/colab_visuomotor/*.onnx
+!models/colab_distilled/dagger_act_soccer_v5/*.onnx
+!models/rk3566_detector_v2/*.onnx
 !models/universal_duckmotion/**/*.onnx
 !hf_space_showcase/data/universal_duckmotion_v7_pi_fast.onnx
 !microduck_brain/sim/mjcf/assets/**
@@ -48,6 +50,12 @@ models/universal_duckmotion/**/run_*/
 map_factory_playbook/
 terrain_forge_rsi/
 web_polish_rsi/
+autonomous_mind_rsi/
+duckmotion_brain_rsi/
+microduck_rsi/
+pixar_showcase_rsi/
+visual_critic_rsi/
+build_verify/
 
 # C++ / CMake
 bin/

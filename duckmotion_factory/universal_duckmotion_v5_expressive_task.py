@@ -9,7 +9,7 @@ Fixes Root Cause #2 (RL survival-bias amplitude damping discovered in our ref->s
   3. Strong Root-Velocity & Yaw-Rate Tracking (`weight = 6.5`, `std = 0.15`) — kills 84% sprint
      travel collapse and unlocks crisp 180-360 deg spins!
   4. Peak-Energy Frame Weighting (`1.0 + 1.2 * peak_mask`) on legs & head so high kicks, hops,
-     and dramatic head saccades are tracked at full Pixar amplitude rather than averaged out!
+     and dramatic head saccades are tracked at full expressive amplitude rather than averaged out!
   5. Light Action-Rate Penalty (`-0.06 -> -0.10`, NOT `-0.38`) so crisp snaps, anticipation, and
      expressive accents stay razor-sharp!
   6. Crisp 15th-DOF Actuated Beak (`mouth`) Tracking (`weight = 2.2`, `std = 0.08`)!
@@ -464,7 +464,7 @@ def make_universal_duckmotion_v5_expressive_env_cfg(
         ),
     }
 
-    # Keep action_rate light (-0.05 -> -0.10) so explosive Pixar snaps are NEVER crushed!
+    # Keep action_rate light (-0.05 -> -0.10) so dynamic expressive snaps are NEVER crushed!
     cfg.curriculum = {
         "action_rate_weight": CurriculumTermCfg(
             func=microduck_mdp.reward_weight,

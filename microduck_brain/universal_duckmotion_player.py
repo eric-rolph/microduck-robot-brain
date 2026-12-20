@@ -8,11 +8,11 @@ BAM M6 hardware / MuJoCo physics using ONE single ONNX policy!
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import onnx
 import onnxruntime as ort
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,9 +22,29 @@ DEFAULT_UNIVERSAL_V4_ONNX: Path = ROOT / "models" / "universal_duckmotion" / "v4
 DEFAULT_UNIVERSAL_V4_PI_ONNX: Path = ROOT / "models" / "universal_duckmotion" / "v4_mouth_v1" / "universal_duckmotion_v4_pi_fast.onnx"
 DEFAULT_UNIVERSAL_V3_ONNX: Path = ROOT / "models" / "universal_duckmotion" / "v3_5k" / "universal_duckmotion_v3_5k.onnx"
 DEFAULT_UNIVERSAL_ONNX: Path = (
-    DEFAULT_UNIVERSAL_V3_ONNX
-    if DEFAULT_UNIVERSAL_V3_ONNX.is_file()
-    else ROOT / "models" / "universal_duckmotion" / "v1" / "universal_duckmotion_v1.onnx"
+    DEFAULT_UNIVERSAL_V7_PI_ONNX
+    if DEFAULT_UNIVERSAL_V7_PI_ONNX.is_file()
+    else (
+        DEFAULT_UNIVERSAL_V3_ONNX
+        if DEFAULT_UNIVERSAL_V3_ONNX.is_file()
+        else ROOT / "models" / "universal_duckmotion" / "v1" / "universal_duckmotion_v1.onnx"
+    )
+)
+MOUTH_V1_Q_MIN_15 = np.array(
+    [
+        -0.4363, -0.3840, -1.5708, -1.5708, -1.5708,
+        -1.5708, -1.5708, -2.9671, -0.4363, -0.0873,
+        -0.5236, -0.3840, -1.5708, -1.5708, -1.5708,
+    ],
+    dtype=np.float64,
+)
+MOUTH_V1_Q_MAX_15 = np.array(
+    [
+        0.5236, 0.3840, 1.5708, 1.5708, 1.5708,
+        1.0472, 1.5708, 2.9671, 0.4363, 0.5236,
+        0.4363, 0.3840, 1.5708, 1.5708, 1.5708,
+    ],
+    dtype=np.float64,
 )
 DEFAULT_TRAIN_BANK: Path = ROOT / "data" / "universal_duckmotion" / "universal_mocap_train.npz"
 DEFAULT_HELD_OUT_BANK: Path = ROOT / "data" / "universal_duckmotion" / "universal_mocap_held_out.npz"
@@ -204,21 +224,21 @@ class UniversalDuckMotionPlayer:
         if not self.onnx_path.is_file():
             raise FileNotFoundError(f"Universal DuckMotion ONNX not found: {self.onnx_path}")
 
-        m = onnx.load(str(self.onnx_path))
-        meta = {p.key: p.value for p in m.metadata_props}
-        self.schema = str(meta.get("schema", "universal-duckmotion-v1"))
-        self.action_scale = float(meta.get("action_scale", "1.0"))
-        self.lookahead_steps = tuple(int(x) for x in meta.get("lookahead_steps", "1,5,12").split(","))
-        self.far_horizon_step = int(meta["far_horizon_step"]) if "far_horizon_step" in meta else None
-        self.default_pose = np.array(
-            [float(x) for x in meta["default_joint_pos"].split(",")],
-            dtype=np.float32,
-        )
-
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 1
         opts.inter_op_num_threads = 1
         self._sess = ort.InferenceSession(str(self.onnx_path), opts, providers=["CPUExecutionProvider"])
+        meta = dict(self._sess.get_modelmeta().custom_metadata_map)
+        self.schema = str(meta.get("schema", "universal-duckmotion-v1"))
+        self.action_scale = float(meta.get("action_scale", "1.0"))
+        self.lookahead_steps = tuple(int(x) for x in meta.get("lookahead_steps", "1,5,12").split(","))
+        self.far_horizon_step = int(meta["far_horizon_step"]) if "far_horizon_step" in meta else None
+        self.closed_loop_yaw_gain = float(meta.get("closed_loop_yaw_gain", "0.0"))
+        self.default_max_slew_rad = float(meta.get("default_max_slew_rad", "0.0"))
+        self.default_pose = np.array(
+            [float(x) for x in meta["default_joint_pos"].split(",")],
+            dtype=np.float32,
+        )
         self._in_name = self._sess.get_inputs()[0].name
         in_shape = self._sess.get_inputs()[0].shape
         out_shape = self._sess.get_outputs()[0].shape
@@ -257,6 +277,8 @@ class UniversalDuckMotionPlayer:
         self._proprio_dim = 6 + 3 * self.action_dim  # gyro(3)+grav(3)+q_rel+qd+last_act
         self._proprio_hist = np.zeros((max(1, self.history_len), self._proprio_dim), dtype=np.float32)
         self._hist_primed = False
+        self._yaw_est_rad: float = 0.0
+        self._ref_yaw0_rad: float = 0.0
 
     def start(
         self,
@@ -266,7 +288,7 @@ class UniversalDuckMotionPlayer:
         *,
         auto_filter_raw: bool = True,
     ) -> None:
-        if auto_filter_raw and self.obs_dim == 330 and clip.foot_contact_ref is None and clip.num_frames >= 25:
+        if auto_filter_raw and (self.obs_dim == 330 or "v7" in self.schema) and clip.foot_contact_ref is None and clip.num_frames >= 25:
             clip = prepare_clip_for_v7(clip)
         self._clip = clip
         self._cursor = max(0, min(int(start_frame), clip.num_frames - 1))
@@ -277,6 +299,12 @@ class UniversalDuckMotionPlayer:
         )
         self._proprio_hist.fill(0.0)
         self._hist_primed = False
+        self._yaw_est_rad = 0.0
+        q0 = clip.qpos[self._cursor, 3:7]
+        self._ref_yaw0_rad = math.atan2(
+            2.0 * (float(q0[0]) * float(q0[3]) + float(q0[1]) * float(q0[2])),
+            1.0 - 2.0 * (float(q0[2]) * float(q0[2]) + float(q0[3]) * float(q0[3])),
+        )
 
     @property
     def clip(self) -> MotionClipTrajectory:
@@ -323,11 +351,32 @@ class UniversalDuckMotionPlayer:
         mouth_part = [np.array([float(mouth_target) - q_mouth], dtype=np.float32)] if self.has_mouth else []
         if self.is_dual_horizon:
             idx_far = min(self._cursor + int(self.far_horizon_step or 10), N - 1)
+            rvel1 = clip.root_vel_local[idx1].astype(np.float32).copy()
+            rvel_far = clip.root_vel_local[idx_far].astype(np.float32).copy()
+            if self.closed_loop_yaw_gain > 0.0:
+                q1 = clip.qpos[idx1, 3:7]
+                ref_yaw1 = math.atan2(
+                    2.0 * (float(q1[0]) * float(q1[3]) + float(q1[1]) * float(q1[2])),
+                    1.0 - 2.0 * (float(q1[2]) * float(q1[2]) + float(q1[3]) * float(q1[3])),
+                )
+                ref_dyaw = math.atan2(math.sin(ref_yaw1 - self._ref_yaw0_rad), math.cos(ref_yaw1 - self._ref_yaw0_rad))
+                yaw_err = math.atan2(math.sin(self._yaw_est_rad - ref_dyaw), math.cos(self._yaw_est_rad - ref_dyaw))
+                c_e, s_e = math.cos(-yaw_err), math.sin(-yaw_err)
+                rvel1 = np.array([
+                    c_e * float(rvel1[0]) - s_e * float(rvel1[1]),
+                    s_e * float(rvel1[0]) + c_e * float(rvel1[1]),
+                    float(np.clip(float(rvel1[2]) - self.closed_loop_yaw_gain * yaw_err, -2.2, 2.2)),
+                ], dtype=np.float32)
+                rvel_far = np.array([
+                    c_e * float(rvel_far[0]) - s_e * float(rvel_far[1]),
+                    s_e * float(rvel_far[0]) + c_e * float(rvel_far[1]),
+                    float(np.clip(float(rvel_far[2]) - 0.5 * self.closed_loop_yaw_gain * yaw_err, -2.2, 2.2)),
+                ], dtype=np.float32)
             ref_tail = [
                 clip.grav_ref[idx1],
                 clip.grav_ref[idx_far],
-                clip.root_vel_local[idx1],
-                clip.root_vel_local[idx_far],
+                rvel1,
+                rvel_far,
                 clip.foot_z_ref[idx1],
                 clip.foot_z_ref[idx_far],
             ]
@@ -360,6 +409,16 @@ class UniversalDuckMotionPlayer:
             *contact_part,
         ]).astype(np.float32)
 
+        if commit_history and self.closed_loop_yaw_gain > 0.0:
+            # Causal onboard IMU world-vertical yaw integration (zero simulator GT; works on tilted slopes)
+            g_arr = np.asarray(grav, dtype=np.float64).reshape(3)
+            g_nrm = float(np.linalg.norm(g_arr))
+            w_arr = np.asarray(gyro, dtype=np.float64).reshape(3)
+            yaw_rate_w = float(-np.dot(w_arr, g_arr / g_nrm)) if g_nrm > 1e-4 else float(w_arr[2])
+            self._yaw_est_rad = math.atan2(
+                math.sin(self._yaw_est_rad + yaw_rate_w * 0.02),
+                math.cos(self._yaw_est_rad + yaw_rate_w * 0.02),
+            )
         if self.history_len > 1:
             if not self._hist_primed:
                 hist_view = np.broadcast_to(proprio_tick[None, :], (self.history_len, self._proprio_dim)).copy()
@@ -384,15 +443,26 @@ class UniversalDuckMotionPlayer:
         prev_qvel: np.ndarray,
         *,
         mouth_target: float = 0.0,
-        max_action_slew: float = 0.0,
+        max_action_slew: Optional[float] = None,
+        clamp_joint_limits: bool = False,
     ) -> tuple[bool, np.ndarray, np.ndarray]:
         """Compute one 50 Hz closed-loop step -> (done, target_q, raw_action)."""
         obs = self.build_obs(gyro, grav, qpos, prev_qvel, mouth_target=mouth_target, commit_history=True)
         act = np.asarray(self._sess.run(None, {self._in_name: obs[None, :]})[0][0][: self.action_dim], dtype=np.float32)
-        if max_action_slew > 0.0:
-            act = self._last_action + np.clip(act - self._last_action, -max_action_slew, max_action_slew)
-        self._last_action = act.copy()
+        if not np.all(np.isfinite(act)):
+            act = np.zeros(self.action_dim, dtype=np.float32)
+        eff_slew = (
+            float(max_action_slew)
+            if (max_action_slew is not None and float(max_action_slew) > 0.0)
+            else float(self.default_max_slew_rad)
+        )
+        if eff_slew > 0.0:
+            act = self._last_action + np.clip(act - self._last_action, -eff_slew, eff_slew)
         target_q = (self.default_pose[: self.action_dim] + self.action_scale * act).astype(np.float64)
+        if clamp_joint_limits and self.action_dim == 15:
+            target_q = np.clip(target_q, MOUTH_V1_Q_MIN_15, MOUTH_V1_Q_MAX_15)
+            act = ((target_q - self.default_pose[:15]) / max(1e-6, self.action_scale)).astype(np.float32)
+        self._last_action = act.copy()
         self._cursor += 1
         done = self._cursor >= self.clip.num_frames - 1
         return done, target_q, act

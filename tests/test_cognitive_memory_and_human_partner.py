@@ -160,7 +160,9 @@ def test_studio_four_environments_and_human_toggle_lifecycle() -> None:
             sb.step_once()
             snap = sb.get_telemetry_snapshot()
             assert snap["environment_key"] == env_key
-            assert "spatial_map" in snap and len(snap["spatial_map"]["grid_str"]) == 1600
+            assert "spatial_map" in snap
+            gn = snap["spatial_map"]["grid_n"]
+            assert gn == 80 and len(snap["spatial_map"]["grid_str"]) == gn * gn
             assert "telemetry_ledger" in snap
 
         # Toggle AI Human ON, force a turn, verify dialogue & person landmark, then toggle OFF and verify cleanup

@@ -1,0 +1,156 @@
+{
+  "onnx": "models/colab_distilled/dagger_act_soccer_v5/headcam_act_soccer_policy_v5.onnx",
+  "nominal": {
+    "visual_mode": "nominal_green_pitch",
+    "episodes": 30,
+    "goal_line_rate": 0.8333,
+    "survival_rate": 1.0,
+    "ball_contact_rate": 1.0,
+    "mean_ball_forward_m": 0.583,
+    "mean_duck_final_y": -0.0359
+  },
+  "ood_suite": {
+    "nominal_green_pitch": {
+      "visual_mode": "nominal_green_pitch",
+      "episodes": 10,
+      "goal_line_rate": 0.8,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "mean_ball_forward_m": 0.57,
+      "mean_duck_final_y": -0.0922
+    },
+    "floor_swap_wood": {
+      "visual_mode": "floor_swap_wood",
+      "episodes": 10,
+      "goal_line_rate": 0.8,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "mean_ball_forward_m": 0.759,
+      "mean_duck_final_y": 0.0298
+    },
+    "floor_swap_slate": {
+      "visual_mode": "floor_swap_slate",
+      "episodes": 10,
+      "goal_line_rate": 0.8,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "mean_ball_forward_m": 0.603,
+      "mean_duck_final_y": 0.0428
+    },
+    "lighting_dark_0.45x": {
+      "visual_mode": "lighting_dark_0.45x",
+      "episodes": 10,
+      "goal_line_rate": 0.4,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "mean_ball_forward_m": 0.7,
+      "mean_duck_final_y": 0.1523
+    },
+    "lighting_bright_1.55x": {
+      "visual_mode": "lighting_bright_1.55x",
+      "episodes": 10,
+      "goal_line_rate": 0.4,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 0.9,
+      "mean_ball_forward_m": 0.617,
+      "mean_duck_final_y": 0.1371
+    },
+    "camera_tilt_jitter": {
+      "visual_mode": "camera_tilt_jitter",
+      "episodes": 10,
+      "goal_line_rate": 0.7,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "mean_ball_forward_m": 0.597,
+      "mean_duck_final_y": 0.0055
+    },
+    "red_distractor_cones": {
+      "visual_mode": "red_distractor_cones",
+      "episodes": 10,
+      "goal_line_rate": 0.8,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "mean_ball_forward_m": 0.693,
+      "mean_duck_final_y": 0.0282
+    },
+    "motion_blur_jpeg": {
+      "visual_mode": "motion_blur_jpeg",
+      "episodes": 10,
+      "goal_line_rate": 0.8,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "mean_ball_forward_m": 0.722,
+      "mean_duck_final_y": 0.0177
+    },
+    "orange_ball": {
+      "visual_mode": "orange_ball",
+      "episodes": 10,
+      "goal_line_rate": 0.8,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "mean_ball_forward_m": 0.652,
+      "mean_duck_final_y": 0.0507
+    }
+  },
+  "ood_mean_goal_line_rate": 0.7,
+  "ood_mean_survival_rate": 1.0,
+  "causal_ablations": {
+    "blind_zero": {
+      "visual_mode": "blind_zero",
+      "episodes": 10,
+      "goal_line_rate": 0.0,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 0.0,
+      "mean_ball_forward_m": 0.0,
+      "mean_duck_final_y": -0.3322
+    },
+    "blind_gray": {
+      "visual_mode": "blind_gray",
+      "episodes": 10,
+      "goal_line_rate": 0.0,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 0.0,
+      "mean_ball_forward_m": 0.0,
+      "mean_duck_final_y": -0.3318
+    },
+    "steer_right_by_neg020": {
+      "visual_mode": "nominal_green_pitch",
+      "episodes": 8,
+      "goal_line_rate": 1.0,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "mean_ball_forward_m": 0.749,
+      "mean_duck_final_y": -0.2206
+    },
+    "steer_left_by_pos020": {
+      "visual_mode": "nominal_green_pitch",
+      "episodes": 8,
+      "goal_line_rate": 0.875,
+      "survival_rate": 1.0,
+      "ball_contact_rate": 1.0,
+      "mean_ball_forward_m": 0.683,
+      "mean_duck_final_y": 0.1866
+    },
+    "lateral_duck_y_separation_m": 0.4072
+  },
+  "cpu_latency_1thread": {
+    "cpu_model": "AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD",
+    "os": "Windows 11",
+    "ort_version": "1.30.0",
+    "p50_ms": 0.294,
+    "p95_ms": 0.313
+  },
+  "onnx_sha256_16": "aa22491647ac4d66",
+  "onnx_mib": 1.64,
+  "version": "v5",
+  "architecture": "4-D high-level visual command policy ([vx, vy, vyaw, kick_prob]) over frozen velocity_mouth_v1 + ball_kick_left_mouth_v1 (not end-to-end 15-DOF balance control; explains 100% survival even under blind ablations)",
+  "sim_provenance": {
+    "mujoco_version": "3.13.0",
+    "mujoco_gl": "windows_wgl_opengl",
+    "ort_version": "1.30.0",
+    "os": "Windows 11",
+    "cpu_model": "AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD",
+    "privileged_teacher_local_30seed_goal_rate": 0.7333,
+    "colab_reference_note": "Same ONNX (aa22491647ac4d66) scored 93.3% nominal (vs 86.7% teacher) / 78.9% OOD (60% dark/bright) on Colab Linux MuJoCo 4.2.0 + NVIDIA EGL + ORT 1.32.0; conservative local Windows MuJoCo 3.13.0 + OpenGL numbers (83.3% nominal vs 73.3% local teacher, 70.0% OOD, 40% dark/bright) are cited as the headline reproducible metrics."
+  }
+}

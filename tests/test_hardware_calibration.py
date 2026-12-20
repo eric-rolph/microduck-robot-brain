@@ -184,7 +184,9 @@ def test_cpp20_robotd_and_cm4_bundle_contracts() -> None:
     assert "--calib" in robotd_cpp
     assert "--onnx" in robotd_cpp
     assert "--benchmark" in robotd_cpp
-    assert "BALANCE_ARREST_DEG" in robotd_cpp
+    safety_hpp = (ROOT / "include" / "safety_controller.hpp").read_text(encoding="utf-8")
+    assert "SafetySupervisor" in robotd_cpp
+    assert "balance_arrest_deg" in safety_hpp
     assert "ONNXRUNTIME_ROOT" in cmake
 
     rel_paths = {rel for _, rel in collect_cm4_files()}

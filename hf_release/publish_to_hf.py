@@ -20,6 +20,8 @@ def main() -> None:
 
     files = [
         (ROOT / "hf_release/README.md", "README.md"),
+        (ROOT / "NOTICE", "NOTICE"),
+        (ROOT / "CITATION.cff", "CITATION.cff"),
         (ROOT / "docs/assets/microduck_hero.gif", "media/microduck_hero.gif"),
         (ROOT / "docs/assets/living_cognitive_strip.png", "media/living_cognitive_strip.png"),
         (ROOT / "docs/assets/duckmotion_story_pip_strip.png", "media/duckmotion_story_pip_strip.png"),
@@ -27,13 +29,23 @@ def main() -> None:
         (ROOT / "docs/assets/v4_vs_v7_breakthrough_strip.png", "media/v4_vs_v7_breakthrough_strip.png"),
         (ROOT / "docs/assets/interactive_studio_lab.png", "media/interactive_studio_lab.png"),
         (ROOT / "models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx", "v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx"),
+        (ROOT / "models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_r39_slew_safe.onnx", "v7_pi_fast/universal_duckmotion_v7_r39_slew_safe.onnx"),
+        (ROOT / "models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_teacher.onnx", "v7_pi_fast/universal_duckmotion_v7_teacher.onnx"),
         (ROOT / "models/universal_duckmotion/v7_pi_fast/v7_honest_motion_audit.json", "v7_pi_fast/v7_honest_motion_audit.json"),
         (ROOT / "models/universal_duckmotion/v7_pi_fast/v7_panel_benchmark.json", "v7_pi_fast/v7_panel_benchmark.json"),
+        (ROOT / "models/universal_duckmotion/v7_pi_fast/v7_side_by_side_comparison.json", "v7_pi_fast/v7_side_by_side_comparison.json"),
         (ROOT / "models/universal_duckmotion/v7_pi_fast/v7_ablation_stateless_h1.onnx", "v7_pi_fast/v7_ablation_stateless_h1.onnx"),
+        (ROOT / "models/universal_duckmotion/v7_pi_fast/v7_ablation_stateless_h1_126.onnx", "v7_pi_fast/v7_ablation_stateless_h1_126.onnx"),
+        (ROOT / "models/universal_duckmotion/v7_pi_fast/v7_ablation_h1_vs_h5_clean.json", "v7_pi_fast/v7_ablation_h1_vs_h5_clean.json"),
         (ROOT / "models/universal_duckmotion/v7_pi_fast/v7_ablation_stateless_h1_audit.json", "v7_pi_fast/v7_ablation_stateless_h1_audit.json"),
         (ROOT / "models/universal_duckmotion/v7_pi_fast/universal_mocap_5k_held_out_v7_filtered.npz", "v7_pi_fast/universal_mocap_5k_held_out_v7_filtered.npz"),
-        (ROOT / "models/colab_visuomotor/headcam_act_soccer_policy_v4.onnx", "visuomotor_v4/headcam_act_soccer_policy_v4.onnx"),
-        (ROOT / "models/colab_visuomotor/dagger_act_soccer_v4_summary.json", "visuomotor_v4/dagger_act_soccer_v4_summary.json"),
+        (ROOT / "models/colab_distilled/dagger_act_soccer_v5/headcam_act_soccer_policy_v5.onnx", "visuomotor_v5/headcam_act_soccer_policy_v5.onnx"),
+        (ROOT / "models/colab_distilled/dagger_act_soccer_v5/visuomotor_ood_eval_v5.json", "visuomotor_v5/visuomotor_ood_eval_v5.json"),
+        (ROOT / "models/colab_distilled/dagger_act_soccer_v5/dagger_act_soccer_v5_summary.json", "visuomotor_v5/dagger_act_soccer_v5_summary.json"),
+        (ROOT / "models/rk3566_detector_v2/head_camera_detector_v2_320.onnx", "rk3566_detector_v2/head_camera_detector_v2_320.onnx"),
+        (ROOT / "models/rk3566_detector_v2/head_camera_detector_v2_320_int8.onnx", "rk3566_detector_v2/head_camera_detector_v2_320_int8.onnx"),
+        (ROOT / "models/rk3566_detector_v2/head_camera_detector_v2_rk3566_int8.rknn", "rk3566_detector_v2/head_camera_detector_v2_rk3566_int8.rknn"),
+        (ROOT / "models/rk3566_detector_v2/rk3566_detector_manifest.json", "rk3566_detector_v2/rk3566_detector_manifest.json"),
         (ROOT / "models/universal_duckmotion/v3_5k/universal_duckmotion_v3_5k.onnx", "v3_5k/universal_duckmotion_v3_5k.onnx"),
         (ROOT / "models/universal_duckmotion/v3_5k/v3_5k_summary.json", "v3_5k/v3_5k_summary.json"),
         (ROOT / "models/universal_duckmotion/v3_5k/bank_5k_manifest.json", "v3_5k/bank_5k_manifest.json"),
@@ -65,7 +77,7 @@ def main() -> None:
         repo_id=args.repo_id,
         repo_type="model",
         operations=ops,
-        commit_message="Promote Universal DuckMotion v7_r16_unified (Honest Gate PASS) & matched H-1 ablation",
+        commit_message="Publish Universal DuckMotion v7 sim2real, Visuomotor Soccer v5, RK3566 NPU detector, and clean ND-compliant banks",
     )
     print(f"Committed {len(ops)} files -> {info.commit_url}")
     print(f"Done! https://huggingface.co/{args.repo_id}")

@@ -4,6 +4,15 @@ from __future__ import annotations
 
 
 def run_physical() -> None:
+    import sys
+
+    if "--autonomous" in sys.argv:
+        sys.argv.remove("--autonomous")
+        from microduck_brain.autonomous_runtime import AutonomousMicroduckRuntime
+
+        rt = AutonomousMicroduckRuntime(enable_duckmotion=True)
+        rt.run_physical_loop()
+        return
     from scripts.run_physical_microduck import main
     main()
 

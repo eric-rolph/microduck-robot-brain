@@ -467,9 +467,20 @@ def run_live_calibration(
     robot_id: str = "microduck_physical",
     num_samples: int = 50,
     nominal_zero_qpos: Optional[Sequence[float]] = None,
+    pose_mode: str = "stand_nominal",
 ) -> HardwareCalibration:
-    """Collect live level-stand calibration samples from a physical Microduck via `PollenRobotdClient`."""
+    """Collect live level-stand calibration samples from a physical Microduck via `PollenRobotdClient`.
+
+    pose_mode:
+      - ``stand_nominal`` (default): keeps standing hold enabled (NEVER calls enable(False) which would
+        collapse an un-jigged biped!) and auto-detects whether joints.position is absolute vs relative.
+      - ``bench_jig_zero``: robot is mechanically supported in a zero-pose bench jig; disables torque cleanly.
+    """
     from .pollen_bridge import PollenRobotdClient
+    from .sim.plant import DEFAULT_Q_MOUTH_V1
+
+    if pose_mode not in ("stand_nominal", "bench_jig_zero"):
+        raise ValueError(f"Unsupported pose_mode={pose_mode!r}; choose 'stand_nominal' or 'bench_jig_zero'")
 
     client = PollenRobotdClient(endpoint)
     if not client.connect():
@@ -478,16 +489,17 @@ def run_live_calibration(
     grav_list: list[np.ndarray] = []
     gyro_list: list[np.ndarray] = []
     qpos_list: list[np.ndarray] = []
+    qvel_list: list[np.ndarray] = []
     curr_list: list[float] = []
     volt_list: list[float] = []
 
     try:
-        # Place physical robot in static bench hold (disable active RL tilt compensation!) before sampling IMU bias
-        try:
-            client.enable(False)
-            time.sleep(0.15)
-        except Exception:
-            pass
+        if pose_mode == "bench_jig_zero":
+            try:
+                client.enable(False)
+                time.sleep(0.15)
+            except Exception:
+                pass
         # Real Pollen robotd only streams `robot.state` after explicit `robot.subscribe`!
         client.subscribe_state(lambda _s: None, hz=50)
         wait_deadline = time.monotonic() + 2.5
@@ -504,12 +516,15 @@ def run_live_calibration(
             gyro = imu.get("gyro") or safety.get("gyro")
             joints = state.get("joints", {}) if isinstance(state.get("joints"), dict) else {}
             qpos = joints.get("position") or state.get("joint_positions") or [0.0] * 15
+            qvel = joints.get("velocity") or state.get("joint_velocities")
             batt = state.get("battery", {}) if isinstance(state.get("battery"), dict) else {}
 
             grav_list.append(np.asarray(grav, dtype=np.float64)[:3])
             if gyro is not None and len(gyro) >= 3:
                 gyro_list.append(np.asarray(gyro, dtype=np.float64)[:3])
             qpos_list.append(np.asarray(qpos, dtype=np.float64)[:15])
+            if qvel is not None and len(qvel) >= 15:
+                qvel_list.append(np.asarray(qvel, dtype=np.float64)[:15])
             bv = batt.get("volts", batt.get("voltage", state.get("battery_volts")))
             if bv is not None:
                 volt_list.append(float(bv))
@@ -518,15 +533,36 @@ def run_live_calibration(
     finally:
         client.close()
 
-    n_dof = len(qpos_list[0]) if qpos_list else 15
-    nom = (
-        np.asarray(nominal_zero_qpos, dtype=np.float64)[:n_dof]
-        if nominal_zero_qpos is not None
-        else np.zeros(n_dof, dtype=np.float64)
-    )
-    roll_bias, pitch_bias = estimate_imu_bias(np.stack(grav_list, axis=0))
+    grav_arr = np.stack(grav_list, axis=0)
+    qpos_arr = np.stack(qpos_list, axis=0)
+    # Reject slumped or moving robot during calibration sampling!
+    grav_var = float(np.max(np.var(grav_arr, axis=0)))
+    if grav_var > 0.005:
+        raise ValueError(
+            f"Calibration rejected: IMU gravity variance {grav_var:.5f} > 0.005 (robot moved or slumped during sampling)."
+        )
+    if qvel_list:
+        max_qvel = float(np.max(np.abs(np.stack(qvel_list, axis=0))))
+        if max_qvel > 0.02:
+            raise ValueError(
+                f"Calibration rejected: joint velocity {max_qvel:.4f} rad/s > 0.02 rad/s (robot not stationary)."
+            )
+
+    n_dof = qpos_arr.shape[1]
+    med_q = np.median(qpos_arr, axis=0)
+    if nominal_zero_qpos is not None:
+        nom = np.asarray(nominal_zero_qpos, dtype=np.float64)[:n_dof]
+    elif pose_mode == "bench_jig_zero":
+        nom = np.zeros(n_dof, dtype=np.float64)
+    else:
+        def_stand = DEFAULT_Q_MOUTH_V1[:n_dof]
+        err_vs_stand = float(np.linalg.norm(med_q - def_stand))
+        err_vs_zero = float(np.linalg.norm(med_q))
+        nom = def_stand.copy() if err_vs_stand < err_vs_zero else np.zeros(n_dof, dtype=np.float64)
+
+    roll_bias, pitch_bias = estimate_imu_bias(grav_arr)
     gyro_bias = np.mean(np.stack(gyro_list, axis=0), axis=0).tolist() if gyro_list else [0.0, 0.0, 0.0]
-    offsets = estimate_joint_offsets(np.stack(qpos_list, axis=0), nom)
+    offsets = estimate_joint_offsets(qpos_arr, nom)
     if len(volt_list) >= 2:
         v_oc, r_int = estimate_battery_model(np.asarray(curr_list), np.asarray(volt_list))
     else:
@@ -544,7 +580,7 @@ def run_live_calibration(
         battery_v_oc=v_oc,
         battery_r_internal_ohm=r_int,
         brownout_cutoff_v=6.5,
-        mode="live",
+        mode=f"live:{pose_mode}",
     )
 
 
@@ -562,6 +598,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--endpoint", type=str, default="/run/robotd.sock", help="Pollen robotd Unix socket or host:port")
     parser.add_argument("--robot-id", type=str, default="microduck_01", help="Identifier stored in calibration JSON")
+    parser.add_argument(
+        "--pose-mode",
+        choices=("stand_nominal", "bench_jig_zero"),
+        default="stand_nominal",
+        help="Live calibration posture mode: stand_nominal (torque held upright) or bench_jig_zero (jigged torque off)",
+    )
     args = parser.parse_args(argv)
 
     if args.verify is not None:
@@ -577,7 +619,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.sim:
         calib = run_sim_calibration(robot_id=args.robot_id)
     else:
-        calib = run_live_calibration(endpoint=args.endpoint, robot_id=args.robot_id)
+        calib = run_live_calibration(endpoint=args.endpoint, robot_id=args.robot_id, pose_mode=args.pose_mode)
 
     report = validate_calibration(calib)
     saved_path = calib.save(args.output)

@@ -27,12 +27,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULT_GOLDEN_POLICIES: tuple[tuple[str, str], ...] = (
     ("universal_duckmotion_v7_pi_fast", "models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx"),
+    ("universal_duckmotion_v7_r39_slew_safe", "models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_r39_slew_safe.onnx"),
     ("universal_duckmotion_v4_pi_fast", "models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx"),
     ("velocity_mouth_v1", "models/official_pollen_v2026_12/velocity_mouth_v1.onnx"),
+    ("ground_pick_mouth_v1", "models/official_pollen_v2026_12/ground_pick_mouth_v1.onnx"),
     ("roulade_mouth_v1", "models/official_pollen_v2026_12/roulade_mouth_v1.onnx"),
     ("ball_kick_left_mouth_v1", "models/official_pollen_v2026_12/ball_kick_left_mouth_v1.onnx"),
     ("deep_bow_v2_mouth_v1", "models/official_pollen_v2026_12/deep_bow_v2_mouth_v1.onnx"),
     ("spin_mouth_v1", "models/official_pollen_v2026_12/spin_mouth_v1.onnx"),
+)
+
+DEFAULT_ACT_GOLDEN_POLICIES: tuple[tuple[str, str], ...] = (
+    ("headcam_act_soccer_policy_v5", "models/colab_distilled/dagger_act_soccer_v5/headcam_act_soccer_policy_v5.onnx"),
 )
 
 
@@ -284,15 +290,51 @@ def generate_golden_vectors(
             "vectors": vectors,
         })
 
+    act_entries: list[dict[str, Any]] = []
+    for name, rel_path in DEFAULT_ACT_GOLDEN_POLICIES:
+        p = ROOT / rel_path
+        if not p.is_file():
+            continue
+        sess = ort.InferenceSession(str(p), opts, providers=["CPUExecutionProvider"])
+        ins = sess.get_inputs()
+        cases_act: list[dict[str, Any]] = []
+        for idx, (fill_v, grad_v) in enumerate(((0.25, 0.0), (0.15, 0.55))):
+            rgb_shape = tuple(int(d) if isinstance(d, int) and d > 0 else 1 for d in ins[0].shape)
+            rgb_n = int(np.prod(rgb_shape))
+            rgb = np.full(rgb_n, fill_v, dtype=np.float32)
+            if grad_v != 0.0:
+                rgb = (fill_v + grad_v * ((np.arange(rgb_n, dtype=np.float32) % 64.0) / 63.0)).astype(np.float32)
+            feed: dict[str, np.ndarray] = {ins[0].name: rgb.reshape(rgb_shape)}
+            entry: dict[str, Any] = {"case_id": idx, "rgb_fill": fill_v, "rgb_grad": grad_v}
+            if len(ins) == 2:
+                p_shape = tuple(int(d) if isinstance(d, int) and d > 0 else 1 for d in ins[1].shape)
+                p_n = int(np.prod(p_shape))
+                prop = (np.zeros(p_n, dtype=np.float32) if idx == 0 else rng.uniform(-0.25, 0.25, size=p_n).astype(np.float32))
+                feed[ins[1].name] = prop.reshape(p_shape)
+                entry["proprio"] = [round(float(v), 6) for v in prop]
+            out_arr = np.asarray(sess.run(None, feed)[0], dtype=np.float32).reshape(-1)
+            entry["expected_output_flat"] = [round(float(v), 6) for v in out_arr]
+            cases_act.append(entry)
+        full_sha = _sha256_file(p)
+        act_entries.append({
+            "name": name,
+            "path": rel_path,
+            "sha256": full_sha,
+            "sha256_16": full_sha[:16],
+            "num_inputs": len(ins),
+            "cases": cases_act,
+        })
+
     payload = {
-        "schema": "microduck-golden-vectors-v3",
+        "schema": "microduck-golden-vectors-v4",
         "seed": seed,
         "tolerance": 1e-4,
-        "expected_policy_count": len(policy_entries),
+        "expected_policy_count": len(policy_entries) + len(act_entries),
         "calibration_cases": _build_calibration_golden_cases(),
         "mujoco_e2e_cases": _build_mujoco_e2e_golden_cases(),
         "v7_history_e2e_cases": _build_v7_history_e2e_golden_cases(),
         "policies": policy_entries,
+        "act_policies": act_entries,
     }
     out_p = Path(output_json)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -385,7 +427,7 @@ def verify_golden_vectors_python(golden_json: Path | str, *, tol: float = 1e-4) 
     v7_cases = data.get("v7_history_e2e_cases", [])
     v7_p = ROOT / "models" / "universal_duckmotion" / "v7_pi_fast" / "universal_duckmotion_v7_pi_fast.onnx"
     v7_sess = ort.InferenceSession(str(v7_p), opts, providers=["CPUExecutionProvider"]) if v7_p.is_file() else None
-    is_v3_schema = data.get("schema") == "microduck-golden-vectors-v3"
+    is_v3_schema = data.get("schema") in ("microduck-golden-vectors-v3", "microduck-golden-vectors-v4")
     if is_v3_schema and (not v7_cases or v7_sess is None):
         all_ok = False
     elif v7_cases and v7_sess is not None:
@@ -440,12 +482,14 @@ def verify_golden_vectors_python(golden_json: Path | str, *, tol: float = 1e-4) 
 
     policy_results: list[dict[str, Any]] = []
     policies_list = data.get("policies", [])
+    act_policies_list = data.get("act_policies", [])
     exp_pol_count = data.get("expected_policy_count")
+    total_pol_count = len(policies_list) + len(act_policies_list)
     if not policies_list:
         all_ok = False
-    if is_v3_schema and (exp_pol_count is None or len(policies_list) != int(exp_pol_count)):
+    if is_v3_schema and (exp_pol_count is None or total_pol_count != int(exp_pol_count)):
         all_ok = False
-    elif exp_pol_count is not None and len(policies_list) != int(exp_pol_count):
+    elif exp_pol_count is not None and total_pol_count != int(exp_pol_count):
         all_ok = False
     all_ok = all_ok and (max_calib_err <= tol) and (max_e2e_err <= tol) and (max_v7_err <= tol)
     for pe in policies_list:
@@ -484,6 +528,48 @@ def verify_golden_vectors_python(golden_json: Path | str, *, tol: float = 1e-4) 
             all_ok = False
         policy_results.append({
             "name": pe["name"],
+            "sha_match": sha_ok,
+            "max_abs_diff": round(max_err, 8) if math.isfinite(max_err) else None,
+            "passed": passed,
+        })
+
+    for ae in act_policies_list:
+        p = ROOT / ae["path"]
+        if not p.is_file():
+            policy_results.append({"name": ae["name"], "passed": False, "error": "missing_file"})
+            all_ok = False
+            continue
+        sha_full = _sha256_file(p)
+        sha_ok = (sha_full == ae.get("sha256")) and (sha_full[:16] == ae.get("sha256_16", sha_full[:16]))
+        sess = ort.InferenceSession(str(p), opts, providers=["CPUExecutionProvider"])
+        ins = sess.get_inputs()
+        max_err = 0.0
+        finite_ok = True
+        for c in ae.get("cases", []):
+            rgb_shape = tuple(int(d) if isinstance(d, int) and d > 0 else 1 for d in ins[0].shape)
+            rgb_n = int(np.prod(rgb_shape))
+            fill_v = float(c.get("rgb_fill", 0.25))
+            grad_v = float(c.get("rgb_grad", 0.0))
+            rgb = np.full(rgb_n, fill_v, dtype=np.float32)
+            if grad_v != 0.0:
+                rgb = (fill_v + grad_v * ((np.arange(rgb_n, dtype=np.float32) % 64.0) / 63.0)).astype(np.float32)
+            feed = {ins[0].name: rgb.reshape(rgb_shape)}
+            if len(ins) == 2:
+                p_shape = tuple(int(d) if isinstance(d, int) and d > 0 else 1 for d in ins[1].shape)
+                feed[ins[1].name] = np.asarray(c["proprio"], dtype=np.float32).reshape(p_shape)
+            got = np.asarray(sess.run(None, feed)[0], dtype=np.float32).reshape(-1)
+            exp = np.asarray(c["expected_output_flat"], dtype=np.float32).reshape(-1)
+            ok_v, dv = _strict_finite_max_diff(got, exp)
+            if not ok_v:
+                finite_ok = False
+                max_err = float("inf")
+            else:
+                max_err = max(max_err, dv)
+        passed = sha_ok and finite_ok and (max_err <= tol)
+        if not passed:
+            all_ok = False
+        policy_results.append({
+            "name": ae["name"],
             "sha_match": sha_ok,
             "max_abs_diff": round(max_err, 8) if math.isfinite(max_err) else None,
             "passed": passed,

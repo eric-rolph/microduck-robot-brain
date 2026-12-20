@@ -7,11 +7,18 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Explicit target architecture selector (prevents -march=native from overriding cross/RK3566 flags)
 set(MICRODUCK_TARGET_ARCH "native" CACHE STRING "Target CPU arch: native | rk3566 | cm4 | cm5 | generic")
+option(MICRODUCK_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 
 if(MSVC)
     add_compile_options(/O2 /W4 /permissive-)
+    if(MICRODUCK_WARNINGS_AS_ERRORS)
+        add_compile_options(/WX)
+    endif()
 else()
     add_compile_options(-O3 -Wall -Wextra -Wpedantic -fno-omit-frame-pointer)
+    if(MICRODUCK_WARNINGS_AS_ERRORS)
+        add_compile_options(-Werror)
+    endif()
     string(FIND "${CMAKE_CXX_FLAGS}" "-march=" _HAS_USER_MARCH)
     if(_HAS_USER_MARCH EQUAL -1)
         if(MICRODUCK_TARGET_ARCH STREQUAL "rk3566")
@@ -77,5 +84,14 @@ target_link_libraries(bt_bridge_node PRIVATE
     Threads::Threads
     $<$<BOOL:${LIBRT}>:${LIBRT}>
 )
+
+enable_testing()
+add_executable(robotd_unit_tests tests/cpp/test_robotd_unit.cpp)
+target_link_libraries(robotd_unit_tests PRIVATE
+    Threads::Threads
+    $<$<BOOL:${LIBRT}>:${LIBRT}>
+    $<$<BOOL:${UNIX}>:${CMAKE_DL_LIBS}>
+)
+add_test(NAME robotd_unit_tests COMMAND robotd_unit_tests)
 
 install(TARGETS robotd bt_bridge_node RUNTIME DESTINATION bin)

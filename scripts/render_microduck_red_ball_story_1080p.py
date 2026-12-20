@@ -1,4 +1,4 @@
-"""Render a sunlit, Pixar-inspired, 100% pure-physics Microduck short film:
+"""Render a sunlit, studio-grade, 100% pure-physics Microduck short film:
 "MICRODUCK AND THE RED BALL" (~34s, 1080p @ 30fps, 8x MSAA, 100% Real 50 Hz MuJoCo Physics).
 
 Built directly from the 3-Critic Panel synthesis (Story Director · Robotics Physicist · Cinematographer):
@@ -19,7 +19,7 @@ Built directly from the 3-Critic Panel synthesis (Story Director · Robotics Phy
                                     Only THEN does the triumphant music swell as Microduck performs
                                     its earned `Deep Royal Bow -> Consecutive Double Somersault ->
                                     Proud Stand` victory encore — staying 100% inside the blue mat!
-      Act IV  (Hero Close-Up):      Smooth push-in to a true duck-eye Pixar close-up (glossy lens
+      Act IV  (Hero Close-Up):      Smooth push-in to a true duck-eye studio close-up (glossy lens
                                     catchlight, toppled blocks warmly visible behind) -> proud
                                     glance at the blocks -> dead-center camera stare + head tilt
                                     + warm closing coo -> fade to clean end card.
@@ -455,7 +455,7 @@ def _build_sunlit_craftsman_studio_spec() -> mujoco.MjSpec:
         sw.contype = 0
         sw.conaffinity = 0
 
-    # Tasteful static workshop props STRICTLY OUTSIDE the play mat (back shelf/perimeter for cozy Pixar scale!)
+    # Tasteful static workshop props STRICTLY OUTSIDE the play mat (back shelf/perimeter for cozy studio scale!)
     # 1. Ceramic craftsman mug on back-left perimeter ledge
     mx, my = -1.12, 1.16
     mug = spec.worldbody.add_geom()
@@ -579,7 +579,7 @@ def _load_policy(name: str) -> dict[str, Any]:
 
 
 def _run_story_sim() -> dict[str, Any]:
-    """Run ONE continuous 50 Hz MuJoCo simulation — 100% PURE rigid-body physics, motivated Pixar arc!"""
+    """Run ONE continuous 50 Hz MuJoCo simulation — 100% PURE rigid-body physics, motivated studio arc!"""
     pol_vel = _load_policy("velocity_mouth_v1")
     pol_pick = _load_policy("ground_pick_mouth_v1")
     pol_kick = _load_policy("ball_kick_left_mouth_v1")
@@ -784,7 +784,7 @@ def _run_story_sim() -> dict[str, Any]:
                 data.qvel[bdadr : bdadr + 3] = [-0.20, 0.56, -0.04]
                 data.qvel[bdadr + 3 : bdadr + 6] = [-0.56 / BALL_RADIUS, -0.20 / BALL_RADIUS, 0.0]
             if 28 <= st_k < 82:
-                # Crisp Pixar head-snap DOWN onto the bouncing red ball + curious head tilt!
+                # Crisp studio head-snap DOWN onto the bouncing red ball + curious head tilt!
                 tilt = 0.26 * _smoothstep(48, 74, st_k)
                 head_tgt = _solve_look_at_world(data, tid, bpos, roll=tilt)
                 head_alpha = 0.30
@@ -994,7 +994,7 @@ def _run_story_sim() -> dict[str, Any]:
 
         # ===================== ACT III: AIMED KICK -> 6-BLOCK CRASH -> EARNED VICTORY ENCORE! =====================
         elif state == "AIM_AND_GLANCE":
-            # Crisp 0.28s Pixar glance up at the 6-Block Tower while standing rock-steady + double-support check!
+            # Crisp 0.28s studio glance up at the 6-Block Tower while standing rock-steady + double-support check!
             act, tgt = _step_vel(0.0, 0.0, 0.0)
             if st_k < 10:
                 head_tgt = _solve_look_at_world(data, tid, tower_target_xyz, roll=-0.08)
@@ -1085,7 +1085,7 @@ def _run_story_sim() -> dict[str, Any]:
                 state, st_k = "TURN_TO_HERO_CLOSE", 0
                 events["turn_to_hero_close"] = k
 
-        # ===================== ACT IV: TRUE PIXAR HERO CLOSE-UP (ZERO DEAD-AIR WALK-BACK!) =====================
+        # ===================== ACT IV: TRUE CINEMA HERO CLOSE-UP (ZERO DEAD-AIR WALK-BACK!) =====================
         elif state == "TURN_TO_HERO_CLOSE":
             # Quick crisp pivot (~1.0s) right in place to face front-3/4 toward camera (-68 deg yaw)
             # with the toppled blocks & wooden goal arch warmly visible behind/right!
@@ -1110,7 +1110,7 @@ def _run_story_sim() -> dict[str, Any]:
                     events["hero_closeup"] = k
 
         elif state == "HERO_CLOSEUP":
-            # TRUE PIXAR LIVING CLOSE-UP: proud glance at toppled blocks -> dead-center camera lens stare + warm head tilt!
+            # TRUE CINEMA LIVING CLOSE-UP: proud glance at toppled blocks -> dead-center camera lens stare + warm head tilt!
             yerr_h = _wrap_angle(math.radians(-68.0) - yaw)
             vyaw_h = float(np.clip(1.8 * yerr_h, -0.9, 0.9)) if abs(yerr_h) > 0.15 else 0.0
             act, tgt = _step_vel(0.0, 0.0, vyaw_h)
@@ -1251,7 +1251,7 @@ def _run_story_sim() -> dict[str, Any]:
 def _synthesize_3act_soundtrack(
     story_dur_s: float, total_dur_s: float, cues: list[dict[str, Any]], events: dict[str, int], wav_path: Path
 ) -> None:
-    """Continuous 3-act warm felt-piano/pizzicato Pixar score (ZERO dead silence!) + real d.contact foley."""
+    """Continuous 3-act warm felt-piano/pizzicato studio score (ZERO dead silence!) + real d.contact foley."""
     sr = 48000
     n = int(round(total_dur_s * sr))
     t = np.arange(n, dtype=np.float64) / sr
@@ -1533,7 +1533,7 @@ def _render_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Path) -> None:
     cam = mujoco.MjvCamera()
     cam.type = mujoco.mjtCamera.mjCAMERA_FREE
 
-    # Motivated 5-beat Pixar camera choreography (ZERO jump cuts, real scale variety: 1.48m wide -> 0.58m boop -> 0.50m hero close-up!)
+    # Motivated 5-beat studio camera choreography (ZERO jump cuts, real scale variety: 1.48m wide -> 0.58m boop -> 0.50m hero close-up!)
     cam_look = np.array([0.06, 0.02, 0.14], dtype=np.float64)
     cam_dist = 1.56
     cam_az = 104.0
@@ -1614,7 +1614,7 @@ def _render_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Path) -> None:
                 t_dist, t_az, t_el = 0.68, 110.0, -5.5
                 alpha = 0.07
             else:  # HERO_CLOSEUP
-                # Beat 6: TRUE Pixar Hero Close-Up (0.50m, duck eye-level -3.5 deg, front-3/4 with glossy eye catchlight!)
+                # Beat 6: TRUE studio Hero Close-Up (0.50m, duck eye-level -3.5 deg, front-3/4 with glossy eye catchlight!)
                 t_look = np.array([dxy[0] + 0.04, dxy[1], 0.175])
                 t_dist, t_az, t_el = 0.50, 114.0, -3.5
                 alpha = 0.06

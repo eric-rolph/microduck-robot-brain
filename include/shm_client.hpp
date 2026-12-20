@@ -41,12 +41,27 @@ public:
         shm_ = static_cast<DuckSharedMemory*>(ptr);
 
         if (is_master_) {
-            new (shm_) DuckSharedMemory(); // Initialize atomic variables in mapped memory
+            // Avoid non-atomic placement-new clobbering if an active ABI-matching client is already attached
+            if (!shm_->is_abi_valid() || shm_->header.active_clients.load(std::memory_order_acquire) == 0u) {
+                new (shm_) DuckSharedMemory();
+                shm_->stamp_abi_header();
+            }
+            shm_->header.active_clients.fetch_add(1u, std::memory_order_acq_rel);
+        } else {
+            if (!shm_->is_abi_valid()) {
+                munmap(shm_, sizeof(DuckSharedMemory));
+                shm_ = nullptr;
+                close(fd_);
+                fd_ = -1;
+                throw std::runtime_error("SHM ABI version/magic/size mismatch (rebuild client & robotd)");
+            }
+            shm_->header.active_clients.fetch_add(1u, std::memory_order_acq_rel);
         }
     }
 
     ~ShmClient() {
         if (shm_ != nullptr) {
+            shm_->header.active_clients.fetch_sub(1u, std::memory_order_acq_rel);
             munmap(shm_, sizeof(DuckSharedMemory));
             shm_ = nullptr;
         }
@@ -81,6 +96,7 @@ public:
         : is_master_(is_master),
           shm_name_(custom_name.empty() ? std::string("Local\\microduck_ipc_shm") : custom_name) {
         const char* map_name = shm_name_.c_str();
+        bool existed = false;
         if (is_master_) {
             h_map_ = CreateFileMappingA(
                 INVALID_HANDLE_VALUE,
@@ -93,6 +109,7 @@ public:
             if (h_map_ == nullptr) {
                 throw std::runtime_error("CreateFileMapping failed on Windows");
             }
+            existed = (GetLastError() == ERROR_ALREADY_EXISTS);
         } else {
             h_map_ = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, map_name);
             if (h_map_ == nullptr) {
@@ -108,12 +125,26 @@ public:
 
         shm_ = static_cast<DuckSharedMemory*>(ptr);
         if (is_master_) {
-            new (shm_) DuckSharedMemory();
+            if (!existed || !shm_->is_abi_valid() || shm_->header.active_clients.load(std::memory_order_acquire) == 0u) {
+                new (shm_) DuckSharedMemory();
+                shm_->stamp_abi_header();
+            }
+            shm_->header.active_clients.fetch_add(1u, std::memory_order_acq_rel);
+        } else {
+            if (!shm_->is_abi_valid()) {
+                UnmapViewOfFile(shm_);
+                shm_ = nullptr;
+                CloseHandle(h_map_);
+                h_map_ = nullptr;
+                throw std::runtime_error("SHM ABI version/magic/size mismatch (rebuild client & robotd)");
+            }
+            shm_->header.active_clients.fetch_add(1u, std::memory_order_acq_rel);
         }
     }
 
     ~ShmClient() {
         if (shm_ != nullptr) {
+            shm_->header.active_clients.fetch_sub(1u, std::memory_order_acq_rel);
             UnmapViewOfFile(shm_);
             shm_ = nullptr;
         }

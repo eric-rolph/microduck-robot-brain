@@ -23,7 +23,7 @@ import mujoco
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-DUCKMOTION_SRC = Path(os.environ.get("MICRODUCK_DUCKMOTION_REPO", r"D:\Codex_Archive\2026-09-04\files-pasted-by-the-user-use")) / "src"
+DUCKMOTION_SRC = Path(os.environ.get("MICRODUCK_DUCKMOTION_REPO", str(Path(__file__).resolve().parents[1]))) / "src"
 ARENA_ROOT = ROOT / "external" / "pollen" / "microduck-arena"
 ROBOT_XML = ROOT / "microduck_brain" / "sim" / "mjcf" / "microduck_walk.xml"
 

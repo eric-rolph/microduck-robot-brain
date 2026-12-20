@@ -25,10 +25,12 @@ import numpy as np
 from microduck_brain.prompt_to_duck import plan_choreography_from_prompt
 from microduck_brain.universal_duckmotion_player import (
     DEFAULT_HELD_OUT_5K_BANK,
+    DEFAULT_HELD_OUT_V7_FILTERED_BANK,
     DEFAULT_UNIVERSAL_V3_ONNX,
     DEFAULT_UNIVERSAL_V4_ONNX,
     DEFAULT_UNIVERSAL_V4_PI_ONNX,
     DEFAULT_UNIVERSAL_V5_ONNX,
+    DEFAULT_UNIVERSAL_V7_PI_ONNX,
     MotionBankIndex,
     UniversalDuckMotionPlayer,
 )
@@ -62,22 +64,27 @@ def _resolve_asset(local_name: str, fallback: Path, hf_rel: str) -> Path:
 
 
 MODEL_SPECS: dict[str, tuple[str, Path, str]] = {
-    "v4_pi_fast (521 KiB · 15-DOF · 41 kHz)": (
+    "v7_pi_fast (0.80 MiB · 15-DOF · 330-D History · Default)": (
+        "universal_duckmotion_v7_pi_fast.onnx",
+        DEFAULT_UNIVERSAL_V7_PI_ONNX,
+        "v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx",
+    ),
+    "v4_pi_fast (0.51 MiB · 15-DOF · Legacy)": (
         "universal_duckmotion_v4_pi_fast.onnx",
         DEFAULT_UNIVERSAL_V4_PI_ONNX,
         "v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx",
     ),
-    "v5_expressive (5.03 MiB · 15-DOF · Contact-Aware)": (
+    "v5_expressive (5.03 MiB · 15-DOF · Legacy)": (
         "universal_duckmotion_v5_expressive.onnx",
         DEFAULT_UNIVERSAL_V5_ONNX,
         "v5_expressive/universal_duckmotion_v5_expressive.onnx",
     ),
-    "v4_mouth_v1 (5.03 MiB · 15-DOF · Backlash+Push DR)": (
+    "v4_mouth_v1 (5.03 MiB · 15-DOF · Legacy)": (
         "universal_duckmotion_v4_mouth_v1.onnx",
         DEFAULT_UNIVERSAL_V4_ONNX,
         "v4_mouth_v1/universal_duckmotion_v4_mouth_v1.onnx",
     ),
-    "v3_5k (5.01 MiB · 14-DOF · 4.57 deg RMSE)": (
+    "v3_5k (5.01 MiB · 14-DOF · Legacy)": (
         "universal_duckmotion_v3_5k.onnx",
         DEFAULT_UNIVERSAL_V3_ONNX,
         "v3_5k/universal_duckmotion_v3_5k.onnx",
@@ -100,9 +107,9 @@ def _get_bank() -> MotionBankIndex:
     global _BANK
     if _BANK is None:
         bank_path = _resolve_asset(
-            "universal_mocap_5k_held_out.npz",
-            DEFAULT_HELD_OUT_5K_BANK,
-            "v3_5k/universal_mocap_5k_held_out.npz",
+            "universal_mocap_5k_held_out_v7_filtered.npz",
+            DEFAULT_HELD_OUT_V7_FILTERED_BANK,
+            "v7_pi_fast/universal_mocap_5k_held_out_v7_filtered.npz",
         )
         _BANK = MotionBankIndex(bank_path)
     return _BANK
@@ -204,9 +211,9 @@ demo = gr.Interface(
     ],
     outputs=[gr.Video(label="Microduck Real 50 Hz MuJoCo Rollout"), gr.Markdown(label="Telemetry")],
     examples=[
-        ["bow politely, dance salsa, perform spin karate, then sprint forward", "v4_pi_fast (521 KiB · 15-DOF · 41 kHz)", 2.5],
-        ["wave hello, walk forward, celebrate with disco dance, then bow", "v5_expressive (5.03 MiB · 15-DOF · Contact-Aware)", 2.0],
-        ["perform spin karate, recover balance, then bow politely", "v3_5k (5.01 MiB · 14-DOF · 4.57 deg RMSE)", 2.5],
+        ["bow politely, dance salsa, perform spin karate, then sprint forward", "v7_pi_fast (0.80 MiB · 15-DOF · 330-D History · Default)", 2.5],
+        ["wave hello, walk forward, celebrate with disco dance, then bow", "v7_pi_fast (0.80 MiB · 15-DOF · 330-D History · Default)", 2.0],
+        ["perform spin karate, recover balance, then bow politely", "v4_pi_fast (0.51 MiB · 15-DOF · Legacy)", 2.5],
     ],
     title="Microduck Universal DuckMotion Live (5,102 Clips -> 1 ONNX)",
     description="Type any choreography prompt and watch Microduck chain strictly unseen human mocap clips continuously on real 50 Hz BAM M6 MuJoCo physics.",

@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use this software, simulation benchmarks, or Universal DuckMotion policies in research, please cite it as below."
+title: "Microduck Autonomous Brain & Universal DuckMotion"
+version: "2.0.0"
+date-released: "2026-12-19"
+license: "Apache-2.0"
+repository-code: "https://github.com/eric-rolph/microduck-robot-brain"
+url: "https://huggingface.co/spaces/SilentMrE/microduck-universal-duckmotion-showcase"
+authors:
+  - family-names: "Rolph"
+    given-names: "Eric"
+keywords:
+  - bipedal-robotics
+  - reinforcement-learning
+  - sim-to-real
+  - motion-tracking
+  - visuomotor-control
+  - cognitive-robotics
+  - microduck
+  - mujoco
+  - onnx
+  - rk3566
+abstract: >-
+  A unified open-source robotics stack for the 15-DOF Pollen Microduck biped,
+  combining history-conditioned Universal DuckMotion whole-body tracking (330-D -> 15-D),
+  hierarchical visual-domain-randomized visuomotor soccer, multi-class RK3566 NPU
+  perception with 2D occupancy SLAM, a four-tier cognitive executive with acoustic
+  barge-in HRI, and a zero-allocation 50 Hz C++20 real-time daemon.

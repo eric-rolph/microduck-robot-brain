@@ -9,7 +9,8 @@
     "servos": "xl330",
     "control_hz": 50
   },
-  "description": "The policy set a microduck ships with: walking, standing, DuckMotion physics-aware motion skills, and the one-shots its buttons run.",
+  "description": "Legacy 14-DOF (61-D obs) Pollen and single-clip DuckMotion manifest. Superseded for production deployment by 15-DOF mouth-v1 policies in models/official_pollen_v2026_12/ and Universal DuckMotion v7_pi_fast in models/universal_duckmotion/v7_pi_fast/.",
+  "legacy_notice": "Entries marked experimental_failing_fidelity are retained strictly as historical Round-1 single-clip baselines and are NOT loaded by any production runtime.",
   "policies": [
     { "file": "alpha_walking.onnx",      "kind": "perpetual" },
     { "file": "BEST_alpha_walking.onnx", "name": "walk", "kind": "perpetual" },

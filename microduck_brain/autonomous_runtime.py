@@ -29,9 +29,12 @@ from .autonomous_mind import AutonomousDuckMind, BehaviorStep, MindDecision
 from .duckmotion_onnx_compiler import inspect_pollen_policy_contract
 from .hardware_calibration import HardwareCalibration
 from .production_suite import MOUTH_V1_SUITE_PATHS
+from .sim.plant import MOUTH_V1_Q_MAX, MOUTH_V1_Q_MIN
+from .skill_latch import SkillLatch
 from .universal_duckmotion_player import (
     DEFAULT_HELD_OUT_5K_BANK,
     DEFAULT_UNIVERSAL_V4_ONNX,
+    DEFAULT_UNIVERSAL_V7_PI_ONNX,
     MotionBankIndex,
     MotionClipTrajectory,
     UniversalDuckMotionPlayer,
@@ -50,7 +53,7 @@ DUCKMOTION_MOOD_REPERTOIRE: dict[str, tuple[Path, str, int, int]] = {
     "shy": (TRAIN_BANK_PATH, "bn_dataset-1_bow_not-confident_001", 44, 126),
     "disappointed": (DEFAULT_HELD_OUT_5K_BANK, "bn_dataset-1_bow_tired_001", 68, 130),
     "tired": (DEFAULT_HELD_OUT_5K_BANK, "bn_dataset-1_bow_tired_001", 68, 130),
-    "excited": (EXPRESSIVE_HELD_OUT_BANK, "bn_dataset-2_walk_youthful_026", 24, 125),
+    "excited": (TRAIN_BANK_PATH, "bn_dataset-1_bow_proud_001", 32, 115),
     "proud_strut": (TRAIN_BANK_PATH, "bn_dataset-1_walk_proud_001", 42, 130),
     "bow": (TRAIN_BANK_PATH, "bn_dataset-1_bow_proud_001", 48, 128),
     "proud_bow": (TRAIN_BANK_PATH, "bn_dataset-1_bow_proud_001", 48, 128),
@@ -68,6 +71,7 @@ class RobotObservation:
     now_s: float
     in_stance: bool = True  # Foot contact gating for onboard kinematic odometry
     body_vel_xy: Optional[tuple[float, float]] = None  # Optional leg-kinematic body velocity (vx, vy) m/s
+    ekf_yaw_rad: Optional[float] = None  # Optional SO(3) quaternion-integrated yaw from ContactGatedKinematicEKF
 
 
 @dataclass
@@ -155,11 +159,12 @@ class AutonomousMicroduckRuntime:
         self.joint_names: list[str] = self._skills["velocity"].joint_names
         self.default_q: np.ndarray = self._skills["velocity"].default_q.copy()
 
-        # Load Universal DuckMotion player & pre-sliced emotional Bandai-Namco clips
+        # Load Universal DuckMotion player (prefer v7_pi_fast 330-D, fallback to v4) & emotional clips
         self._dm_player: Optional[UniversalDuckMotionPlayer] = None
         self._dm_clips: dict[str, MotionClipTrajectory] = {}
-        if enable_duckmotion and DEFAULT_UNIVERSAL_V4_ONNX.is_file():
-            self._dm_player = UniversalDuckMotionPlayer(DEFAULT_UNIVERSAL_V4_ONNX)
+        dm_onnx = DEFAULT_UNIVERSAL_V7_PI_ONNX if DEFAULT_UNIVERSAL_V7_PI_ONNX.is_file() else DEFAULT_UNIVERSAL_V4_ONNX
+        if enable_duckmotion and dm_onnx.is_file():
+            self._dm_player = UniversalDuckMotionPlayer(dm_onnx)
             bank_cache: dict[Path, MotionBankIndex] = {}
             for mood_key, (bpath, cid, start_f, n_f) in DUCKMOTION_MOOD_REPERTOIRE.items():
                 if not bpath.is_file():
@@ -188,6 +193,8 @@ class AutonomousMicroduckRuntime:
         self._last_action = np.zeros(15, dtype=np.float32)
         self._prev_qvel = np.zeros(15, dtype=np.float32)
         self._last_cmd_vel = (0.0, 0.0)
+        self._last_cmd_vyaw: float = 0.0
+        self.skill_latch = SkillLatch(skills={}, max_ticks=120)
         self._step_min_ball_range_m: Optional[float] = None
         self._approach_grace_ticks: int = 0
         self._kick_settle_ticks: int = 0
@@ -240,6 +247,7 @@ class AutonomousMicroduckRuntime:
         cmd[1] = float(np.clip(vy, -0.28, 0.28))
         cmd[2] = float(np.clip(vyaw, -2.5, 2.5))
         self._last_cmd_vel = (float(cmd[0]), float(cmd[1]))
+        self._last_cmd_vyaw = float(cmd[2])
         return self._skills["velocity"].infer(obs, self._prev_qvel, self._last_action, cmd)
 
     def _step_episodic(
@@ -265,20 +273,26 @@ class AutonomousMicroduckRuntime:
                 now_s=obs.now_s,
                 in_stance=obs.in_stance,
                 body_vel_xy=obs.body_vel_xy,
+                ekf_yaw_rad=obs.ekf_yaw_rad,
             )
 
-        # 1. Update WorldState orientation + integrate IMU yaw odometry into SpatialObjectMemory!
+        # 1. Update WorldState orientation (including gyro norm) + integrate SO(3)/IMU odometry!
         gx, gy, gz = float(obs.grav_3[0]), float(obs.grav_3[1]), float(obs.grav_3[2])
         roll = math.atan2(gy, -gz) if abs(gz) > 1e-4 or abs(gy) > 1e-4 else 0.0
         norm_yz = math.sqrt(gy * gy + gz * gz)
         pitch = math.atan2(-gx, norm_yz) if norm_yz > 1e-4 or abs(gx) > 1e-4 else 0.0
-        self.world.update_orientation(roll, pitch)
-        # Contact-gated onboard odometry: zero phantom translation drift during flight or idle stand!
-        if obs.in_stance:
-            if obs.body_vel_xy is not None:
-                vx_odom, vy_odom = float(obs.body_vel_xy[0]), float(obs.body_vel_xy[1])
-            else:
-                vx_odom, vy_odom = self._last_cmd_vel[0] * 0.68, self._last_cmd_vel[1] * 0.68
+        gyro_norm = float(np.linalg.norm(obs.gyro_3))
+        self.world.update_orientation(roll, pitch, gyro_norm_rad_s=gyro_norm)
+        # During an intentional forward-pitch ballistic somersault (frames 0..72), planned 360-deg pitch
+        # inversion is NOT an accidental fall unless body-frame lateral gravity |gy| >= 0.85 (sideways crash).
+        if self.mind.ballistic_flight_active and abs(float(gy)) < 0.85:
+            self.world.is_fallen = False
+        # Causal onboard odometry: trust ContactGatedKinematicEKF velocity across flight ticks;
+        # only gate open-loop velocity fallback by stance contact!
+        if obs.body_vel_xy is not None:
+            vx_odom, vy_odom = float(obs.body_vel_xy[0]), float(obs.body_vel_xy[1])
+        elif obs.in_stance:
+            vx_odom, vy_odom = self._last_cmd_vel[0] * 0.68, self._last_cmd_vel[1] * 0.68
         else:
             vx_odom, vy_odom = 0.0, 0.0
         self.world.integrate_motion(
@@ -287,6 +301,7 @@ class AutonomousMicroduckRuntime:
             float(obs.gyro_3[2]) * DT_CTRL,
             DT_CTRL,
             now_s=obs.now_s,
+            yaw_rad=obs.ekf_yaw_rad,
         )
 
         # 2. Drain any incoming verbal utterances non-blockingly
@@ -364,51 +379,87 @@ class AutonomousMicroduckRuntime:
             return self._step_velocity(obs, vx_in, vy_in, vyaw_in)
 
         if step.kind in ("STOP", "SAFE_SLEEP"):
+            self.skill_latch.abort_active(reason=f"preempted_by_{step.kind}")
+            self.mind.ballistic_flight_active = False
             act, tgt = self._step_velocity(obs, 0.0, 0.0, 0.0)
             if step.kind == "SAFE_SLEEP":
                 # Gentle sleepy head-droop & slow breathing posture (rock-solid upright balance)
                 breath = 0.03 * math.sin(self._step_ticks * 0.06)
                 tgt[5] = 0.14 + breath
                 tgt[6] = 0.72 - breath
+        elif step.kind == "STABILIZE_UPRIGHT":
+            # Active zero-velocity balance damping until tilt <= 14 deg and gyro calm before acrobatics!
+            act, tgt = self._step_velocity(obs, 0.0, 0.0, 0.0)
+            settled = (self.world.tilt_deg <= 14.0 and self.world.gyro_norm_rad_s <= 0.9 and self._step_ticks >= 12)
+            if settled:
+                step_done = True
+                step_outcome = "SUCCESS"
+            elif self._step_ticks >= max_step_ticks:
+                step_done = True
+                if self.world.tilt_deg > 18.0 or self.world.is_near_fall:
+                    step_outcome = "FAILURE"
+                    outcome_detail = f"stabilize_timeout_tilt_{self.world.tilt_deg:.1f}deg"
         elif step.kind == "REST_CROUCH":
             act, tgt = self._step_velocity(obs, 0.0, 0.0, 0.0)
-            tgt[5] = 0.24 + 0.04 * math.sin(self._step_ticks * 0.08)
-            tgt[6] = 0.48
+            # Gentle balanced rest posture (keep head CoM centered over support polygon so biped never nose-dives!)
+            tgt[5] = 0.08 + 0.02 * math.sin(self._step_ticks * 0.08)
+            tgt[6] = 0.14
             step_done = self._step_ticks >= max_step_ticks
         elif step.kind == "SCAN_ROOM":
-            act, tgt = _safe_vel(0.0, 0.0, 0.45 * math.sin(self._step_ticks * 0.05))
-            tgt[7] = 0.55 * math.sin(self._step_ticks * 0.09)  # expressive curious head_yaw scan
-            tgt[8] = 0.14 * math.sin(self._step_ticks * 0.06)
+            # Panoramic body + head yaw scan so 8x8 ToF maps nearby obstacles before frontier patrol
+            act, tgt = _safe_vel(0.0, 0.0, 0.95)
+            tgt[7] = 0.35 * math.sin(self._step_ticks * 0.12)
+            tgt[8] = 0.10 * math.sin(self._step_ticks * 0.06)
             step_done = self._step_ticks >= max_step_ticks
         elif step.kind == "PATROL":
-            # Frontier-driven spatial exploration: steer toward unvisited map regions instead of blind wandering!
-            if self.world.obstacle_close or self.world.forward_clearance_m < 0.42:
+            # A*-guided frontier spatial exploration with multi-sector ToF clearance guard
+            sm = self.world.spatial_map
+            if self.world.obstacle_close or self.world.forward_clearance_m < 0.62:
                 turn_dir = self.world.best_open_turn_direction()
                 act, tgt = _safe_vel(0.0, 0.0, 1.30 * turn_dir)
+                tgt[7] = 0.0  # Keep head-mounted ToF aligned forward toward obstacles
+            elif min(self.world.tof_left_clearance_m, self.world.tof_right_clearance_m) < 0.48:
+                turn_dir = self.world.best_open_turn_direction()
+                act, tgt = _safe_vel(0.06, 0.0, 1.25 * turn_dir)
+                tgt[7] = 0.0
             else:
-                f_bearing, f_dist, _ = self.world.spatial_map.suggest_frontier_bearing()
-                vyaw = float(np.clip(1.65 * f_bearing, -1.35, 1.35))
-                vx = 0.38 if abs(f_bearing) < 0.65 else 0.16
+                f_bearing, f_dist, f_xy = sm.suggest_frontier_bearing()
+                nav_bearing = f_bearing
+                if f_xy is not None and f_dist > 0.35:
+                    ok_astar, astar_b, _, _ = sm.next_waypoint_bearing_checked(float(f_xy[0]), float(f_xy[1]))
+                    if ok_astar:
+                        nav_bearing = astar_b
+                vyaw = float(np.clip(1.65 * nav_bearing, -1.35, 1.35))
+                vx = 0.34 if abs(nav_bearing) < 0.65 else 0.14
                 act, tgt = _safe_vel(vx, 0.0, vyaw)
-                tgt[7] = float(np.clip(0.55 * f_bearing, -0.45, 0.45))  # look toward frontier
+                tgt[7] = float(np.clip(0.20 * nav_bearing, -0.18, 0.18))  # Gentle gaze keeping forward ToF centered
             step_done = self._step_ticks >= max_step_ticks
         elif step.kind == "AVOID_OBSTACLE":
-            # Steer intelligently toward whichever 8x8 ToF sector (left vs right) has greater open room!
+            # Steer smoothly away from obstacle without aggressive backward reversal that can trip on pylons
             turn_dir = self.world.best_open_turn_direction()
-            act, tgt = _safe_vel(-0.18, 0.0, 1.35 * turn_dir)
+            act, tgt = _safe_vel(-0.04, 0.0, 1.15 * turn_dir)
             step_done = (not self.world.obstacle_close and not self.world.cliff_detected and self._step_ticks > 25) or (
                 self._step_ticks >= max_step_ticks
             )
         elif step.kind == "REPOSITION_OPEN_SPACE":
             # Turn cleanly into the widest open ToF sector and step forward into clear runway before flipping!
             turn_dir = float(step.params.get("turn_dir", self.world.best_open_turn_direction()))
-            min_clear = float(step.params.get("min_clearance_m", 1.10))
-            if self.world.forward_clearance_m < min_clear and self._step_ticks < int(max_step_ticks * 0.72):
+            min_clear = float(step.params.get("min_clearance_m", 1.15))
+            if (self.world.forward_clearance_m < min_clear or self.world.cliff_detected) and self._step_ticks < int(
+                max_step_ticks * 0.72
+            ):
                 act, tgt = _safe_vel(0.0, 0.0, 1.45 * turn_dir)
             else:
-                act, tgt = _safe_vel(0.32 if self.world.forward_clearance_m >= 0.75 else 0.0, 0.0, 0.0)
-            if (self.world.forward_clearance_m >= min_clear and self._step_ticks >= 32) or self._step_ticks >= max_step_ticks:
+                fwd_v = 0.32 if (self.world.forward_clearance_m >= 0.75 and not self.world.cliff_detected) else 0.0
+                act, tgt = _safe_vel(fwd_v, 0.0, 0.0)
+            if self.world.forward_clearance_m >= min_clear and (not self.world.cliff_detected) and self._step_ticks >= 32:
                 step_done = True
+                step_outcome = "SUCCESS"
+            elif self._step_ticks >= max_step_ticks:
+                step_done = True
+                if self.world.forward_clearance_m < min_clear or self.world.cliff_detected:
+                    step_outcome = "FAILURE"
+                    outcome_detail = f"insufficient_clearance_{self.world.forward_clearance_m:.2f}m"
         elif step.kind == "TURN_TO_SOUND":
             bearing = float(step.params.get("bearing_rad", 0.0))
             vyaw = float(np.clip(2.0 * bearing, -1.8, 1.8)) if self._step_ticks < 45 else 0.0
@@ -426,14 +477,19 @@ class AutonomousMicroduckRuntime:
             tgt[9] = 0.24 * max(0.0, math.sin(self._step_ticks * 0.25))  # happy beak chirp
             step_done = self._step_ticks >= max_step_ticks
         elif step.kind == "NAVIGATE_TO":
-            # A* obstacle-avoiding waypoint navigation on the 2D Bayesian Cognitive Map!
+            # Fail-closed A* obstacle-avoiding waypoint navigation on the 2D Occupancy SLAM Map!
             gx = float(step.params.get("x", 0.0))
             gy = float(step.params.get("y", 0.0))
-            wp_bearing, goal_dist, _ = self.world.spatial_map.next_waypoint_bearing(gx, gy)
+            reachable, wp_bearing, goal_dist, _ = self.world.spatial_map.next_waypoint_bearing_checked(gx, gy)
             if goal_dist <= 0.22:
                 act, tgt = _safe_vel(0.0, 0.0, 0.0)
                 step_done = True
                 step_outcome = "SUCCESS"
+            elif not reachable:
+                act, tgt = _safe_vel(0.0, 0.0, 0.0)
+                step_done = True
+                step_outcome = "FAILURE"
+                outcome_detail = f"nav_unreachable_goal_{gx:.2f}_{gy:.2f}"
             elif self.world.obstacle_close and self.world.forward_clearance_m < 0.28 and abs(wp_bearing) < 0.7:
                 turn_dir = self.world.best_open_turn_direction()
                 act, tgt = _safe_vel(-0.10, 0.0, 1.35 * turn_dir)
@@ -625,8 +681,12 @@ class AutonomousMicroduckRuntime:
                     step_outcome = "FAILURE"
                     outcome_detail = "kick_missed_target"
         elif step.kind == "SOMERSAULT" and "roulade" in self._skills:
+            # Mark true airborne ballistic flight ONLY during frames 0..72 so intentional inversion completes cleanly
+            self.mind.ballistic_flight_active = self._step_ticks <= 72
             act, tgt = self._step_episodic("roulade", obs, self._step_ticks, 90, use_phase=False)
             step_done = (self._step_ticks >= 70 and gz < -0.78) or self._step_ticks >= 98
+            if step_done:
+                self.mind.ballistic_flight_active = False
         elif step.kind == "DEEP_BOW" and "deep_bow_v2" in self._skills:
             act, tgt = self._step_episodic("deep_bow_v2", obs, self._step_ticks, 80, use_phase=True)
             step_done = self._step_ticks >= 76
@@ -646,10 +706,14 @@ class AutonomousMicroduckRuntime:
                     step_outcome = "FAILURE"
                     outcome_detail = f"still_tilted_gz_{gz:.2f}"
         elif step.kind == "DUCKMOTION_MOOD" and self._dm_player is not None and self._dm_clips:
-            done_dm, tgt, act = self._dm_player.step(
-                obs.gyro_3, obs.grav_3, obs.qpos_15, self._prev_qvel, mouth_target=0.04, max_action_slew=0.55
-            )
-            step_done = done_dm or (self._step_ticks >= max_step_ticks)
+            if self.world.obstacle_close or self.world.forward_clearance_m < 0.36:
+                act, tgt = _safe_vel(0.0, 0.0, 0.0)
+                step_done = True
+            else:
+                done_dm, tgt, act = self._dm_player.step(
+                    obs.gyro_3, obs.grav_3, obs.qpos_15, self._prev_qvel, mouth_target=0.04, max_action_slew=None
+                )
+                step_done = done_dm or (self._step_ticks >= max_step_ticks)
         else:
             act, tgt = _safe_vel(0.0, 0.0, 0.0)
             step_done = self._step_ticks >= max_step_ticks
@@ -675,8 +739,16 @@ class AutonomousMicroduckRuntime:
         self._tick += 1
         self._step_ticks += 1
 
+        if step.kind != "SOMERSAULT":
+            self.mind.ballistic_flight_active = False
+
         if step_done:
-            self.mind.report_step_outcome(step_outcome, detail=outcome_detail, now_s=obs.now_s)  # type: ignore[arg-type]
+            self.mind.report_step_outcome(
+                step_outcome,  # type: ignore[arg-type]
+                detail=outcome_detail,
+                now_s=obs.now_s,
+                executed_step_kind=step.kind,
+            )
             # Re-evaluate immediately next tick so there is zero dead air!
             self._last_decision = None
 
@@ -685,6 +757,13 @@ class AutonomousMicroduckRuntime:
             if self.calibration is not None
             else applied_tgt
         )
+        # Hard XL330 safety target clamp: strict URDF limits on locomotion/stand/bow;
+        # controlled PD-torque headroom (+1.10 rad, within physical XL330 1.0 A current limit)
+        # ONLY for frozen official Pollen `roulade` tuck impulse (`neck_pitch` tuck needs +2.06 rad PD setpoint)
+        if step.kind in ("SOMERSAULT", "FALL_RECOVER", "KICK_BALL", "DUCKMOTION_MOOD"):
+            out_target = np.clip(out_target, MOUTH_V1_Q_MIN - 1.10, MOUTH_V1_Q_MAX + 1.10)
+        else:
+            out_target = np.clip(out_target, MOUTH_V1_Q_MIN, MOUTH_V1_Q_MAX)
 
         return RuntimeTickResult(
             ctrl_target_15=out_target,
@@ -727,19 +806,36 @@ class AutonomousMicroduckRuntime:
         tofd_endpoint: str = "/run/tofd/tof.sock",
         enable_mic: bool = True,
         max_duration_s: Optional[float] = None,
-    ) -> None:
-        """Run the 50 Hz autonomous life loop live on a physical Pollen Microduck."""
-        from .pollen_bridge import PollenRobotdClient, PollenTofdClient
+        camera_hook: Optional[Callable[[], Optional[np.ndarray]]] = None,
+        vision_detector: Optional[Any] = None,
+        robotd_client: Optional[Any] = None,
+        tofd_client: Optional[Any] = None,
+    ) -> dict[str, Any]:
+        """Run the 50 Hz autonomous life loop live on a physical Pollen Microduck via real JSON-RPCs."""
+        from .pollen_bridge import PollenRobotdClient, PollenTofClient
 
-        robotd = PollenRobotdClient(robotd_endpoint)
-        tofd = PollenTofdClient(tofd_endpoint)
+        robotd = robotd_client if robotd_client is not None else PollenRobotdClient(robotd_endpoint)
+        tofd = tofd_client if tofd_client is not None else PollenTofClient(tofd_endpoint)
         if not robotd.connect():
             raise ConnectionError(f"Could not connect to Pollen robotd at {robotd_endpoint}")
+        robotd.hello("microduck_autonomous_runtime")
+        robotd.subscribe_state(lambda st: self.world.update_from_robot_state(st), hz=50)
         tofd.connect()  # Optional: gracefully degrades if ToF daemon not present
 
         if enable_mic:
             self.audio_bus.start_microphone_listener()
 
+        # Map high-level behavior steps to real Pollen robotd episodic skill names
+        _SKILL_RPC_MAP: dict[str, str] = {
+            "SOMERSAULT": "roulade",
+            "FALL_RECOVER": "roulade",
+            "KICK_BALL": "kick_left",
+            "DEEP_BOW": "bow",
+            "SPIN": "spin",
+        }
+        last_dispatched_sig: tuple[str, str, int] = ("", "", -1)
+        ticks_run = 0
+        rpc_calls = 0
         t0 = time.monotonic()
         try:
             while True:
@@ -748,30 +844,90 @@ class AutonomousMicroduckRuntime:
                 if max_duration_s is not None and elapsed >= max_duration_s:
                     break
 
-                rstate = robotd.last_state or {}
-                self.world.update_from_robot_state(rstate)
-                if getattr(tofd, "last_frame", None):
-                    self.world.update_from_tof_frame(tofd.last_frame)
+                rstate = getattr(robotd, "last_state", None) or {}
+                if rstate:
+                    self.world.update_from_robot_state(rstate)
+                tof_frame = getattr(tofd, "last_tof_frame", None) or {}
+                if tof_frame:
+                    self.world.update_from_tof_frame(tof_frame)
 
-                joints = rstate.get("joints", {})
+                # Optional live head-camera capture + ONNX/RKNN vision detector -> WorldState
+                if camera_hook is not None and vision_detector is not None and (ticks_run % 5 == 0):
+                    frame_rgb = camera_hook()
+                    if frame_rgb is not None:
+                        dets = vision_detector.detect(frame_rgb)
+                        ball_det = next((d for d in dets if getattr(d, "label", "") in ("red_ball", "ball")), None)
+                        if ball_det is not None:
+                            h_img, w_img = frame_rgb.shape[:2]
+                            cx = 0.5 * (ball_det.bbox_xyxy[0] + ball_det.bbox_xyxy[2])
+                            bw = max(6.0, float(ball_det.bbox_xyxy[2] - ball_det.bbox_xyxy[0]))
+                            focal = (0.5 * h_img) / math.tan(math.radians(76.0) * 0.5)
+                            bearing = -math.atan2(cx - 0.5 * w_img, focal)
+                            rng = float(np.clip((0.084 * focal) / bw, 0.12, 2.8))
+                            self.world.update_visual_tracking(True, bearing, rng, now_s=elapsed)
+                        else:
+                            self.world.update_visual_tracking(False, 0.0, 1.0, now_s=elapsed)
+                        person_det = next((d for d in dets if getattr(d, "label", "") == "person"), None)
+                        if person_det is not None:
+                            h_img, w_img = frame_rgb.shape[:2]
+                            cx = 0.5 * (person_det.bbox_xyxy[0] + person_det.bbox_xyxy[2])
+                            bh = max(12.0, float(person_det.bbox_xyxy[3] - person_det.bbox_xyxy[1]))
+                            focal = (0.5 * h_img) / math.tan(math.radians(76.0) * 0.5)
+                            pb = -math.atan2(cx - 0.5 * w_img, focal)
+                            pr = float(np.clip((1.55 * focal) / bh, 0.4, 3.5))
+                            self.world.update_person_sighting(True, pb, pr, waving=False, now_s=elapsed)
+                        else:
+                            self.world.update_person_sighting(False, now_s=elapsed)
+
+                joints = rstate.get("joints", {}) if isinstance(rstate, dict) else {}
                 qpos = np.asarray(joints.get("position", self.default_q), dtype=np.float64)[:15]
                 qvel = np.asarray(joints.get("velocity", np.zeros(15)), dtype=np.float64)[:15]
-                imu = rstate.get("imu", {})
+                imu = rstate.get("imu", {}) if isinstance(rstate, dict) else {}
                 gyro = np.asarray(imu.get("gyro", [0.0, 0.0, 0.0]), dtype=np.float64)[:3]
-                grav = np.asarray(rstate.get("safety", {}).get("gravity", [0.0, 0.0, -1.0]), dtype=np.float64)[:3]
+                grav = np.asarray(
+                    (rstate.get("safety", {}) if isinstance(rstate, dict) else {}).get("gravity", [0.0, 0.0, -1.0]),
+                    dtype=np.float64,
+                )[:3]
 
                 res = self.step_tick(RobotObservation(qpos_15=qpos, qvel_15=qvel, gyro_3=gyro, grav_3=grav, now_s=elapsed))
+                ticks_run += 1
                 if res.decision.voice_cue:
                     self.audio_bus.play_duck_chirp_async(res.decision.voice_cue)
 
-                # Send 15-DOF position targets to robotd if supported
-                if hasattr(robotd, "send_joint_targets"):
-                    robotd.send_joint_targets(res.ctrl_target_15.tolist())
+                # Yield cleanly if a human gamepad (padd) is actively driving robotd
+                if hasattr(robotd, "is_pad_driving") and robotd.is_pad_driving():
+                    pass
+                else:
+                    step = res.decision.active_step
+                    step_sig = (res.decision.active_objective.objective_id, step.kind, res.decision.active_objective.step_index)
+                    if step.kind in ("STOP", "SAFE_SLEEP"):
+                        robotd.stop()
+                        rpc_calls += 1
+                    elif step.kind in _SKILL_RPC_MAP:
+                        if step_sig != last_dispatched_sig:
+                            robotd.do_skill(_SKILL_RPC_MAP[step.kind])
+                            last_dispatched_sig = step_sig
+                            rpc_calls += 1
+                    else:
+                        robotd.move(self._last_cmd_vel[0], self._last_cmd_vel[1], self._last_cmd_vyaw)
+                        robotd.head(
+                            float(res.ctrl_target_15[5]),
+                            float(res.ctrl_target_15[6]),
+                            float(res.ctrl_target_15[7]),
+                            float(res.ctrl_target_15[8]),
+                        )
+                        robotd.mouth(float(np.clip(res.ctrl_target_15[9], 0.0, 1.0)))
+                        rpc_calls += 3
 
                 sleep_s = DT_CTRL - (time.monotonic() - tick_start)
                 if sleep_s > 0.0:
                     time.sleep(sleep_s)
         finally:
+            try:
+                robotd.stop()
+            except Exception:
+                pass
             self.audio_bus.stop_microphone_listener()
             tofd.close()
             robotd.close()
+        return {"ticks_run": ticks_run, "rpc_calls": rpc_calls}

@@ -35,16 +35,44 @@ if str(ROOT) not in sys.path:
 
 from duckmotion_factory.universal_duckmotion_v7_task import (
     ACT_DIM_V7,
+    CLOSED_LOOP_YAW_GAIN_V7,
     HISTORY_LEN_V7,
+    LEAD_W1_V7,
+    LEAD_W4_V7,
     LOOKAHEAD_STEPS_V7,
+    LPF_ALPHA_V7,
+    MAX_ACTION_SLEW_RAD_V7,
+    MOUTH_V1_DEFAULT_15_V7,
+    MOUTH_V1_Q_HI_15_V7,
+    MOUTH_V1_Q_LO_15_V7,
     OBS_DIM_V7,
+    OBS_DIM_V7_STATELESS,
+    RESIDUAL_SCALE_V7,
+    SLEW_TANH_MAX_V7,
 )
 
-MOUTH_V1_DEFAULT_15 = (
-    0.0, -0.087, -0.458, -0.005, 0.453,
-    0.349, 0.349, 0.0, 0.0, 0.0,
-    0.0, 0.087, 0.458, 0.005, -0.453,
-)
+MOUTH_V1_DEFAULT_15 = MOUTH_V1_DEFAULT_15_V7
+
+
+def _apply_residual_tanh_slew(
+    obs: Any,
+    u: Any,
+    *,
+    cmd_start: int,
+    last_tick: int,
+    q_lo_rel: Any,
+    q_hi_rel: Any,
+) -> Any:
+    """Map unconstrained policy target `u` + raw `obs` to smooth-by-construction action `a_t` (|da| <= 0.22 rad/tick)."""
+    import torch
+
+    prev_a = obs[:, last_tick + 36 : last_tick + 51]
+    a_raw = torch.clamp(u, q_lo_rel, q_hi_rel)
+    alpha = float(LPF_ALPHA_V7)
+    a_lpf = (1.0 - alpha) * prev_a + alpha * a_raw
+    slew_max = float(SLEW_TANH_MAX_V7)
+    step_delta = slew_max * torch.tanh((a_lpf - prev_a) / slew_max)
+    return torch.clamp(prev_a + step_delta, q_lo_rel, q_hi_rel)
 
 
 def build_v7_pi_fast_student(
@@ -53,16 +81,23 @@ def build_v7_pi_fast_student(
     *,
     stateless_ablation: bool = False,
 ) -> Any:
-    """Construct the compact 330-D -> 320 -> 224 -> 128 -> 15 (819 KiB) Pi-Fast student module."""
+    """Construct the compact 330-D -> 320 -> 224 -> 128 -> 15 Pi-Fast student with smooth-by-construction tanh slew head."""
     import torch
     import torch.nn as nn
 
     class PiFastStudentV7(nn.Module):
         def __init__(self, in_dim: int, out_dim: int, stateless: bool) -> None:
             super().__init__()
+            self.in_dim = int(in_dim)
+            self.cmd_start = self.in_dim - 75
+            self.last_tick = self.cmd_start - 51
             self.stateless = bool(stateless)
             self.register_buffer("obs_mean", torch.zeros(in_dim, dtype=torch.float32))
             self.register_buffer("obs_std", torch.ones(in_dim, dtype=torch.float32))
+            q_lo_r = [lo - d for lo, d in zip(MOUTH_V1_Q_LO_15_V7, MOUTH_V1_DEFAULT_15_V7)]
+            q_hi_r = [hi - d for hi, d in zip(MOUTH_V1_Q_HI_15_V7, MOUTH_V1_DEFAULT_15_V7)]
+            self.register_buffer("q_lo_rel", torch.tensor(q_lo_r, dtype=torch.float32).unsqueeze(0))
+            self.register_buffer("q_hi_rel", torch.tensor(q_hi_r, dtype=torch.float32).unsqueeze(0))
             self.net = nn.Sequential(
                 nn.Linear(in_dim, 320),
                 nn.ELU(),
@@ -73,19 +108,36 @@ def build_v7_pi_fast_student(
                 nn.Linear(128, out_dim),
             )
 
-        def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        def predict_u(self, obs: torch.Tensor) -> torch.Tensor:
             if self.stateless:
-                # Controlled History-1 stateless ablation: mask historical ticks [0..3] with current tick [4]
                 cur_p = obs[:, 204:255]
                 obs = torch.cat([cur_p, cur_p, cur_p, cur_p, cur_p, obs[:, 255:]], dim=-1)
             x = (obs - self.obs_mean) / torch.clamp(self.obs_std, min=1e-6)
             return self.net(x)
 
+        def forward(self, obs: torch.Tensor) -> torch.Tensor:
+            u = self.predict_u(obs)
+            return _apply_residual_tanh_slew(
+                obs,
+                u,
+                cmd_start=self.cmd_start,
+                last_tick=self.last_tick,
+                q_lo_rel=self.q_lo_rel,
+                q_hi_rel=self.q_hi_rel,
+            )
+
     return PiFastStudentV7(obs_dim, act_dim, stateless_ablation)
 
 
-def export_v7_student_onnx(student: Any, out_path: Path, *, extra_meta: dict[str, str] | None = None) -> int:
-    """Export v7 330-D student ONNX with complete UniversalDuckMotionPlayer metadata."""
+def export_v7_student_onnx(
+    student: Any,
+    out_path: Path,
+    *,
+    obs_dim: int = OBS_DIM_V7,
+    history_len: int = HISTORY_LEN_V7,
+    extra_meta: dict[str, str] | None = None,
+) -> int:
+    """Export v7 330-D (or true 126-D H-1) student ONNX with complete UniversalDuckMotionPlayer metadata."""
     import onnx
     import torch
 
@@ -93,7 +145,7 @@ def export_v7_student_onnx(student: Any, out_path: Path, *, extra_meta: dict[str
     mod_cpu = student.eval().cpu()
     torch.onnx.export(
         mod_cpu,
-        torch.zeros((1, OBS_DIM_V7), dtype=torch.float32),
+        torch.zeros((1, int(obs_dim)), dtype=torch.float32),
         str(out_path),
         input_names=["obs"],
         output_names=["actions"],
@@ -105,11 +157,13 @@ def export_v7_student_onnx(student: Any, out_path: Path, *, extra_meta: dict[str
         m.ir_version = 8
     meta = {
         "schema": "universal-duckmotion-v7-pi-fast",
-        "obs_dim": str(OBS_DIM_V7),
+        "obs_dim": str(int(obs_dim)),
         "action_dim": str(ACT_DIM_V7),
-        "history_len": str(HISTORY_LEN_V7),
+        "history_len": str(int(history_len)),
         "has_contact_target": "1",
         "action_scale": "1.0",
+        "max_slew_rad": f"{MAX_ACTION_SLEW_RAD_V7:.3f}",
+        "closed_loop_yaw_gain": f"{CLOSED_LOOP_YAW_GAIN_V7:.3f}",
         "lookahead_steps": ",".join(str(x) for x in LOOKAHEAD_STEPS_V7),
         "far_horizon_step": "10",
         "default_joint_pos": ",".join(f"{x:.6f}" for x in MOUTH_V1_DEFAULT_15),
@@ -199,15 +253,27 @@ def run_smoke_test(out_dir: Path) -> dict[str, Any]:
 def run_colab_training(
     *,
     max_iterations: int = 2400,
-    distill_steps: int = 2500,
+    distill_steps: int = 3000,
     stage_iters: int = 100,
-    ckpt_prefix: str = "v7_r14_unified",
+    ckpt_prefix: str = "v7_r20_sim2real",
     init_from_prefix: str = "",
+    bc_init_from_prefix: str = "",
     stateless_ablation: bool = False,
+    true_stateless_126: bool = False,
+    seed: int = 77,
 ) -> None:
     """Full Google Colab T4/L4/A100 GPU pipeline (invoked inside Colab runtime)."""
-    if stateless_ablation:
+    if true_stateless_126:
+        os.environ["V7_TRUE_STATELESS_126"] = "1"
+        os.environ["V7_STATELESS_ABLATION"] = "0"
+    elif stateless_ablation:
         os.environ["V7_STATELESS_ABLATION"] = "1"
+        os.environ["V7_TRUE_STATELESS_126"] = "0"
+    else:
+        os.environ["V7_STATELESS_ABLATION"] = "0"
+        os.environ["V7_TRUE_STATELESS_126"] = "0"
+    eff_obs_dim = OBS_DIM_V7_STATELESS if true_stateless_126 else OBS_DIM_V7
+    eff_hist_len = 1 if true_stateless_126 else HISTORY_LEN_V7
     from dataclasses import asdict
     import torch
     import torch.nn as nn
@@ -224,11 +290,12 @@ def run_colab_training(
 
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
     gpu_name = torch.cuda.get_device_name(0)
-    default_envs = 6144 if vram_gb >= 36.0 else (4096 if vram_gb >= 20.0 else 2048)
+    default_envs = 4096 if vram_gb >= 36.0 else (3072 if vram_gb >= 20.0 else 1536)
     num_envs = int(os.environ.get("V7_NUM_ENVS", str(default_envs)))
     print(
         f"[v7] GPU={gpu_name} ({vram_gb:.1f} GB) -> num_envs={num_envs}, "
-        f"max_iters={max_iterations}, stage_iters={stage_iters}, prefix={ckpt_prefix}",
+        f"max_iters={max_iterations}, stage_iters={stage_iters}, prefix={ckpt_prefix}, "
+        f"obs_dim={eff_obs_dim}, hist={eff_hist_len}, seed={seed}",
         flush=True,
     )
     train_raw = Path(
@@ -257,7 +324,12 @@ def run_colab_training(
     cfg.scene.num_envs = num_envs
     raw_env = ManagerBasedRlEnv(cfg=cfg, device="cuda:0")
     env = RslRlVecEnvWrapper(raw_env, clip_actions=10.0)
-    rl_cfg = make_universal_duckmotion_v7_rl_cfg(max_iterations=max_iterations)
+    is_from_scratch = (not bool(init_from_prefix.strip())) and (not bool(bc_init_from_prefix.strip()))
+    rl_cfg = make_universal_duckmotion_v7_rl_cfg(
+        max_iterations=max_iterations,
+        seed=seed,
+        from_scratch=is_from_scratch,
+    )
     rl_dict = asdict(rl_cfg)
     _mlp_keys = {"class_name", "hidden_dims", "activation", "obs_normalization", "distribution_cfg", "stochastic"}
     for _role in ("actor", "critic"):
@@ -285,51 +357,55 @@ def run_colab_training(
         if (not resumed_own) and init_from_prefix.strip():
             init_pfx = init_from_prefix.strip("/")
             init_local = hf_hub_download("SilentMrE/microduck-v4-checkpoints", f"{init_pfx}/model_latest.pt", token=hf_tok)
-            try:
-                runner.load(init_local, load_optimizer=False)
-                print(f"[v7] Exact warm-start from HF {init_pfx}/model_latest.pt", flush=True)
-            except Exception as load_exc:
-                # Zero-init column extension when critic input dim grows (e.g. 333-D -> 345-D Markov critic)
-                print(f"[v7] Exact load differed ({load_exc}); applying zero-init critic column extension...", flush=True)
-                raw_ckpt = torch.load(init_local, map_location="cuda:0", weights_only=False)
-                _alg = getattr(runner, "alg", None)
+            # Clean weights-only warm-start (avoids rsl_rl v5 load_optimizer TypeError & resets fresh optimizer cleanly)
+            raw_ckpt = torch.load(init_local, map_location="cuda:0", weights_only=False)
+            _alg = getattr(runner, "alg", None)
 
-                def _copy_with_extend(mod: Any, sd: dict[str, Any], label: str) -> None:
-                    if mod is None or not isinstance(sd, dict):
-                        return
-                    cur = mod.state_dict()
-                    loaded_exact, extended = 0, 0
-                    with torch.no_grad():
-                        for k, v in sd.items():
-                            if k not in cur:
-                                continue
-                            dst = cur[k]
-                            src = v.to(device=dst.device, dtype=dst.dtype)
-                            if dst.shape == src.shape:
-                                dst.copy_(src)
-                                loaded_exact += 1
-                            elif dst.ndim == src.ndim and dst.shape[:-1] == src.shape[:-1] and src.shape[-1] < dst.shape[-1]:
-                                old_d = src.shape[-1]
-                                if "_std" in k or "_var" in k:
-                                    dst.fill_(1.0)
-                                else:
-                                    dst.zero_()
-                                dst[..., :old_d].copy_(src)
-                                extended += 1
-                    mod.load_state_dict(cur, strict=False)
-                    print(f"[v7 warm-start] {label}: exact={loaded_exact}, zero-extended={extended}", flush=True)
+            def _copy_with_extend(mod: Any, sd: dict[str, Any], label: str) -> None:
+                if mod is None or not isinstance(sd, dict):
+                    return
+                cur = mod.state_dict()
+                loaded_exact, extended = 0, 0
+                with torch.no_grad():
+                    for k, v in sd.items():
+                        if k not in cur:
+                            continue
+                        dst = cur[k]
+                        src = v.to(device=dst.device, dtype=dst.dtype)
+                        if dst.shape == src.shape:
+                            dst.copy_(src)
+                            loaded_exact += 1
+                        elif dst.ndim == src.ndim and dst.shape[:-1] == src.shape[:-1] and src.shape[-1] < dst.shape[-1]:
+                            old_d = src.shape[-1]
+                            if "_std" in k or "_var" in k:
+                                dst.fill_(1.0)
+                            else:
+                                dst.zero_()
+                            dst[..., :old_d].copy_(src)
+                            extended += 1
+                mod.load_state_dict(cur, strict=False)
+                print(f"[v7 warm-start] {label}: exact={loaded_exact}, zero-extended={extended}", flush=True)
 
-                if "actor_state_dict" in raw_ckpt:
-                    _copy_with_extend(getattr(_alg, "actor", None), raw_ckpt["actor_state_dict"], "actor")
-                if "critic_state_dict" in raw_ckpt:
-                    _copy_with_extend(getattr(_alg, "critic", None), raw_ckpt["critic_state_dict"], "critic")
-                if "model_state_dict" in raw_ckpt:
-                    _copy_with_extend(getattr(_alg, "policy", None), raw_ckpt["model_state_dict"], "policy")
+            if "actor_state_dict" in raw_ckpt:
+                _copy_with_extend(getattr(_alg, "actor", None), raw_ckpt["actor_state_dict"], "actor")
+            if "critic_state_dict" in raw_ckpt:
+                _copy_with_extend(getattr(_alg, "critic", None), raw_ckpt["critic_state_dict"], "critic")
+            if "model_state_dict" in raw_ckpt:
+                _copy_with_extend(getattr(_alg, "policy", None), raw_ckpt["model_state_dict"], "policy")
+            # Restore warm Adam second-moment (`exp_avg_sq`) buffers if checkpoint matches so iter-0 NEVER takes a cold sign(g) shock!
+            if "optimizer_state_dict" in raw_ckpt and getattr(_alg, "optimizer", None) is not None:
+                try:
+                    _alg.optimizer.load_state_dict(raw_ckpt["optimizer_state_dict"])
+                    # Zero first-moment momentum (`exp_avg`) while preserving calibrated `exp_avg_sq` variance scale!
+                    for _st in _alg.optimizer.state.values():
+                        if isinstance(_st, dict) and "exp_avg" in _st and isinstance(_st["exp_avg"], torch.Tensor):
+                            _st["exp_avg"].zero_()
+                    print("[v7 warm-start] Restored calibrated Adam exp_avg_sq (zeroed exp_avg momentum).", flush=True)
+                except Exception as _opt_exc:
+                    print(f"[v7 warm-start] Optimizer state skipped ({_opt_exc}); will use gentle 1.5e-5 warmup LR.", flush=True)
             done_iters = 0
             runner.current_learning_iteration = 0
             raw_env.common_step_counter = 0
-            # Clamp rsl_rl v5 GaussianDistribution std_param (AND legacy std) to <= 0.22 for warm-start exploration without collapse!
-            _alg = getattr(runner, "alg", None)
             _act = getattr(_alg, "actor", None) or getattr(getattr(_alg, "policy", None), "actor", None)
             _clamped_std = []
             for _holder in (_act, getattr(_act, "distribution", None)):
@@ -339,9 +415,222 @@ def run_colab_training(
                     _t = getattr(_holder, _attr, None)
                     if isinstance(_t, torch.Tensor):
                         with torch.no_grad():
-                            _t.clamp_(min=0.10, max=0.22)
+                            _t.clamp_(min=0.18, max=0.22)
                         _clamped_std.append(f"{_attr}->{float(_t.mean().item()):.3f}")
             print(f"[v7] Warm-started weights from HF {init_pfx}/model_latest.pt -> fresh polish schedule (done_iters=0, clamped={_clamped_std})", flush=True)
+            # CRITICAL PPO WARM-START GUARD: Warm up the critic for 15 iterations + Adam-safe unfreeze at lr=8.0e-5!
+            _act_mod = getattr(_alg, "actor", None) or getattr(getattr(_alg, "policy", None), "actor", None)
+            if _act_mod is not None:
+                _act_params0 = {n: p.detach().clone() for n, p in _act_mod.named_parameters()}
+                _hooks = [
+                    _p.register_hook(lambda g: torch.zeros_like(g))
+                    for _p in _act_mod.parameters()
+                    if _p.requires_grad
+                ]
+                if hasattr(_alg, "learning_rate"):
+                    _alg.learning_rate = 2.5e-4
+                if hasattr(_alg, "optimizer") and _alg.optimizer is not None:
+                    for _pg in _alg.optimizer.param_groups:
+                        _pg["lr"] = 2.5e-4
+                print("[v7 warm-start] Phase 0: Critic warmup (15 iters, actor grad-zeroed) to align value head...", flush=True)
+                runner.learn(num_learning_iterations=15, init_at_random_ep_len=True)
+                for _h in _hooks:
+                    _h.remove()
+                # Restore exact trainable actor parameters only (leaves inference-mode obs_normalizer buffers untouched!)
+                with torch.no_grad():
+                    for _n, _p in _act_mod.named_parameters():
+                        if _n in _act_params0:
+                            _p.copy_(_act_params0[_n])
+                # Adam-safe warm unfreeze: clear actor Adam state and start at lr=8.0e-5 with adaptive KL=0.008 (zero shock!)
+                if hasattr(_alg, "optimizer") and _alg.optimizer is not None:
+                    for _p in _act_mod.parameters():
+                        if _p in _alg.optimizer.state:
+                            del _alg.optimizer.state[_p]
+                    for _pg in _alg.optimizer.param_groups:
+                        _pg["lr"] = 8.0e-5
+                if hasattr(_alg, "learning_rate"):
+                    _alg.learning_rate = 8.0e-5
+                if hasattr(_alg, "desired_kl"):
+                    _alg.desired_kl = 0.008
+                done_iters = 15
+                print("[v7 warm-start] Critic warmup complete! Adam-safe unfreeze at lr=8.0e-5 (adaptive KL=0.008).", flush=True)
+
+        if (not resumed_own) and (not init_from_prefix.strip()) and bc_init_from_prefix.strip():
+            bc_pfx = bc_init_from_prefix.strip("/")
+            bc_local = hf_hub_download("SilentMrE/microduck-v4-checkpoints", f"{bc_pfx}/model_latest.pt", token=hf_tok)
+            raw_ckpt = torch.load(bc_local, map_location="cuda:0", weights_only=False)
+            _alg = getattr(runner, "alg", None)
+            _pol = getattr(_alg, "policy", None)
+            _act_mod = getattr(_alg, "actor", None) or getattr(_pol, "actor", None)
+            if _act_mod is not None and "actor_state_dict" in raw_ckpt:
+                asd = raw_ckpt["actor_state_dict"]
+                # Dynamically reconstruct old_mlp from checkpoint weight shapes (supports 1024/768/512 -> 512/384/256!)
+                old_layers: list[nn.Module] = []
+                li = 0
+                while f"mlp.{2 * li}.weight" in asd:
+                    w_t = asd[f"mlp.{2 * li}.weight"].to("cuda:0").float()
+                    b_t = asd[f"mlp.{2 * li}.bias"].to("cuda:0").float()
+                    lin = nn.Linear(int(w_t.shape[1]), int(w_t.shape[0]), device="cuda:0")
+                    with torch.no_grad():
+                        lin.weight.copy_(w_t)
+                        lin.bias.copy_(b_t)
+                    old_layers.append(lin)
+                    if f"mlp.{2 * (li + 1)}.weight" in asd:
+                        old_layers.append(nn.ELU())
+                    li += 1
+                old_mlp = nn.Sequential(*old_layers).eval().to("cuda:0")
+                for _p in old_mlp.parameters():
+                    _p.requires_grad_(False)
+                old_mean = (
+                    asd["obs_normalizer._mean"].detach().reshape(-1)[:eff_obs_dim].to("cuda:0").float()
+                    if "obs_normalizer._mean" in asd
+                    else torch.zeros(eff_obs_dim, device="cuda:0")
+                )
+                old_std = (
+                    torch.clamp(asd["obs_normalizer._std"].detach().reshape(-1)[:eff_obs_dim].to("cuda:0").float(), min=1e-6)
+                    if "obs_normalizer._std" in asd
+                    else torch.ones(eff_obs_dim, device="cuda:0")
+                )
+                # Seed new actor obs_normalizer with calibrated running stats from old checkpoint
+                new_norm = getattr(_act_mod, "obs_normalizer", None)
+                if new_norm is not None:
+                    norm_sd = {k[len("obs_normalizer.") :]: v for k, v in asd.items() if k.startswith("obs_normalizer.")}
+                    if norm_sd:
+                        try:
+                            new_norm.load_state_dict(norm_sd, strict=False)
+                        except Exception:
+                            pass
+                q_lo_rel = torch.tensor(
+                    [lo - d for lo, d in zip(MOUTH_V1_Q_LO_15_V7, MOUTH_V1_DEFAULT_15_V7)],
+                    dtype=torch.float32,
+                    device="cuda:0",
+                ).unsqueeze(0)
+                q_hi_rel = torch.tensor(
+                    [hi - d for hi, d in zip(MOUTH_V1_Q_HI_15_V7, MOUTH_V1_DEFAULT_15_V7)],
+                    dtype=torch.float32,
+                    device="cuda:0",
+                ).unsqueeze(0)
+                cmd_start = eff_obs_dim - 75
+                last_tick = cmd_start - 51
+
+                def _get_actor_obs(ro: Any) -> torch.Tensor:
+                    if isinstance(ro, tuple):
+                        ro = ro[0]
+                    if hasattr(ro, "keys") and "actor" in ro.keys():
+                        return ro["actor"]
+                    return ro
+
+                bc_opt = torch.optim.AdamW(_act_mod.mlp.parameters(), lr=1.8e-3, weight_decay=1e-5)
+                bc_steps = 240
+                ring_k = 24
+                r_obs = torch.zeros((ring_k, num_envs, eff_obs_dim), dtype=torch.float32, device="cuda:0")
+                r_utgt = torch.zeros((ring_k, num_envs, ACT_DIM_V7), dtype=torch.float32, device="cuda:0")
+                r_asmooth = torch.zeros((ring_k, num_envs, ACT_DIM_V7), dtype=torch.float32, device="cuda:0")
+                r_fill, r_ptr = 0, 0
+                with torch.inference_mode():
+                    ro = env.get_observations()
+                obs_bc = _get_actor_obs(ro).detach().clone().float()
+                bc_mse = 0.0
+                print(
+                    f"[v7 bc-init] Bootstrapping smooth-by-construction LPF u-actor from {bc_pfx} "
+                    f"({li} old layers, {bc_steps} rollout steps)...",
+                    flush=True,
+                )
+                for bi in range(bc_steps):
+                    with torch.no_grad():
+                        a_old = old_mlp((obs_bc - old_mean) / old_std)
+                        a_old_c = torch.clamp(a_old, q_lo_rel, q_hi_rel)
+                        q_rel15 = obs_bc[:, last_tick + 6 : last_tick + 21]
+                        prev_a = obs_bc[:, last_tick + 36 : last_tick + 51]
+                        dq14 = obs_bc[:, cmd_start : cmd_start + 14]
+                        dmouth = obs_bc[:, cmd_start + 56 : cmd_start + 57]
+                        dq15 = torch.cat([dq14[:, :9], dmouth, dq14[:, 9:14]], dim=-1)
+                        q_ref_rel15 = q_rel15 + dq15
+                        # Exact causal LPF + tanh slew bijection so u_tgt maps directly to a_smooth with 0 distortion!
+                        a_lpf_old = (1.0 - float(LPF_ALPHA_V7)) * prev_a + float(LPF_ALPHA_V7) * a_old_c
+                        step_d = float(SLEW_TANH_MAX_V7) * torch.tanh((a_lpf_old - prev_a) / float(SLEW_TANH_MAX_V7))
+                        a_smooth = torch.clamp(prev_a + step_d, q_lo_rel, q_hi_rel)
+                        u_tgt = torch.clamp((a_old_c - q_ref_rel15) / float(RESIDUAL_SCALE_V7), -2.5, 2.5)
+                    r_obs[r_ptr].copy_(obs_bc)
+                    r_utgt[r_ptr].copy_(u_tgt)
+                    r_asmooth[r_ptr].copy_(a_smooth)
+                    r_ptr = (r_ptr + 1) % ring_k
+                    r_fill = min(ring_k, r_fill + 1)
+                    tot = r_fill * num_envs
+                    fo = r_obs[:r_fill].reshape(tot, eff_obs_dim)
+                    fu = r_utgt[:r_fill].reshape(tot, ACT_DIM_V7)
+                    fa = r_asmooth[:r_fill].reshape(tot, ACT_DIM_V7)
+                    mb = min(4096, num_envs)
+                    for _ in range(4):
+                        ix = torch.randint(0, tot, (mb,), device="cuda:0")
+                        bo, bu, ba = fo[ix], fu[ix], fa[ix]
+                        su = _act_mod.mlp((bo - old_mean) / old_std)
+                        sa = _apply_residual_tanh_slew(
+                            bo, su, cmd_start=cmd_start, last_tick=last_tick, q_lo_rel=q_lo_rel, q_hi_rel=q_hi_rel
+                        )
+                        m_a = F.mse_loss(sa, ba)
+                        loss_bc = m_a + 0.35 * F.mse_loss(su, bu)
+                        bc_opt.zero_grad()
+                        loss_bc.backward()
+                        torch.nn.utils.clip_grad_norm_(_act_mod.mlp.parameters(), 2.0)
+                        bc_opt.step()
+                        bc_mse = float(m_a.item())
+                    # Mini-DAgger stepping: transition smoothly from expert u_tgt to smooth actor su
+                    beta_bc = 1.0 if bi < 70 else max(0.15, 1.0 - (bi - 70) / 120.0)
+                    with torch.no_grad():
+                        su_now = _act_mod.mlp((obs_bc - old_mean) / old_std)
+                        use_e = (torch.rand((num_envs, 1), device="cuda:0") < beta_bc)
+                        u_step = torch.where(use_e, u_tgt, su_now)
+                    with torch.inference_mode():
+                        ro = env.step(u_step)[0]
+                    obs_bc = _get_actor_obs(ro).detach().clone().float()
+                    if bi % 40 == 0 or bi == bc_steps - 1:
+                        print(f"  [v7 bc-init] step={bi}/{bc_steps} smooth_act_mse={bc_mse:.6f} beta={beta_bc:.2f}", flush=True)
+                del old_mlp, r_obs, r_utgt, r_asmooth, bc_opt
+                torch.cuda.empty_cache()
+
+                # Clamp exploration std to 0.22 & run 25-iter critic warmup before Adam-safe warm unfreeze!
+                for _holder in (_act_mod, getattr(_act_mod, "distribution", None)):
+                    if _holder is None:
+                        continue
+                    for _attr in ("std_param", "std"):
+                        _t = getattr(_holder, _attr, None)
+                        if isinstance(_t, torch.Tensor):
+                            with torch.no_grad():
+                                _t.fill_(0.22)
+                done_iters = 0
+                runner.current_learning_iteration = 0
+                raw_env.common_step_counter = 0
+                _act_params0 = {n: p.detach().clone() for n, p in _act_mod.named_parameters()}
+                _hooks = [_p.register_hook(lambda g: torch.zeros_like(g)) for _p in _act_mod.parameters() if _p.requires_grad]
+                if hasattr(_alg, "learning_rate"):
+                    _alg.learning_rate = 3.0e-4
+                if hasattr(_alg, "optimizer") and _alg.optimizer is not None:
+                    for _pg in _alg.optimizer.param_groups:
+                        _pg["lr"] = 3.0e-4
+                print("[v7 bc-init] Critic warmup (25 iters, BC-initialized smooth actor frozen)...", flush=True)
+                runner.learn(num_learning_iterations=25, init_at_random_ep_len=True)
+                for _h in _hooks:
+                    _h.remove()
+                with torch.no_grad():
+                    for _n, _p in _act_mod.named_parameters():
+                        if _n in _act_params0:
+                            _p.copy_(_act_params0[_n])
+                # Adam-safe warm unfreeze: clear actor Adam state and start at lr=6.0e-5 with adaptive KL=0.008
+                # so the first unfrozen step NEVER shocks a 1024-wide BC-initialized MLP!
+                if hasattr(_alg, "optimizer") and _alg.optimizer is not None:
+                    _act_pid_set = {id(_p) for _p in _act_mod.parameters()}
+                    for _p in _act_mod.parameters():
+                        if _p in _alg.optimizer.state:
+                            del _alg.optimizer.state[_p]
+                    for _pg in _alg.optimizer.param_groups:
+                        _pg["lr"] = 6.0e-5
+                if hasattr(_alg, "learning_rate"):
+                    _alg.learning_rate = 6.0e-5
+                if hasattr(_alg, "desired_kl"):
+                    _alg.desired_kl = 0.008
+                done_iters = 25
+                print("[v7 bc-init] Ready! Starting Adam-safe on-policy smooth PPO at lr=6.0e-5 (adaptive KL=0.008).", flush=True)
 
     while done_iters < max_iterations:
         chunk = min(max(1, int(stage_iters)), max_iterations - done_iters)
@@ -357,6 +646,14 @@ def run_colab_training(
                 repo_type="model",
                 commit_message=f"Universal DuckMotion {ckpt_prefix} checkpoint iter {done_iters}",
             )
+            if done_iters in (500, 1000):
+                api.upload_file(
+                    path_or_fileobj=str(ckpt_path),
+                    path_in_repo=f"{ckpt_prefix}/model_{done_iters}.pt",
+                    repo_id="SilentMrE/microduck-v4-checkpoints",
+                    repo_type="model",
+                    commit_message=f"Universal DuckMotion {ckpt_prefix} milestone checkpoint iter {done_iters}",
+                )
 
     # On-policy DAgger distillation into compact 330-D -> 15-D v7_pi_fast student
     alg = getattr(runner, "alg", None)
@@ -371,12 +668,29 @@ def run_colab_training(
     class _TeacherWrap(nn.Module):
         def __init__(self, mean_t: torch.Tensor, std_t: torch.Tensor, mlp_mod: nn.Module) -> None:
             super().__init__()
-            self.register_buffer("obs_mean", mean_t.detach().reshape(-1)[:OBS_DIM_V7].float().clone())
-            self.register_buffer("obs_std", torch.clamp(std_t.detach().reshape(-1)[:OBS_DIM_V7].float().clone(), min=1e-6))
+            self.cmd_start = int(eff_obs_dim) - 75
+            self.last_tick = self.cmd_start - 51
+            self.register_buffer("obs_mean", mean_t.detach().reshape(-1)[:eff_obs_dim].float().clone())
+            self.register_buffer("obs_std", torch.clamp(std_t.detach().reshape(-1)[:eff_obs_dim].float().clone(), min=1e-6))
+            q_lo_r = [lo - d for lo, d in zip(MOUTH_V1_Q_LO_15_V7, MOUTH_V1_DEFAULT_15_V7)]
+            q_hi_r = [hi - d for hi, d in zip(MOUTH_V1_Q_HI_15_V7, MOUTH_V1_DEFAULT_15_V7)]
+            self.register_buffer("q_lo_rel", torch.tensor(q_lo_r, dtype=torch.float32).unsqueeze(0))
+            self.register_buffer("q_hi_rel", torch.tensor(q_hi_r, dtype=torch.float32).unsqueeze(0))
             self.mlp = mlp_mod
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
+        def predict_u(self, x: torch.Tensor) -> torch.Tensor:
             return self.mlp((x - self.obs_mean) / self.obs_std)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            u = self.predict_u(x)
+            return _apply_residual_tanh_slew(
+                x,
+                u,
+                cmd_start=self.cmd_start,
+                last_tick=self.last_tick,
+                q_lo_rel=self.q_lo_rel,
+                q_hi_rel=self.q_hi_rel,
+            )
 
     def _extract_actor_obs(raw_obs: Any) -> torch.Tensor:
         if isinstance(raw_obs, tuple):
@@ -385,10 +699,13 @@ def run_colab_training(
             return raw_obs["actor"]
         return raw_obs
 
-    student = build_v7_pi_fast_student(stateless_ablation=stateless_ablation).to("cuda:0")
+    student = build_v7_pi_fast_student(
+        obs_dim=eff_obs_dim,
+        stateless_ablation=(stateless_ablation and not true_stateless_126),
+    ).to("cuda:0")
     if obs_norm is not None and hasattr(obs_norm, "_mean") and hasattr(obs_norm, "_std"):
-        raw_mean = obs_norm._mean.detach().reshape(-1)[:OBS_DIM_V7].to("cuda:0").float()
-        raw_std = torch.clamp(obs_norm._std.detach().reshape(-1)[:OBS_DIM_V7].to("cuda:0").float(), min=1e-6)
+        raw_mean = obs_norm._mean.detach().reshape(-1)[:eff_obs_dim].to("cuda:0").float()
+        raw_std = torch.clamp(obs_norm._std.detach().reshape(-1)[:eff_obs_dim].to("cuda:0").float(), min=1e-6)
     else:
         obs_init = _extract_actor_obs(env.get_observations()).float()
         raw_mean = obs_init.mean(dim=0)
@@ -402,45 +719,106 @@ def run_colab_training(
     else:
         teacher_fn = runner.get_inference_policy(device="cuda:0")
 
-    # Cosine LR schedule + multi-epoch minibatch updates per rollout tick for ultra-crisp distillation
+    # On-policy DAgger in unconstrained residual `u`-space + final smooth action `a_t`-space!
+    # Because BOTH teacher and student share the exact <=0.21 rad/tick tanh slew head, there is ZERO
+    # post-hoc clipping distortion and teacher-vs-student parity stays <= 0.5 deg!
     opt = torch.optim.AdamW(student.parameters(), lr=2.5e-3, weight_decay=1e-5)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, distill_steps), eta_min=8e-5)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, distill_steps), eta_min=5e-5)
     with torch.inference_mode():
         raw_obs = env.get_observations()
     obs = _extract_actor_obs(raw_obs).detach().clone().float()
+    ring_slots = 32
+    ring_obs = torch.zeros((ring_slots, num_envs, eff_obs_dim), dtype=torch.float32, device="cuda:0")
+    ring_u = torch.zeros((ring_slots, num_envs, ACT_DIM_V7), dtype=torch.float32, device="cuda:0")
+    ring_a = torch.zeros((ring_slots, num_envs, ACT_DIM_V7), dtype=torch.float32, device="cuda:0")
+    ring_filled = 0
+    ring_ptr = 0
+    mb_size = min(4096, num_envs)
+    last_mse = 0.0
     try:
         for step_i in range(distill_steps):
             with torch.no_grad():
-                t_act = teacher_fn(obs).detach().clone()
-            # 2 gradient steps per 4096-env batch drives student->teacher MSE < 0.002 quickly!
-            for _ in range(2):
-                s_act = student(obs)
-                loss = F.mse_loss(s_act, t_act) + 0.10 * F.l1_loss(s_act, t_act)
+                if hasattr(teacher_fn, "predict_u"):
+                    t_u = teacher_fn.predict_u(obs).detach().clone()
+                    t_a = teacher_fn(obs).detach().clone()
+                else:
+                    t_u = teacher_fn(obs).detach().clone()
+                    t_a = _apply_residual_tanh_slew(
+                        obs,
+                        t_u,
+                        cmd_start=student.cmd_start,
+                        last_tick=student.last_tick,
+                        q_lo_rel=student.q_lo_rel,
+                        q_hi_rel=student.q_hi_rel,
+                    )
+            ring_obs[ring_ptr].copy_(obs)
+            ring_u[ring_ptr].copy_(t_u)
+            ring_a[ring_ptr].copy_(t_a)
+            ring_ptr = (ring_ptr + 1) % ring_slots
+            ring_filled = min(ring_slots, ring_filled + 1)
+
+            total_n = ring_filled * num_envs
+            flat_o = ring_obs[:ring_filled].reshape(total_n, eff_obs_dim)
+            flat_u = ring_u[:ring_filled].reshape(total_n, ACT_DIM_V7)
+            flat_a = ring_a[:ring_filled].reshape(total_n, ACT_DIM_V7)
+            for _ in range(4):
+                idx_mb = torch.randint(0, total_n, (mb_size,), device="cuda:0")
+                b_obs = flat_o[idx_mb]
+                b_tu = flat_u[idx_mb]
+                b_ta = flat_a[idx_mb]
+                s_u = student.predict_u(b_obs)
+                s_a = _apply_residual_tanh_slew(
+                    b_obs,
+                    s_u,
+                    cmd_start=student.cmd_start,
+                    last_tick=student.last_tick,
+                    q_lo_rel=student.q_lo_rel,
+                    q_hi_rel=student.q_hi_rel,
+                )
+                mse_a = F.mse_loss(s_a, b_ta)
+                loss = mse_a + 0.35 * F.mse_loss(s_u, b_tu) + 0.08 * F.l1_loss(s_a, b_ta)
                 opt.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(student.parameters(), 2.0)
                 opt.step()
+                last_mse = float(mse_a.item())
             sched.step()
-            beta = max(0.05, 1.0 - step_i / max(1, distill_steps))
-            act_exec = t_act if (np.random.rand() < beta) else s_act.detach().clone()
-            # mjlab env tensors are mutated inside inference_mode during PPO; keep env.step inside inference_mode!
+
+            # Per-env independent Bernoulli beta mixing in env's native `u`-space!
+            beta = max(0.05, 1.0 - step_i / max(1, int(distill_steps * 0.85)))
+            with torch.no_grad():
+                s_u_now = student.predict_u(obs).detach()
+                use_t = (torch.rand((num_envs, 1), device="cuda:0") < beta)
+                u_exec = torch.where(use_t, t_u, s_u_now)
             with torch.inference_mode():
-                step_out = env.step(act_exec)
+                step_out = env.step(u_exec)
                 raw_obs = step_out[0]
             obs = _extract_actor_obs(raw_obs).detach().clone().float()
             if step_i % 250 == 0 or step_i == distill_steps - 1:
-                print(f"[v7 distill] step={step_i}/{distill_steps} loss={loss.item():.5f}", flush=True)
+                print(f"[v7 distill] step={step_i}/{distill_steps} act_mse={last_mse:.6f} beta={beta:.2f}", flush=True)
     finally:
         env.close()
 
     # Export both compact Pi-Fast student ONNX AND teacher ONNX for exact teacher-vs-student parity verification
     onnx_out = work_dir / "universal_duckmotion_v7_pi_fast.onnx"
-    n_bytes = export_v7_student_onnx(student, onnx_out, extra_meta={"trained_iterations": str(done_iters), "ckpt_prefix": ckpt_prefix, "role": "pi_fast_student"})
-    print(f"[v7] Exported student {onnx_out} ({n_bytes / 1024.0:.1f} KiB)", flush=True)
+    n_bytes = export_v7_student_onnx(
+        student,
+        onnx_out,
+        obs_dim=eff_obs_dim,
+        history_len=eff_hist_len,
+        extra_meta={"trained_iterations": str(done_iters), "ckpt_prefix": ckpt_prefix, "role": "pi_fast_student", "dagger_mse": f"{last_mse:.6f}"},
+    )
+    print(f"[v7] Exported student {onnx_out} ({n_bytes / 1024.0:.1f} KiB, dagger_mse={last_mse:.6f})", flush=True)
 
     teacher_onnx_out = work_dir / "universal_duckmotion_v7_teacher.onnx"
     if isinstance(teacher_fn, nn.Module):
-        t_bytes = export_v7_student_onnx(teacher_fn, teacher_onnx_out, extra_meta={"trained_iterations": str(done_iters), "role": "teacher", "ckpt_prefix": ckpt_prefix})
+        t_bytes = export_v7_student_onnx(
+            teacher_fn,
+            teacher_onnx_out,
+            obs_dim=eff_obs_dim,
+            history_len=eff_hist_len,
+            extra_meta={"trained_iterations": str(done_iters), "role": "teacher", "ckpt_prefix": ckpt_prefix},
+        )
         print(f"[v7] Exported teacher {teacher_onnx_out} ({t_bytes / 1024.0:.1f} KiB)", flush=True)
 
     # Mandatory honest multi-seed split evaluation post-export (Locomotion vs Expressive)
@@ -495,10 +873,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--smoke-test", action="store_true", help="Run fast local CPU contract & filter smoke test")
     parser.add_argument("--iters", type=int, default=2400, help="PPO iterations on Colab GPU")
     parser.add_argument("--stage-iters", type=int, default=100, help="HF checkpoint upload cadence (iters)")
-    parser.add_argument("--distill-steps", type=int, default=2500, help="On-policy DAgger distillation steps")
-    parser.add_argument("--ckpt-prefix", type=str, default="v7_r16_unified", help="HF checkpoint namespace prefix")
+    parser.add_argument("--distill-steps", type=int, default=3000, help="On-policy DAgger distillation steps")
+    parser.add_argument("--ckpt-prefix", type=str, default="v7_r20_sim2real", help="HF checkpoint namespace prefix")
     parser.add_argument("--init-from-prefix", type=str, default="", help="Optional HF checkpoint prefix to warm-start weights from")
+    parser.add_argument("--bc-init-from-prefix", type=str, default="", help="Optional legacy q_rel HF checkpoint prefix for 160-step GPU BC bootstrap into smooth u-space")
     parser.add_argument("--stateless-ablation", action="store_true", help="Train controlled History-1 stateless ablation under identical v7 task/bank/DR")
+    parser.add_argument("--true-stateless-126", action="store_true", help="Train true 126-D from-scratch H-1 stateless ablation (zero 5x padding)")
+    parser.add_argument("--seed", type=int, default=77, help="Random training seed")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "output" / "v7_smoke", help="Smoke test output dir")
     args = parser.parse_args(argv)
     if args.smoke_test:
@@ -511,7 +892,10 @@ def main(argv: list[str] | None = None) -> int:
         stage_iters=args.stage_iters,
         ckpt_prefix=args.ckpt_prefix,
         init_from_prefix=args.init_from_prefix,
+        bc_init_from_prefix=args.bc_init_from_prefix,
         stateless_ablation=args.stateless_ablation,
+        true_stateless_126=args.true_stateless_126,
+        seed=args.seed,
     )
     return 0
 

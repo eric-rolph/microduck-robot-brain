@@ -30,7 +30,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from microduck_brain.universal_duckmotion_player import (
-    DEFAULT_UNIVERSAL_V3_ONNX,
+    DEFAULT_UNIVERSAL_ONNX,
     MotionBankIndex,
     MotionClipTrajectory,
     UniversalDuckMotionPlayer,
@@ -334,7 +334,7 @@ def inspect_onnx_contract(onnx_path: Path, clip: MotionClipTrajectory | None = N
     if not onnx_path.is_file():
         raise Video2DuckError(
             f"Universal DuckMotion ONNX model not found: '{onnx_path}'. "
-            f"Default model expected at '{DEFAULT_UNIVERSAL_V3_ONNX}'."
+            f"Default model expected at '{DEFAULT_UNIVERSAL_ONNX}'."
         )
     try:
         player = UniversalDuckMotionPlayer(onnx_path)
@@ -932,7 +932,7 @@ def run_video2duck(
     *,
     preset: str | None = None,
     input_path: Path | None = None,
-    onnx_path: Path = DEFAULT_UNIVERSAL_V3_ONNX,
+    onnx_path: Path = DEFAULT_UNIVERSAL_ONNX,
     clip_selector: str | int = 0,
     max_frames: int | None = None,
     max_duration_s: float = 9.0,
@@ -1041,8 +1041,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--onnx",
         type=Path,
-        default=DEFAULT_UNIVERSAL_V3_ONNX,
-        help=f"Universal DuckMotion ONNX model path (default: {DEFAULT_UNIVERSAL_V3_ONNX.name}).",
+        default=DEFAULT_UNIVERSAL_ONNX,
+        help=f"Universal DuckMotion ONNX model path (default: {DEFAULT_UNIVERSAL_ONNX.name}).",
     )
     parser.add_argument(
         "--clip",

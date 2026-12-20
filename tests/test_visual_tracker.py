@@ -94,8 +94,15 @@ def test_head_camera_rgb_onnx_vs_seg_ground_truth_iou(scene_model_data):
     assert DEFAULT_VISION_ONNX_PATH.is_file(), f"Missing {DEFAULT_VISION_ONNX_PATH}"
     model, data = scene_model_data
 
-    # Position robot facing the marker, obstacle box, and transparent container
-    cam_rgb = HeadCamera(model, camera_name="head_camera", width=480, height=480, detector_mode="rgb_onnx")
+    # Position robot facing the marker, obstacle box, and transparent container (3-class demo scene)
+    cam_rgb = HeadCamera(
+        model,
+        camera_name="head_camera",
+        width=480,
+        height=480,
+        detector_mode="rgb_onnx",
+        onnx_model_path=DEFAULT_VISION_ONNX_PATH,
+    )
 
     marker_jnt = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "marker_free")
     marker_qadr = int(model.jnt_qposadr[marker_jnt])
@@ -132,8 +139,14 @@ def test_head_camera_rgb_onnx_vs_seg_ground_truth_iou(scene_model_data):
 
     # Verify standalone detector also works on non-480 resized RGB frames + feeds tracker cleanly
     rgb_320 = HeadCamera(model, camera_name="head_camera", width=320, height=320).render_rgb(data)
-    det_320 = HeadCameraOnnxDetector().detect(rgb_320)
+    det_320 = HeadCameraOnnxDetector(DEFAULT_VISION_ONNX_PATH).detect(rgb_320)
     assert len(det_320) >= 3
     tracker = MicroduckVisualTracker(frame_rate=50.0, image_width=320, image_height=320)
     state = tracker.update(det_320, rgb_frame=rgb_320)
     assert state.target_locked is True
+
+    # Verify default 6-class RK3566 INT8 detector loads cleanly and runs raw 3-scale DFL decode
+    det_v2 = HeadCameraOnnxDetector()
+    assert det_v2.is_raw_3scale is True
+    assert list(det_v2.class_names) == ["ball", "person", "goalpost", "block_tower", "cone", "obstacle"]
+    _ = det_v2.detect(rgb_320)

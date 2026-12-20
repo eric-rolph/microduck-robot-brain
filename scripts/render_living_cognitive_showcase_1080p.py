@@ -746,7 +746,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
                 _load_plan(brain.react_to_verbal_utterance(heard, _snap(t_s, True)), k, blend_ticks=10)
 
         elif act_name == "TURN_TO_SPEAKER":
-            # Lively Pixar conversation:
+            # Lively studio conversation:
             # 1) Turn warmly toward human while listening quietly (subtle breathing bob + curious tilt, ZERO overlap!)
             # 2) After human finishes, physically turn shoulders (-8 deg) + head straight toward the ball & 6-block tower!
             # 3) Turn back to human as Prompt 2 starts, shift weight playfully & perk up eagerly when hearing "somersault"!
@@ -1178,7 +1178,7 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
 
 
 def _mix_rich_soundtrack(sim: dict[str, Any], story_dur_s: float, total_dur_s: float, wav_out: Path) -> None:
-    """Rich continuous Pixar felt-piano score + authentic varied `microduck_synth` voices + crisp wood foley + warm human speech."""
+    """Rich continuous studio felt-piano score + authentic varied `microduck_synth` voices + crisp wood foley + warm human speech."""
     sr = md_synth.SR  # 48000
     n = int(round(total_dur_s * sr))
     mix = np.zeros(n, dtype=np.float64)
@@ -1234,7 +1234,7 @@ def _mix_rich_soundtrack(sim: dict[str, Any], story_dur_s: float, total_dur_s: f
     duck = np.convolve(duck, k_sm, mode="same")
     mix += bed[:n].astype(np.float64) * duck * 0.78
 
-    def _pixar_chirp(notes_hz: list[tuple[float, float, float]], gain_scale: float = 0.20) -> np.ndarray:
+    def _expressive_chirp(notes_hz: list[tuple[float, float, float]], gain_scale: float = 0.20) -> np.ndarray:
         """Gentle warm harmonic robot vocal trill (strictly soft, low-fatigue — ZERO shrill siren spam!)."""
         chunks: list[np.ndarray] = []
         for f_start, f_end, dur_s in notes_hz:
@@ -1252,7 +1252,7 @@ def _mix_rich_soundtrack(sim: dict[str, Any], story_dur_s: float, total_dur_s: f
             chunks.append(np.zeros(int(0.025 * sr), dtype=np.float64))
         return np.concatenate(chunks) if chunks else np.zeros(1, dtype=np.float64)
 
-    # Crisp, emotionally matched Pixar vocalizations + PUNCHY wood-crash foley!
+    # Crisp, emotionally matched studio vocalizations + PUNCHY wood-crash foley!
     for cue in sim["audio_cues"]:
         ct = float(cue["t"])
         kind = cue["kind"]
@@ -1263,31 +1263,31 @@ def _mix_rich_soundtrack(sim: dict[str, Any], story_dur_s: float, total_dur_s: f
                 continue
         if kind == "inquire":
             # Curious rising 2-note "ooh-?" (0.28s)
-            _add(ct, _pixar_chirp([(520.0, 620.0, 0.10), (660.0, 920.0, 0.16)], 0.30))
+            _add(ct, _expressive_chirp([(520.0, 620.0, 0.10), (660.0, 920.0, 0.16)], 0.30))
         elif kind == "chirp":
             # Playful crisp single boop-chirp (0.16s)
-            _add(ct, _pixar_chirp([(680.0, 960.0, 0.14)], 0.30))
+            _add(ct, _expressive_chirp([(680.0, 960.0, 0.14)], 0.30))
         elif kind == "greet":
             # Warm friendly ascending 2-syllable greeting ("beep-boop!", 0.32s)
-            _add(ct, _pixar_chirp([(587.3, 740.0, 0.12), (784.0, 1046.5, 0.16)], 0.32))
+            _add(ct, _expressive_chirp([(587.3, 740.0, 0.12), (784.0, 1046.5, 0.16)], 0.32))
         elif kind == "confirm":
             # Eager snappy "uh-huh!" confirming spatial turn (0.24s)
-            _add(ct, _pixar_chirp([(659.2, 784.0, 0.09), (880.0, 1174.6, 0.12)], 0.31))
+            _add(ct, _expressive_chirp([(659.2, 784.0, 0.09), (880.0, 1174.6, 0.12)], 0.31))
         elif kind == "tada_chime":
             # Joyful ascending C-E-G "Ta-da!" landing chime (0.34s)
-            _add(ct, _pixar_chirp([(523.25, 659.25, 0.11), (783.99, 1046.5, 0.18)], 0.33))
+            _add(ct, _expressive_chirp([(523.25, 659.25, 0.11), (783.99, 1046.5, 0.18)], 0.33))
         elif kind == "happy_trill":
             # Warm proud rising trill for the Proud Bow (ZERO sad groan! 0.34s)
-            _add(ct, _pixar_chirp([(587.3, 659.2, 0.10), (784.0, 987.8, 0.10), (880.0, 1046.5, 0.13)], 0.31))
+            _add(ct, _expressive_chirp([(587.3, 659.2, 0.10), (784.0, 987.8, 0.10), (880.0, 1046.5, 0.13)], 0.31))
         elif kind == "yip_launch":
             # Crisp excited 0.22s launch yip right on the kick (leaves room for loud wood crash!)
-            _add(ct, _pixar_chirp([(660.0, 1080.0, 0.18)], 0.30))
+            _add(ct, _expressive_chirp([(660.0, 1080.0, 0.18)], 0.30))
         elif kind == "celebrate":
             # Crisp joyful 3-note victory trill strictly AFTER unmasked wood crash decay!
-            _add(ct, _pixar_chirp([(659.25, 783.99, 0.11), (880.0, 1046.5, 0.12), (1046.5, 1318.5, 0.18)], 0.35))
+            _add(ct, _expressive_chirp([(659.25, 783.99, 0.11), (880.0, 1046.5, 0.12), (1046.5, 1318.5, 0.18)], 0.35))
         elif kind == "victory_closeup":
             # Heart-melting happy double-chirp on Hero Close-Up (0.34s, bright rising major 3rd!)
-            _add(ct, _pixar_chirp([(659.25, 830.6, 0.13), (880.0, 1174.6, 0.18)], 0.34))
+            _add(ct, _expressive_chirp([(659.25, 830.6, 0.13), (880.0, 1174.6, 0.18)], 0.34))
         elif kind == "footstep":
             # Warm tactile rubber-on-felt footstep pat (audible & grounding!)
             tt = np.arange(int(0.036 * sr)) / sr
@@ -1460,7 +1460,7 @@ def _annotate_eyecam_detections(
     return im
 
 
-def _compose_clean_pixar_overlay(
+def _compose_clean_studio_overlay(
     rgb: np.ndarray,
     eye_pil: Image.Image,
     eye_mask: Image.Image,
@@ -1821,7 +1821,7 @@ def render_living_cognitive_video(sim: dict[str, Any], out_mp4: Path, kf_dir: Pa
             goal_lbl, th_txt = thought_log[k]
             pol_name, pol_sub = policy_log[k]
             h_cap = next((h["text"] for h in reversed(human_events) if h["t0"] <= t_s <= h["t1"]), None)
-            rgb = _compose_clean_pixar_overlay(
+            rgb = _compose_clean_studio_overlay(
                 rgb, eye_pil, eye_mask, goal_lbl, th_txt, h_cap, pol_name, pol_sub, t_s, story_dur_s,
                 slowmo_badge=in_slomo,
             )

@@ -100,6 +100,33 @@ DEFAULT_Q_LEGACY_14 = np.array(
 )
 
 
+# Canonical XL330 hardware mechanical joint limits (rad) matching robot_allcollisions.xml
+MOUTH_V1_Q_MIN = np.array(
+    [
+        -0.4363, -0.3840, -1.5708, -1.5708, -1.5708,
+        -1.5708, -1.5708, -2.9671, -0.4363, -0.0873,
+        -0.5236, -0.3840, -1.5708, -1.5708, -1.5708,
+    ],
+    dtype=np.float64,
+)
+MOUTH_V1_Q_MAX = np.array(
+    [
+        0.5236, 0.3840, 1.5708, 1.5708, 1.5708,
+        1.0472, 1.5708, 2.9671, 0.4363, 0.5236,
+        0.4363, 0.3840, 1.5708, 1.5708, 1.5708,
+    ],
+    dtype=np.float64,
+)
+# Metal-gear XL330-M288-T joints enforcing ROBOTIS V4 1.0 A supply current limit (matches Pollen microduck_constants.py)
+METAL_GEAR_JOINT_NAMES: tuple[str, ...] = (
+    "left_hip_pitch",
+    "left_knee",
+    "neck_pitch",
+    "right_hip_pitch",
+    "right_knee",
+)
+
+
 @dataclass
 class DomainRandomizationConfig:
     """Comprehensive sim-to-real domain randomization & hardware perturbation profile."""
@@ -111,6 +138,11 @@ class DomainRandomizationConfig:
     com_offset_xyz_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     backlash_deg: float = 0.0  # Total peak-to-peak gear free-play (deg), i.e. +/- (backlash_deg / 2) half-deadband
     latency_ticks: int = 1
+    imu_latency_ticks: int = 0  # Causal IMU delay (0..2 control ticks)
+    enforce_v4_current_limit: bool = True  # ROBOTIS V4 1.0 A supply-current limit on MG joints (or all 15 joints)
+    metal_gear_current_limit_a: float = 1.0
+    v4_current_limit_all_joints: bool = False  # If True, apply ROBOTIS V4 H-bridge supply-current limit to all 15 joints
+    current_limit_a: Optional[float] = None  # Optional hard winding-current cap (A)
     battery_v_oc: float = 7.4
     battery_r_int: float = 0.14
     battery_quiescent_a: float = 0.35
@@ -149,16 +181,19 @@ class DomainRandomizationConfig:
                 float(rng.uniform(-0.010 * s, 0.010 * s)),
                 float(rng.uniform(-0.008 * s, 0.008 * s)),
             ),
-            backlash_deg=float(rng.uniform(0.0, 1.5 * s)),
+            backlash_deg=float(rng.uniform(0.0, 2.0 * s)),
             latency_ticks=int(rng.integers(0, max(1, int(round(2 * s)) + 1))),
+            imu_latency_ticks=int(rng.integers(0, max(1, int(round(1 * s)) + 1))),
+            enforce_v4_current_limit=True,
+            metal_gear_current_limit_a=1.0,
             battery_v_oc=float(rng.uniform(max(6.7, 7.4 - 0.55 * s), min(8.4, 7.4 + 0.65 * s))),
             battery_r_int=float(rng.uniform(0.08, 0.14 + 0.12 * s)),
             imu_roll_bias_rad=math.radians(float(rng.uniform(-2.0 * s, 2.0 * s))),
             imu_pitch_bias_rad=math.radians(float(rng.uniform(-2.0 * s, 2.0 * s))),
             imu_gyro_bias_rad_s=tuple(float(x) for x in rng.uniform(-0.02 * s, 0.02 * s, size=3)),
             sensor_noise_scale=min(1.5, s),
-            floor_slope_pitch_rad=math.radians(float(rng.uniform(-4.0 * s, 4.0 * s))) if include_slope else 0.0,
-            floor_slope_roll_rad=math.radians(float(rng.uniform(-3.0 * s, 3.0 * s))) if include_slope else 0.0,
+            floor_slope_pitch_rad=math.radians(float(rng.uniform(-5.0 * s, 5.0 * s))) if include_slope else 0.0,
+            floor_slope_roll_rad=math.radians(float(rng.uniform(-4.0 * s, 4.0 * s))) if include_slope else 0.0,
         )
 
 
@@ -363,7 +398,13 @@ class MicroduckPlant:
         self.last_substep_grf_impulse_ns: tuple[float, float] = (0.0, 0.0)
         self._prev_qvel = np.zeros(self.n_dof, dtype=np.float64)
         self._gear_center_q = self.default_qpos.copy()
+        self._motor_qvel = np.zeros(self.n_dof, dtype=np.float64)
+        self._mg_joint_mask = np.array(
+            [jn in METAL_GEAR_JOINT_NAMES for jn in self.joint_names],
+            dtype=bool,
+        )
         self._cmd_queue: deque[np.ndarray] = deque()
+        self._imu_queue: deque[tuple[np.ndarray, np.ndarray, np.ndarray]] = deque()
         self._renderer: Optional[mujoco.Renderer] = None
 
         self.apply_domain_randomization(self.dr)
@@ -432,19 +473,30 @@ class MicroduckPlant:
             self.data.qpos[self.ball_qadr + 3 : self.ball_qadr + 7] = [1.0, 0.0, 0.0, 0.0]
 
         mujoco.mj_forward(self.model, self.data)
-        # Snap trunk z so the lowest foot site sits just 1 mm above z=0 (eliminates mid-air drop impact)
+        # Snap trunk z along the true floor normal so the lowest foot sits 1 mm above flat OR tilted floors
         if self.left_foot_site_id >= 0 and self.right_foot_site_id >= 0:
-            min_foot_z = min(
-                float(self.data.site_xpos[self.left_foot_site_id][2]),
-                float(self.data.site_xpos[self.right_foot_site_id][2]),
+            floor_n = (
+                self.data.geom_xmat[self.floor_geom_id].reshape(3, 3)[:, 2]
+                if self.floor_geom_id >= 0
+                else np.array([0.0, 0.0, 1.0], dtype=np.float64)
             )
-            if abs(min_foot_z) > 0.002:
-                self.data.qpos[self.trunk_qadr + 2] -= (min_foot_z - 0.001)
+            floor_p = (
+                self.data.geom_xpos[self.floor_geom_id]
+                if self.floor_geom_id >= 0
+                else np.zeros(3, dtype=np.float64)
+            )
+            lf_h = float(np.dot(self.data.site_xpos[self.left_foot_site_id] - floor_p, floor_n))
+            rf_h = float(np.dot(self.data.site_xpos[self.right_foot_site_id] - floor_p, floor_n))
+            min_foot_h = min(lf_h, rf_h)
+            nz = max(0.5, float(floor_n[2]))
+            if abs(min_foot_h - 0.001) > 0.0015:
+                self.data.qpos[self.trunk_qadr + 2] -= (min_foot_h - 0.001) / nz
                 mujoco.mj_forward(self.model, self.data)
 
         self._cmd_queue.clear()
         for _ in range(max(0, int(self.dr.latency_ticks)) + 1):
             self._cmd_queue.append(q0.copy())
+        self._imu_queue.clear()
 
         self.battery_v = float(self.dr.battery_v_oc)
         self.battery_current_a = float(self.dr.battery_quiescent_a)
@@ -453,6 +505,7 @@ class MicroduckPlant:
         self.last_substep_grf_impulse_ns = (0.0, 0.0)
         self._prev_qvel = np.zeros(self.n_dof, dtype=np.float64)
         self._gear_center_q = q0.copy()
+        self._motor_qvel = np.zeros(self.n_dof, dtype=np.float64)
         self.sim_time_s = 0.0
         self.step_count = 0
 
@@ -473,6 +526,8 @@ class MicroduckPlant:
         self.data.qvel[self.dadr] = 0.0
         self._prev_qvel = np.zeros(self.n_dof, dtype=np.float64)
         self._gear_center_q = self.data.qpos[self.qadr].copy()
+        self._motor_qvel = np.zeros(self.n_dof, dtype=np.float64)
+        self._imu_queue.clear()
         self.sim_time_s = 0.0
         self.step_count = 0
         mujoco.mj_forward(self.model, self.data)
@@ -490,45 +545,64 @@ class MicroduckPlant:
         q_joint = self.data.qpos[self.qadr]
         qd_joint = self.data.qvel[self.dadr]
 
-        # True stateful serial output-side gear backlash free-play:
+        # True stateful serial output-side gear backlash free-play with rotor-inertia ODE dynamics:
         # `backlash_deg` is total peak-to-peak play (half-deadband `hb = radians(backlash_deg * 0.5)`).
-        # The internal motor shaft `_gear_center_q` must physically traverse the lash band
-        # `[q_joint - hb, q_joint + hb]` before re-engaging the opposite gear tooth face.
-        # While disengaged (`|q_m - q_joint| < hb`), output link moves freely under external forces
-        # with zero motor stiffness and motor pinion advances toward `target_qpos` at no-load speed.
+        # The internal motor rotor (`_gear_center_q`, `_motor_qvel`) accelerates with XL330 reflected
+        # rotor inertia `J_r` + viscous drag across the deadband `[q_joint - hb, q_joint + hb]`
+        # (never teleporting across the lash in 1 substep) and transmits torque only upon tooth contact.
         half_deadband = math.radians(max(0.0, float(self.dr.backlash_deg)) * 0.5)
+        vin_eff = max(p["vin_min"], float(self.battery_v))
         if half_deadband > 1e-9:
-            vin_now = max(p["vin_min"], float(self.battery_v))
-            no_load_rad_s = max(1.0, vin_now / max(1e-6, kt))
-            max_free_step = no_load_rad_s * PHYSICS_DT_S
-            # Advance motor shaft toward target (bounded by no-load motor speed inside lash)
-            q_m_next = self._gear_center_q + np.clip(target_qpos - self._gear_center_q, -max_free_step, max_free_step)
-            # Clamp motor shaft against output gear teeth [q_joint - hb, q_joint + hb]
+            # Output-side magnetic encoder reads `q_joint` (matching Pollen BacklashEncoderBamActuator!)
+            pwm_free = np.clip((target_qpos - q_joint) * kp_fw * err_gain, -max_pwm, max_pwm)
+            i_free = (pwm_free * vin_eff - kt * self._motor_qvel) / R
+            tau_free = kt * i_free
+            j_rotor = max(5e-4, float(p["armature"]))
+            b_rotor = max(1e-3, float(p["friction_viscous"]))
+            qdd_m = (tau_free - b_rotor * self._motor_qvel) / j_rotor
+            self._motor_qvel = np.clip(self._motor_qvel + qdd_m * PHYSICS_DT_S, -18.0, 18.0)
+            q_m_next = self._gear_center_q + self._motor_qvel * PHYSICS_DT_S
             engaged_hi = q_m_next >= (q_joint + half_deadband)
             engaged_lo = q_m_next <= (q_joint - half_deadband)
             in_contact_mask = (engaged_hi | engaged_lo).astype(np.float64)
             q_m_clamped = np.clip(q_m_next, q_joint - half_deadband, q_joint + half_deadband)
             self._gear_center_q = q_m_clamped
-            # Engaged tooth transmits torque from motor tracking error `(target_qpos - q_m_clamped)`
+            # Upon gear-tooth engagement, synchronize motor velocity to output joint velocity
+            self._motor_qvel = np.where(in_contact_mask > 0.5, qd_joint, self._motor_qvel)
             eff_err = np.where(
                 engaged_hi,
-                np.maximum(0.0, target_qpos - q_m_clamped),
-                np.where(engaged_lo, np.minimum(0.0, target_qpos - q_m_clamped), 0.0),
+                np.maximum(0.0, target_qpos - q_joint),
+                np.where(engaged_lo, np.minimum(0.0, target_qpos - q_joint), 0.0),
             )
         else:
             self._gear_center_q = q_joint.copy()
+            self._motor_qvel = qd_joint.copy()
             eff_err = target_qpos - q_joint
             in_contact_mask = np.ones(self.n_dof, dtype=np.float64)
 
-        # XL330 firmware position-to-PWM controller with real bus voltage sag
+        # XL330 firmware position-to-PWM controller with real bus voltage sag & ROBOTIS V4 1.0 A supply-current limit
+        # Matches Pollen `bam` `xl330m288t-MG`: H-bridge buck supply current I_supply = |D| * I_motor <= I_limit
+        # Solving V_in * |D|^2 - (sign(D) * kt * qd) * |D| - R * I_limit <= 0 when motoring (exact to 1e-15).
         pwm = np.clip(eff_err * kp_fw * err_gain, -max_pwm, max_pwm)
-        vin_eff = max(p["vin_min"], float(self.battery_v))
+        if self.dr.enforce_v4_current_limit and float(self.dr.metal_gear_current_limit_a) > 0.0:
+            i_sup_lim = float(self.dr.metal_gear_current_limit_a)
+            sgn_d = np.sign(pwm)
+            emf_along = sgn_d * kt * qd_joint
+            disc = np.maximum(0.0, emf_along * emf_along + 4.0 * vin_eff * R * i_sup_lim)
+            d_cap = np.clip((emf_along + np.sqrt(disc)) / (2.0 * vin_eff), 0.0, max_pwm)
+            if self.dr.v4_current_limit_all_joints:
+                pwm = np.clip(pwm, -d_cap, d_cap)
+            else:
+                pwm = np.where(self._mg_joint_mask, np.clip(pwm, -d_cap, d_cap), pwm)
         motor_currents = ((pwm * vin_eff - kt * qd_joint) / R) * in_contact_mask
+        if self.dr.current_limit_a is not None and float(self.dr.current_limit_a) > 0.0:
+            i_cap = float(self.dr.current_limit_a)
+            motor_currents = np.clip(motor_currents, -i_cap, i_cap)
         tau_motor = kt * motor_currents
 
-        # Couple real motoring discharge current back into 2S LiPo bus voltage (ignore regen braking draw)
-        discharge_currents = np.maximum(0.0, motor_currents * np.sign(pwm))
-        total_current_a = float(self.dr.battery_quiescent_a + np.sum(discharge_currents))
+        # Couple real H-bridge supply discharge current (|D| * I_motor when motoring) into 2S LiPo bus voltage
+        supply_currents = np.maximum(0.0, np.abs(pwm) * motor_currents * np.sign(pwm))
+        total_current_a = float(self.dr.battery_quiescent_a + np.sum(supply_currents))
         self.battery_current_a = total_current_a
         self.battery_v = float(
             np.clip(
@@ -683,6 +757,17 @@ class MicroduckPlant:
         accel_meas = bias_rot @ accel_true
         gyro_meas = bias_rot @ gyro_true + np.asarray(self.dr.imu_gyro_bias_rad_s, dtype=np.float64)
 
+        imu_lag = max(0, int(self.dr.imu_latency_ticks))
+        if imu_lag > 0:
+            if not self._imu_queue:
+                for _ in range(imu_lag + 1):
+                    self._imu_queue.append((gyro_meas.copy(), accel_meas.copy(), grav_meas.copy()))
+            else:
+                self._imu_queue.append((gyro_meas.copy(), accel_meas.copy(), grav_meas.copy()))
+                while len(self._imu_queue) > imu_lag + 1:
+                    self._imu_queue.popleft()
+            gyro_meas, accel_meas, grav_meas = [x.copy() for x in self._imu_queue[0]]
+
         qpos_meas = self.data.qpos[self.qadr].copy()
         qvel_meas = self._prev_qvel.copy()
 
@@ -724,6 +809,11 @@ class MicroduckPlant:
         pitch = math.atan2(float(-grav_b[0]), math.hypot(float(grav_b[1]), float(grav_b[2])))
         yaw = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
         tilt_rad = math.acos(max(-1.0, min(1.0, float(-grav_b[2]))))
+        height_above_floor = float(pos[2])
+        if self.floor_geom_id >= 0:
+            n_floor = self.data.geom_xmat[self.floor_geom_id].reshape(3, 3)[:, 2]
+            p_floor = self.data.geom_xpos[self.floor_geom_id]
+            height_above_floor = float(np.dot(pos - p_floor, n_floor))
         return {
             "pos_xyz": pos,
             "quat_wxyz": quat,
@@ -733,7 +823,8 @@ class MicroduckPlant:
             "pitch_rad": pitch,
             "yaw_rad": yaw,
             "tilt_deg": math.degrees(tilt_rad),
-            "is_fallen": bool(tilt_rad > math.radians(58.0) or float(pos[2]) < 0.055),
+            "height_above_floor_m": height_above_floor,
+            "is_fallen": bool(tilt_rad > math.radians(58.0) or height_above_floor < 0.055),
         }
 
     def build_velocity_obs(

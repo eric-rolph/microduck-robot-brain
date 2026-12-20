@@ -1,0 +1,97 @@
+{
+  "event": "tug-of-war",
+  "folder": "tug_of_war",
+  "task": "Mjlab-TugOfWar-MicroDuck",
+  "evaluator": "pollen-robotics/microduck-arena official arena.evaluate",
+  "reference_score": {
+    "onnx": "baseline_reference.onnx",
+    "sha256_16": "245869c02049f29f",
+    "rating_cm": 3.51,
+    "pit_wins": 0,
+    "total_bouts": 5,
+    "trace_seed": 4,
+    "per_seed": [
+      {
+        "seed": 1,
+        "side": "west",
+        "status": "lost",
+        "score_cm": -0.84,
+        "time_s": 45.0
+      },
+      {
+        "seed": 2,
+        "side": "east",
+        "status": "won",
+        "score_cm": 2.06,
+        "time_s": 45.0
+      },
+      {
+        "seed": 3,
+        "side": "west",
+        "status": "won",
+        "score_cm": 4.06,
+        "time_s": 45.0
+      },
+      {
+        "seed": 4,
+        "side": "east",
+        "status": "won",
+        "score_cm": 3.98,
+        "time_s": 45.0
+      },
+      {
+        "seed": 5,
+        "side": "west",
+        "status": "won",
+        "score_cm": 8.31,
+        "time_s": 45.0
+      }
+    ]
+  },
+  "best_score": {
+    "onnx": "best_tug_of_war_policy.onnx",
+    "sha256_16": "ad1399988f0ebc98",
+    "rating_cm": 143.85,
+    "pit_wins": 5,
+    "total_bouts": 5,
+    "trace_seed": 2,
+    "per_seed": [
+      {
+        "seed": 1,
+        "side": "west",
+        "status": "pit_won",
+        "score_cm": 145.4,
+        "time_s": 2.34
+      },
+      {
+        "seed": 2,
+        "side": "east",
+        "status": "pit_won",
+        "score_cm": 144.61,
+        "time_s": 2.54
+      },
+      {
+        "seed": 3,
+        "side": "west",
+        "status": "pit_won",
+        "score_cm": 142.2,
+        "time_s": 2.54
+      },
+      {
+        "seed": 4,
+        "side": "east",
+        "status": "pit_won",
+        "score_cm": 140.7,
+        "time_s": 2.38
+      },
+      {
+        "seed": 5,
+        "side": "west",
+        "status": "pit_won",
+        "score_cm": 146.35,
+        "time_s": 2.32
+      }
+    ]
+  },
+  "beat_reference": true
+}

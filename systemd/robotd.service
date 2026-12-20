@@ -10,14 +10,16 @@ Before=multi-user.target shutdown.target
 Conflicts=shutdown.target
 
 [Service]
-Type=simple
+Type=notify
+WatchdogSec=500ms
 User=duck
 Group=duck
 SupplementaryGroups=dialout
 WorkingDirectory=/home/duck/microduck-robot-brain
-ExecStart=/usr/local/bin/robotd --onnx /home/duck/microduck-robot-brain/models/official_pollen_v2026_12/velocity_mouth_v1.onnx --calib /home/duck/microduck-robot-brain/config/hardware_calibration.json --transport dynamixel --dxl-port /dev/ttyAMA0 --max-slew 0.24 --require-onnx
-Restart=always
-RestartSec=500ms
+ExecStartPre=/usr/local/bin/robotd --preflight --calib /home/duck/microduck-robot-brain/config/hardware_calibration.json --transport dynamixel --dxl-port /dev/ttyAMA0
+ExecStart=/usr/local/bin/robotd --onnx /home/duck/microduck-robot-brain/models/official_pollen_v2026_12/velocity_mouth_v1.onnx --v7-onnx /home/duck/microduck-robot-brain/models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx --calib /home/duck/microduck-robot-brain/config/hardware_calibration.json --transport dynamixel --dxl-port /dev/ttyAMA0 --max-slew 0.24 --flight-log /var/log/microduck/robotd_flight_last.csv --require-onnx
+Restart=on-failure
+RestartSec=1000ms
 KillMode=process
 
 # Real-time scheduling configuration (priority 80 stays safely below kernel IRQ/ksoftirqd threads)

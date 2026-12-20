@@ -262,6 +262,10 @@
   <main class="container" style="padding: 28px 24px 56px;">
     <div class="section-head" style="margin-bottom: 12px;">
       <h2>Interactive 15-DOF Microduck Browser Twin</h2>
+      <div class="surrogate-banner" style="margin:10px 0 12px;padding:10px 14px;border-radius:10px;border:1px solid #F59E0B;background:#FFFBEB;color:#78350F;font-size:0.86rem;line-height:1.45;">
+        <strong>Kinematic Joint Surrogate (WASM ONNX &mdash; not rigid-body MuJoCo):</strong>
+        This browser twin runs real client-side <code>onnxruntime-web</code> WASM inference on the <code>v7_pi_fast</code> ONNX graph and animates the 15-DOF Pollen CAD kinematics with analytical backlash/IMU perturbations. It does <em>not</em> simulate rigid-body ground contacts, foot slip, or falls in WebAssembly; for full 50 Hz BAM M6 MuJoCo rigid-body physics, run <code>microduck-sandbox --port 8767</code> locally.
+      </div>
       <p class="section-lead">
         Articulated 15-DOF Pollen Microduck CAD meshes rendered in WebGL with held-out Universal DuckMotion trajectories, live client-side <code>onnxruntime-web</code> WASM policy execution (<code>v7_pi_fast · 330-D · 819 KiB</code>), audio-synced emotions with 16°–25° balance-arrest safety, preset &amp; drag-and-drop <code>.obj</code> obstacle worlds, and 8-connected A* path planning.
       </p>
@@ -284,7 +288,7 @@
             <div class="ctrl-group" id="mode-group" role="group" aria-label="Inference mode">
               <span class="ctrl-label">Drive</span>
               <button type="button" class="dark-btn is-active" data-mode="kinematic">Kinematic Replay</button>
-              <button type="button" class="dark-btn" data-mode="onnx" id="btn-onnx-mode">Live WASM ONNX (v7 · 819 KiB)</button>
+              <button type="button" class="dark-btn" data-mode="onnx" id="btn-onnx-mode">WASM ONNX Surrogate (v7 · 819 KiB)</button>
             </div>
             <div class="ctrl-group" id="speed-group" role="group" aria-label="Playback speed">
               <span class="ctrl-label">Speed</span>

@@ -303,6 +303,8 @@ class FailureExpressionBranch(BehaviorNode):
     ) -> None:
         super().__init__(name, blackboard)
         self.monitored_task = monitored_task
+        self._active: bool = False
+        self._selected_branch: Optional[SafeExpressionNode] = None
         self.tilt_expression = SafeExpressionNode(
             "HeadTilt",
             blackboard,
@@ -319,12 +321,21 @@ class FailureExpressionBranch(BehaviorNode):
         )
 
     def tick(self, world_state: Mapping[str, Any]) -> SkillStatus:
-        failure_count = self.blackboard.increment_failure(self.monitored_task)
-        if failure_count >= 3:
-            return self.shake_expression.tick(world_state)
-        return self.tilt_expression.tick(world_state)
+        # Increment failure counter ONCE per entry (never on every RUNNING tick!)
+        if not self._active:
+            self._active = True
+            failure_count = self.blackboard.increment_failure(self.monitored_task)
+            self._selected_branch = self.shake_expression if failure_count >= 3 else self.tilt_expression
+        assert self._selected_branch is not None
+        status = self._selected_branch.tick(world_state)
+        if status != SkillStatus.RUNNING:
+            self._active = False
+            self._selected_branch = None
+        return status
 
     def abort(self) -> None:
+        self._active = False
+        self._selected_branch = None
         self.tilt_expression.abort()
         self.shake_expression.abort()
 

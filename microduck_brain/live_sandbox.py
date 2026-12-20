@@ -5,7 +5,7 @@ Runs a real-time 50 Hz MuJoCo workshop arena with three interactive modes inside
      `microduck_executive_v3_q4_k_m.gguf` (optional `llama_cpp` with deterministic fallback),
      8x8 raycast ToF, voice/text missions, red ball, 6-block tower, and push disturbances.
   2. Live Prompt-to-Duck Choreography: type any natural-language sequence and stream unseen
-     3-dataset mocap clips live at 50 Hz on `v4_pi_fast` (521 KiB), `v5_expressive`, or `v4_mouth_v1`.
+     3-dataset mocap clips live at 50 Hz on `v7_pi_fast` (823 KiB, default), `v4_pi_fast` (521 KiB), `v5_expressive`, or `v4_mouth_v1`.
   3. Drag-and-Drop `.bvh` / `.npz` / `.mp4` Playback + 1-Click MP4 Recording: drop any motion file
      into the browser to retarget & play live on Microduck, frame with studio camera presets, and
      record/download H.264 `+faststart` MP4 clips directly from the browser.
@@ -55,11 +55,34 @@ from .universal_duckmotion_player import (
     UniversalDuckMotionPlayer,
 )
 from .video2duck_cli import Video2DuckError, load_input_clip
-from .vision.head_camera import HeadCameraOnnxDetector
+from .vision.head_camera import (
+    STUDIO_CLASS_NAMES,
+    HeadCameraOnnxDetector,
+    create_head_camera_detector,
+)
+from .vision.tracker import MicroduckVisualTracker
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MULTICLASS_VISION_V2_RKNN = (
+    ROOT / "models" / "rk3566_detector_v2" / "head_camera_detector_v2_rk3566_int8.rknn"
+)
+DEFAULT_MULTICLASS_VISION_V2_INT8 = (
+    ROOT / "models" / "rk3566_detector_v2" / "head_camera_detector_v2_320_int8.onnx"
+)
+DEFAULT_MULTICLASS_VISION_V2_FP32 = (
+    ROOT / "models" / "rk3566_detector_v2" / "head_camera_detector_v2_320.onnx"
+)
 DEFAULT_SIM2REAL_VISION_ONNX = (
-    ROOT / "models" / "colab_distilled" / "sim2real_vision_act" / "head_camera_detector_sim2real_s.onnx"
+    DEFAULT_MULTICLASS_VISION_V2_INT8
+    if DEFAULT_MULTICLASS_VISION_V2_INT8.is_file()
+    else (
+        DEFAULT_MULTICLASS_VISION_V2_FP32
+        if DEFAULT_MULTICLASS_VISION_V2_FP32.is_file()
+        else ROOT / "models" / "colab_distilled" / "sim2real_vision_act" / "head_camera_detector_sim2real_s.onnx"
+    )
+)
+DEFAULT_SOCCER_V5_ONNX = (
+    ROOT / "models" / "colab_distilled" / "dagger_act_soccer_v5" / "headcam_act_soccer_policy_v5.onnx"
 )
 DEFAULT_EXECUTIVE_GGUF = (
     ROOT / "models" / "colab_distilled" / "executive_v3" / "microduck_executive_v3_q4_k_m.gguf"
@@ -135,7 +158,7 @@ STUDIO_ENVIRONMENTS: dict[str, dict[str, Any]] = {
         "floor_rgb2": [0.23, 0.50, 0.26],
         "wall_rgba": [0.90, 0.91, 0.92, 1.0],
         "ball_xy": (0.46, 0.02),
-        "tower_xy": (1.12, 0.0),
+        "tower_xy": (1.38, 0.0),
     },
 }
 
@@ -172,15 +195,21 @@ MAX_RECORDING_FRAMES = 1500  # 60 s @ 25 FPS
 
 @dataclass
 class VisionSummary:
-    """Output of one pure-RGB Eye Cam perception pass."""
+    """Output of one neural Eye Cam perception + BIoU-SORT tracking pass."""
 
     ball_visible: bool = False
     ball_bearing_rad: float = 0.0
     ball_range_m: float = 9.9
     ball_bbox: Optional[tuple[int, int, int, int]] = None
+    ball_track_id: Optional[int] = None
+    person_visible: bool = False
+    person_bearing_rad: float = 0.0
+    person_range_m: float = 9.9
+    person_bbox: Optional[tuple[int, int, int, int]] = None
+    person_track_id: Optional[int] = None
     onnx_detections: list[dict[str, Any]] = field(default_factory=list)
     inference_ms: float = 0.0
-    backend: str = "rgb+onnx"
+    backend: str = "neural_yolo11n+biou_sort"
 
 
 @dataclass
@@ -225,7 +254,7 @@ class ExecutiveV3Bridge:
                 self.backend = "deterministic_v2"
 
     def route_command(self, text: str) -> tuple[str, Optional[dict[str, Any]]]:
-        """Optionally run Executive v3 GGUF JSON planner and return normalized command text + parsed plan."""
+        """Optionally run Executive v3 GGUF JSON planner and map ALL returned steps into a multi-step command."""
         t0 = time.perf_counter()
         if self._llm is None:
             self.last_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -239,7 +268,7 @@ class ExecutiveV3Bridge:
                     {"role": "user", "content": text},
                 ],
                 temperature=0.0,
-                max_tokens=128,
+                max_tokens=160,
             )
             raw = resp["choices"][0]["message"]["content"].strip()
             plan = json.loads(raw)
@@ -247,17 +276,39 @@ class ExecutiveV3Bridge:
             self.last_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             steps = plan.get("steps") or []
             if steps:
-                first = steps[0]
-                kind = str(first.get("kind", "")).upper()
-                target = str(first.get("target") or "").lower()
-                if kind == "STOP":
-                    return "stop", plan
-                if kind == "SKILL" and target == "roulade":
-                    return "do a somersault", plan
-                if kind == "SKILL" and target == "bow":
-                    return "take a bow", plan
-                if kind == "SKILL" and target in ("ball_kick_left", "ball_kick_right"):
-                    return "kick the ball", plan
+                phrases: list[str] = []
+                for item in steps:
+                    if not isinstance(item, dict):
+                        continue
+                    kind = str(item.get("kind", "")).upper()
+                    target = str(item.get("target") or "").lower()
+                    if kind == "STOP":
+                        return "emergency stop", plan
+                    if kind == "APPROACH_BALL":
+                        phrases.append("approach the ball")
+                    elif kind == "WALK":
+                        phrases.append("explore the room")
+                    elif kind == "SIT":
+                        phrases.append("rest")
+                    elif kind == "QUACK":
+                        phrases.append("greet me")
+                    elif kind == "SKILL":
+                        if target in ("roulade", "somersault"):
+                            phrases.append("do a somersault")
+                        elif target in ("bow", "proud_bow"):
+                            phrases.append("take a bow")
+                        elif target in ("ball_kick_left", "ball_kick_right", "kick"):
+                            phrases.append("kick the ball")
+                        elif target in ("wave", "call", "byebye"):
+                            phrases.append("greet me")
+                        elif target == "spin":
+                            phrases.append("spin around")
+                        elif target == "ground_pick":
+                            phrases.append("boop the ball")
+                        elif target:
+                            phrases.append(target.replace("_", " "))
+                if phrases:
+                    return " then ".join(phrases), plan
         except Exception:
             self.last_plan_json = None
         self.last_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -265,169 +316,130 @@ class ExecutiveV3Bridge:
 
 
 class Sim2RealVisionBridge:
-    """Pure-RGB Eye Cam detector running `head_camera_detector_sim2real_s.onnx` + red-ball localization."""
+    """Pure neural multi-class Eye Cam detector (`YOLO11n ONNX` / `RKNNLite`) + BIoU-SORT tracker.
+
+    Zero hardcoded RGB color thresholds or ground-truth cheats: detects all 6 Studio classes
+    (`ball`, `person`, `goalpost`, `block_tower`, `cone`, `obstacle`) directly from Eye Cam pixels
+    and stabilizes identities across bipedal head-bob via `MicroduckVisualTracker` (BIoU-SORT).
+    """
 
     def __init__(
         self,
-        onnx_path: Path = DEFAULT_SIM2REAL_VISION_ONNX,
+        onnx_path: Optional[Path] = None,
         *,
         enable_onnx: bool = True,
         fovy_deg: float = 76.0,
+        image_size: tuple[int, int] = (384, 216),
     ) -> None:
-        self.onnx_path = Path(onnx_path)
         self.fovy_deg = float(fovy_deg)
-        self._detector: Optional[HeadCameraOnnxDetector] = None
-        self.backend = "rgb_ball_only"
-        if enable_onnx and self.onnx_path.is_file():
-            try:
-                self._detector = HeadCameraOnnxDetector(self.onnx_path, conf_threshold=0.30)
-                self.backend = "sim2real_yolo11s_onnx+rgb"
-            except Exception:
-                self._detector = None
+        self._detector: Any = None
+        self.backend = "disabled"
+        self._tracker = MicroduckVisualTracker(
+            frame_rate=10.0,
+            buffer_ratio=2.0,
+            image_width=int(image_size[0]),
+            image_height=int(image_size[1]),
+            fovy_deg=self.fovy_deg,
+        )
+        # Resolve best available neural weights dynamically (prefers RKNN on SBC -> v2 INT8 -> v2 FP32 -> legacy)
+        if onnx_path is not None:
+            cand_paths = [Path(onnx_path)]
+        else:
+            cand_paths = [
+                DEFAULT_MULTICLASS_VISION_V2_RKNN,
+                DEFAULT_MULTICLASS_VISION_V2_INT8,
+                DEFAULT_MULTICLASS_VISION_V2_FP32,
+                ROOT / "models" / "colab_distilled" / "sim2real_vision_act" / "head_camera_detector_sim2real_s.onnx",
+            ]
+        self.onnx_path = next((p for p in cand_paths if p.is_file()), DEFAULT_SIM2REAL_VISION_ONNX)
+        if enable_onnx:
+            for p in cand_paths:
+                if not p.is_file():
+                    continue
+                try:
+                    self._detector = create_head_camera_detector(p, conf_threshold=0.30, intra_op_threads=1)
+                    self.onnx_path = p
+                    suffix = p.suffix.lower().lstrip(".")
+                    tag = "int8" if "int8" in p.stem.lower() else "fp32"
+                    self.backend = f"neural_yolo11n_{suffix}_{tag}+biou_sort"
+                    break
+                except Exception:
+                    continue
 
-    def analyze(self, rgb: np.ndarray, *, run_onnx: bool = True, cached_onnx: Optional[list[dict[str, Any]]] = None) -> VisionSummary:
-        """Analyze one Eye Cam RGB frame: connected-component red_ball & person + variance-filtered ONNX."""
-        from scipy import ndimage
+    def reset_tracker(self) -> None:
+        self._tracker.reset()
+
+    def analyze(
+        self,
+        rgb: np.ndarray,
+        *,
+        run_onnx: bool = True,
+        cached_onnx: Optional[list[dict[str, Any]]] = None,
+    ) -> VisionSummary:
+        """Run neural multi-class detection + BIoU-SORT tracking on one pre-overlay Eye Cam RGB frame."""
+        import supervision as sv
 
         t0 = time.perf_counter()
         h, w = rgb.shape[:2]
-        out = VisionSummary(backend=self.backend)
-
-        r = rgb[:, :, 0].astype(np.float32)
-        g = rgb[:, :, 1].astype(np.float32)
-        b = rgb[:, :, 2].astype(np.float32)
-
-        # 1. Pure-RGB connected-component red-ball detector (strict crimson ratio r > 2.4*g & r > 2.4*b rejects all wood blocks at any resolution!)
-        mask = (r > 135.0) & ((r - g) > 88.0) & ((r - b) > 88.0) & (r > 2.45 * np.maximum(g, 1.0)) & (r > 2.45 * np.maximum(b, 1.0))
-        min_ball_area = max(18, int(0.0011 * w * h))
-        labeled, n_blobs = ndimage.label(mask)
-        best_blob: Optional[tuple[float, int, int, int, int, float, float]] = None
-        for blob_id in range(1, n_blobs + 1):
-            ys, xs = np.nonzero(labeled == blob_id)
-            area = int(xs.size)
-            if area < min_ball_area:
-                continue
-            x1, x2 = int(xs.min()), int(xs.max())
-            y1, y2 = int(ys.min()), int(ys.max())
-            bw, bh = max(1.0, float(x2 - x1 + 1)), max(1.0, float(y2 - y1 + 1))
-            aspect = bw / bh
-            fill = float(area) / (bw * bh)
-            bottom_cropped = y2 >= (h - 3)
-            diam_px = bw if bottom_cropped else max(bw, bh, 6.0)
-            # Circularity rejects rectangular blocks; allow wider aspect when sphere is bottom-cropped up close!
-            aspect_ok = (0.68 <= aspect <= (3.20 if bottom_cropped else 1.48))
-            fill_ok = (0.48 <= fill <= (0.92 if bottom_cropped else 0.89))
-            size_ok = diam_px <= (0.78 * h if bottom_cropped else 0.58 * h)
-            if aspect_ok and fill_ok and size_ok:
-                score = float(area) * (1.0 - abs(0.78 - fill) * 0.6) * (1.2 if bottom_cropped else (1.0 - abs(1.0 - aspect) * 0.35))
-                if best_blob is None or score > best_blob[0]:
-                    best_blob = (score, x1, y1, x2, y2, float(xs.mean()), diam_px)
-
-        if best_blob is not None:
-            _, x1, y1, x2, y2, cx, diam_px = best_blob
-            focal_px = (0.5 * h) / math.tan(math.radians(self.fovy_deg) * 0.5)
-            bearing = -math.atan2(cx - 0.5 * w, focal_px)
-            # Calibrated trunk-frame ball center range (matches MuJoCo ground truth within ~1-2 cm!)
-            est_range = float(np.clip((2.0 * BALL_RADIUS_M * focal_px) / max(6.0, diam_px) + 0.025, 0.10, 3.0))
-            if est_range <= 1.65:
-                out.ball_visible = True
-                out.ball_bearing_rad = bearing
-                out.ball_range_m = est_range
-                out.ball_bbox = (x1, y1, x2, y2)
-
-        # 2. Pure-RGB embodied AI Human detector (teal hoodie + warm head above -> genuine 'person'; rejects teal pylons!)
-        person_bbox: Optional[tuple[int, int, int, int]] = None
-        h_mask = (g > 72.0) & (b > 82.0) & ((b - r) > 36.0) & ((g - r) > 24.0) & (r < 95.0)
-        hlbl, h_n = ndimage.label(h_mask)
-        best_p_area = 0
-        for bid in range(1, h_n + 1):
-            ys, xs = np.nonzero(hlbl == bid)
-            area = int(xs.size)
-            if area < 240:
-                continue
-            px1, px2 = int(xs.min()), int(xs.max())
-            py1, py2 = int(ys.min()), int(ys.max())
-            pbw, pbh = max(1, px2 - px1), max(1, py2 - py1)
-            if not (0.25 <= (pbw / pbh) <= 1.25 and pbh >= 28 and area > best_p_area):
-                continue
-            # Verify warm skin-tone head sphere directly above torso (prevents teal slalom pylons from triggering 'person'!)
-            hy0 = max(0, py1 - int(0.45 * pbh))
-            hy1 = min(h, py1 + max(4, int(0.08 * pbh)))
-            if hy1 <= hy0 + 2:
-                continue
-            hcrop = rgb[hy0:hy1, px1 : min(w, px2 + 1)].astype(np.float32)
-            warm_px = int(
-                np.sum(
-                    (hcrop[:, :, 0] > 140.0)
-                    & (hcrop[:, :, 1] > 95.0)
-                    & (hcrop[:, :, 2] > 60.0)
-                    & ((hcrop[:, :, 0] - hcrop[:, :, 2]) > 24.0)
-                )
+        if self._tracker.width != w or self._tracker.height != h:
+            self._tracker = MicroduckVisualTracker(
+                frame_rate=10.0,
+                buffer_ratio=2.0,
+                image_width=w,
+                image_height=h,
+                fovy_deg=self.fovy_deg,
             )
-            if warm_px < max(16, int(0.03 * area)):
-                continue
-            best_p_area = area
-            person_bbox = (px1, max(0, py1 - int(0.35 * pbh)), px2, min(h - 1, py2 + int(0.45 * pbh)))
+        out = VisionSummary(backend=self.backend)
+        if self._detector is None:
+            out.inference_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return out
 
-        def _overlaps(box_a: tuple[int, int, int, int], box_b: tuple[int, int, int, int]) -> bool:
-            ix1, iy1 = max(box_a[0], box_b[0]), max(box_a[1], box_b[1])
-            ix2, iy2 = min(box_a[2], box_b[2]), min(box_a[3], box_b[3])
-            if ix2 <= ix1 or iy2 <= iy1:
-                return False
-            inter = float((ix2 - ix1) * (iy2 - iy1))
-            area_a = max(1.0, float((box_a[2] - box_a[0]) * (box_a[3] - box_a[1])))
-            area_b = max(1.0, float((box_b[2] - box_b[0]) * (box_b[3] - box_b[1])))
-            return (inter / min(area_a, area_b)) > 0.22
-
-        if person_bbox is not None:
-            out.onnx_detections.append({
-                "label": "person",
-                "conf": 0.96,
-                "bbox": list(person_bbox),
-            })
-
-        # 3. Variance-filtered, non-overlapping ONNX YOLO11s detector (eliminates wall hallucinations & ball/human mislabels!)
-        raw_dets: list[dict[str, Any]] = []
-        if run_onnx and self._detector is not None:
+        if run_onnx:
             try:
                 dets = self._detector.detect(rgb)
-                names = dets.data.get("class_name", []) if isinstance(dets.data, dict) else []
-                onnx_label_map = {"cls_0": "beacon", "cls_1": "block", "cls_2": "cone"}
-                for i in range(len(dets)):
-                    x1, y1, x2, y2 = [int(round(v)) for v in dets.xyxy[i]]
-                    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
-                    if max(bw / bh, bh / bw) > 2.8:
-                        continue
-                    if (bw * bh) > 0.20 * w * h:
-                        continue
-                    conf = float(dets.confidence[i]) if dets.confidence is not None else 0.0
-                    if conf < 0.64:
-                        continue
-                    cx1, cy1, cx2, cy2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
-                    if cx2 <= cx1 + 4 or cy2 <= cy1 + 4:
-                        continue
-                    # Reject uniform empty wall / floor hallucinations AND close-up vivid red ball mislabeled as obstacle_box
-                    crop = rgb[cy1:cy2, cx1:cx2].astype(np.float32)
-                    if float(np.std(crop)) < 20.0:
-                        continue
-                    red_frac = float(np.mean((crop[:, :, 0] > 140.0) & ((crop[:, :, 0] - crop[:, :, 1]) > 70.0) & ((crop[:, :, 0] - crop[:, :, 2]) > 70.0)))
-                    if red_frac > 0.30:
-                        continue
-                    raw_name = str(names[i]) if i < len(names) else f"cls_{int(dets.class_id[i])}"
-                    cname = onnx_label_map.get(raw_name, raw_name)
-                    raw_dets.append({"label": cname, "conf": round(conf, 3), "bbox": [x1, y1, x2, y2]})
             except Exception:
-                pass
-        elif cached_onnx is not None:
-            raw_dets = [d for d in cached_onnx if d.get("label") != "person"]
+                dets = sv.Detections.empty()
+            self._tracker.update(dets, rgb_frame=None)
 
-        for det in raw_dets:
-            b_t = tuple(det["bbox"])  # type: ignore[arg-type]
-            if out.ball_bbox is not None and _overlaps(b_t, out.ball_bbox):
-                continue
-            if person_bbox is not None and _overlaps(b_t, person_bbox):
-                continue
-            out.onnx_detections.append(det)
+            names = dets.data.get("class_name", []) if isinstance(dets.data, dict) else []
+            for i in range(len(dets)):
+                x1, y1, x2, y2 = [int(round(v)) for v in dets.xyxy[i]]
+                cid = int(dets.class_id[i]) if dets.class_id is not None else 0
+                conf = float(dets.confidence[i]) if dets.confidence is not None else 0.0
+                cname = (
+                    str(names[i])
+                    if i < len(names)
+                    else (STUDIO_CLASS_NAMES[cid] if 0 <= cid < len(STUDIO_CLASS_NAMES) else f"cls_{cid}")
+                )
+                out.onnx_detections.append({
+                    "label": cname,
+                    "class_id": cid,
+                    "conf": round(conf, 3),
+                    "bbox": [x1, y1, x2, y2],
+                })
+        elif cached_onnx is not None:
+            out.onnx_detections = list(cached_onnx)
+
+        # Extract persistent BIoU-SORT tracked ball (class 0) & person (class 1) bearings/ranges!
+        ball_trk = self._tracker.get_best_track_for_class(0)
+        if ball_trk is not None:
+            trk, b_rad, rng_m = ball_trk
+            if rng_m <= 2.2:
+                out.ball_visible = True
+                out.ball_bearing_rad = float(b_rad)
+                out.ball_range_m = float(rng_m)
+                out.ball_bbox = tuple(int(round(v)) for v in trk.xyxy)  # type: ignore[assignment]
+                out.ball_track_id = int(trk.track_id)
+
+        person_trk = self._tracker.get_best_track_for_class(1)
+        if person_trk is not None:
+            trk, p_rad, p_rng = person_trk
+            if p_rng <= 2.8:
+                out.person_visible = True
+                out.person_bearing_rad = float(p_rad)
+                out.person_range_m = float(p_rng)
+                out.person_bbox = tuple(int(round(v)) for v in trk.xyxy)  # type: ignore[assignment]
+                out.person_track_id = int(trk.track_id)
 
         out.inference_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return out
@@ -597,8 +609,8 @@ def build_sandbox_mujoco_model(env_key: str = "workshop") -> mujoco.MjModel:
         _add_static_box(spec, "arch_post_l", [-0.88, 0.32, 0.24], [0.035, 0.035, 0.24], [0.90, 0.68, 0.18, 1.0])
         _add_static_box(spec, "arch_post_r", [-0.88, -0.32, 0.24], [0.035, 0.035, 0.24], [0.90, 0.68, 0.18, 1.0])
         _add_static_box(spec, "arch_bar", [-0.88, 0.0, 0.48], [0.035, 0.36, 0.03], [0.90, 0.68, 0.18, 1.0])
-        # Low wooden balance mat/deck
-        _add_static_box(spec, "balance_deck", [-0.22, 0.78, 0.008], [0.28, 0.22, 0.008], [0.78, 0.60, 0.40, 1.0])
+        # Low flush wooden balance mat/deck (4 mm non-tripping textured surface)
+        _add_static_box(spec, "balance_deck", [-0.22, 0.78, 0.002], [0.28, 0.22, 0.002], [0.78, 0.60, 0.40, 1.0])
     elif env_key == "living_room":
         # Decorative navy living-room rug (non-colliding visual surface)
         _add_static_box(spec, "living_rug", [0.10, 0.0, 0.002], [0.95, 0.72, 0.002], [0.20, 0.29, 0.44, 1.0], collide=False)
@@ -741,6 +753,8 @@ class LiveMicroduckSandbox:
         self._pending_env_switch: Optional[str] = None
         self.runtime = AutonomousMicroduckRuntime(enable_duckmotion=True)
         self.vision = Sim2RealVisionBridge(enable_onnx=enable_vision_onnx)
+        self._act_soccer_v5: Any = None
+        self._act_soccer_v5_active: bool = False
         self.executive = ExecutiveV3Bridge(enable_gguf=enable_gguf)
         self.human_partner = AIHumanScenePartner()
         self.recordings_dir = Path(recordings_dir)
@@ -794,6 +808,8 @@ class LiveMicroduckSandbox:
         self._last_onnx_yaw: float = 0.0
         self._fallen_ticks: int = 0
         self._odom_rng = np.random.default_rng(7)
+        self._imu_gyro_fifo_mean = np.zeros(3, dtype=np.float32)
+        self._last_ekf_pos_xy = np.zeros(2, dtype=np.float64)
         self._scope_history: deque[list[float]] = deque(maxlen=150)
         self._traj_log: deque[dict[str, Any]] = deque(maxlen=6000)
 
@@ -1117,7 +1133,7 @@ class LiveMicroduckSandbox:
         return bridged, lead_frames
 
     def _get_studio_player(self, policy_key: str) -> tuple[str, UniversalDuckMotionPlayer]:
-        key = policy_key if policy_key in STUDIO_POLICIES else "v4_pi_fast"
+        key = policy_key if policy_key in STUDIO_POLICIES else "v7_pi_fast"
         _, path = STUDIO_POLICIES[key]
         if not path.is_file():
             for fallback_key, (_, fp) in STUDIO_POLICIES.items():
@@ -1237,6 +1253,8 @@ class LiveMicroduckSandbox:
             self._imu_cal_grav_buf.clear()
             self._imu_cal_gyro_buf.clear()
             self._imu_cal_qpos_buf.clear()
+            self._imu_gyro_fifo_mean = np.zeros(3, dtype=np.float32)
+            self._last_ekf_pos_xy = np.zeros(2, dtype=np.float64)
             self._kinematic_ekf.reset(
                 init_pos_xyz=np.array([0.0, 0.0, 0.148], dtype=np.float64),
                 init_quat_wxyz=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
@@ -1356,6 +1374,17 @@ class LiveMicroduckSandbox:
                 self._active_motion = None
                 self._handoff_to_brain_unlocked()
             path = self.runtime.world.spatial_map.plan_path_to(gx, gy)
+            if not path:
+                self._append_thought(
+                    f"[A* Planner] Goal ({gx:+.2f}, {gy:+.2f}) m is blocked or unreachable — refusing unsafe path.",
+                    kind="mind",
+                )
+                return {
+                    "ok": False,
+                    "error": "unreachable_or_blocked",
+                    "goal": [round(gx, 3), round(gy, 3)],
+                    "waypoints": 0,
+                }
             obj = Objective(
                 title=f"A* Navigate ({gx:+.2f}, {gy:+.2f})",
                 source="VERBAL_COMMAND",
@@ -1392,6 +1421,7 @@ class LiveMicroduckSandbox:
             if key == "striker_drill":
                 cfg_env = STUDIO_ENVIRONMENTS.get(self.environment_key, STUDIO_ENVIRONMENTS["workshop"])
                 bx, by = cfg_env["ball_xy"]
+                self._act_soccer_v5_active = False
                 self._active_motion = None
                 # Reset Microduck cleanly to striker starting spot facing the ball & tower for repeatable drill
                 self.data.qpos[self._trunk_fadr : self._trunk_fadr + 3] = [0.0, 0.0, 0.148]
@@ -1409,17 +1439,30 @@ class LiveMicroduckSandbox:
                 self.runtime.inject_verbal_text("kick the red ball")
                 self._append_thought("[Research Lab] Launched Striker Drill -> goal-aligned ball kick.", kind="arena")
                 return {"experiment": key, "message": "Reset striker lane & target stack; launched goal-aligned kick."}
+            if key == "visuomotor_soccer_v5":
+                from .dagger_soccer import HierarchicalActSoccerController
+
+                if not DEFAULT_SOCCER_V5_ONNX.is_file():
+                    return {"experiment": key, "ok": False, "message": f"Missing {DEFAULT_SOCCER_V5_ONNX.name}"}
+                if self._act_soccer_v5 is None:
+                    self._act_soccer_v5 = HierarchicalActSoccerController(DEFAULT_SOCCER_V5_ONNX, self.runtime)
+                self._act_soccer_v5.reset()
+                self._act_soccer_v5_active = True
+                self._active_motion = None
+                self._append_thought("[Research Lab] Activated pixel-only Hierarchical ACT Soccer v5 controller.", kind="arena")
+                return {"experiment": key, "ok": True, "message": "Activated pixel-only Hierarchical ACT Soccer v5."}
             if key == "push_gauntlet":
                 self.data.qvel[self._trunk_vadr + 1] += 0.28
                 self._append_thought("[Research Lab] Push Gauntlet: applied +0.28 m/s lateral impulse.", kind="arena")
                 return {"experiment": key, "message": "Applied +0.28 m/s lateral impulse."}
+            self._act_soccer_v5_active = False
             cfg = self.configure_sim2real({
                 "backlash_deg": 0.0,
                 "latency_ticks": 0,
                 "floor_friction": 1.0,
                 "imu_bias_deg": 0.0,
                 "apply_calibration": False,
-                "pose_source": "gt",
+                "pose_source": "odom",
             })
             return {"experiment": "reset_nominal", "sim2real": cfg, "message": "Restored nominal physics & ground-truth pose."}
 
@@ -1431,8 +1474,13 @@ class LiveMicroduckSandbox:
         for ci in range(int(self.data.ncon)):
             con = self.data.contact[ci]
             g1, g2 = int(con.geom1), int(con.geom2)
-            is_l = (g1 == self._lfoot_gid and g2 == self._floor_gid) or (g2 == self._lfoot_gid and g1 == self._floor_gid)
-            is_r = (g1 == self._rfoot_gid and g2 == self._floor_gid) or (g2 == self._rfoot_gid and g1 == self._floor_gid)
+            # Count ground reaction force against ANY static worldbody surface (floor, balance_deck, mats, ramps!)
+            is_l = (g1 == self._lfoot_gid and int(self.model.geom_bodyid[g2]) == 0) or (
+                g2 == self._lfoot_gid and int(self.model.geom_bodyid[g1]) == 0
+            )
+            is_r = (g1 == self._rfoot_gid and int(self.model.geom_bodyid[g2]) == 0) or (
+                g2 == self._rfoot_gid and int(self.model.geom_bodyid[g1]) == 0
+            )
             if not (is_l or is_r):
                 continue
             mujoco.mj_contactForce(self.model, self.data, ci, wrench)
@@ -1484,7 +1532,7 @@ class LiveMicroduckSandbox:
         clip: MotionClipTrajectory,
         *,
         label: str,
-        policy_key: str = "v4_pi_fast",
+        policy_key: str = "v7_pi_fast",
         segments: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         resolved_key, player = self._get_studio_player(policy_key)
@@ -1550,9 +1598,9 @@ class LiveMicroduckSandbox:
                 (("karate", "kick", "martial", "fight", "kata"), "g1_M_ShortMove16"),
                 (("jazz", "dance", "salsa", "disco", "groove", "celebrate"), "g1_J_ShortDance16_JazzWalk_p2"),
                 (("sprint", "run", "dash", "charge"), "bn_dataset-2_run_youthful_037"),
-                (("parkour", "obstacle", "hop", "jump", "dodge"), "lafan_obstacles6_subject5_p02"),
+                (("parkour", "obstacle", "hop", "jump", "dodge"), "g1_B_SpinKarate_p1"),
                 (("walk", "stroll", "march"), "bn_dataset-2_walk_youthful_026"),
-                (("recover", "balance", "stumble"), "lafan_fallAndGetUp3_subject1_p02"),
+                (("recover", "balance", "stumble"), "bn_dataset-1_walk-back_tired_001"),
             )
             for kws, cid in preferred:
                 if any(w in low for w in kws) and cid in ebank.clip_ids:
@@ -1563,7 +1611,7 @@ class LiveMicroduckSandbox:
         self,
         prompt: str,
         *,
-        policy_key: str = "v4_pi_fast",
+        policy_key: str = "v7_pi_fast",
         seconds_per_move: float = 2.5,
     ) -> dict[str, Any]:
         """Plan and immediately stream a Prompt-to-Duck multi-clip choreography live at 50 Hz."""
@@ -1602,7 +1650,7 @@ class LiveMicroduckSandbox:
                 segments=segs,
             )
 
-    def play_preset_motion(self, preset: str, *, policy_key: str = "v4_pi_fast") -> dict[str, Any]:
+    def play_preset_motion(self, preset: str, *, policy_key: str = "v7_pi_fast") -> dict[str, Any]:
         """Play a bundled zero-shot preset clip immediately."""
         p = preset.strip().lower()
         if p == "dance":
@@ -1623,7 +1671,7 @@ class LiveMicroduckSandbox:
         filename: str,
         raw_bytes: bytes,
         *,
-        policy_key: str = "v4_pi_fast",
+        policy_key: str = "v7_pi_fast",
         max_duration_s: float = 10.0,
     ) -> dict[str, Any]:
         """Retarget and stream an uploaded `.bvh`, `.npz`, or `.mp4` file live on Microduck."""
@@ -1876,7 +1924,7 @@ class LiveMicroduckSandbox:
             duck_yaw = math.atan2(float(rot_now[1, 0]), float(rot_now[0, 0]))
             self.runtime.world.sync_world_pose(float(duck_pos[0]), float(duck_pos[1]), duck_yaw, now_s=self.sim_time_s)
 
-            # Update embodied AI Human Scene Partner kinematics + person perception + story loop
+            # Update embodied AI Human Scene Partner kinematics + story loop (visual person perception is strictly neural!)
             if self.human_partner.avatar.enabled:
                 self.human_partner.avatar.step_kinematics(DT_CTRL, float(duck_pos[0]), float(duck_pos[1]), self.sim_time_s)
                 self._sync_human_avatar_unlocked()
@@ -1885,15 +1933,6 @@ class LiveMicroduckSandbox:
                 dhy = av.y - float(duck_pos[1])
                 h_range = math.hypot(dhx, dhy)
                 h_bearing = (math.atan2(dhy, dhx) - duck_yaw + math.pi) % (2.0 * math.pi) - math.pi
-                in_fov = abs(h_bearing) <= math.radians(78.0) and h_range <= 2.6
-                if self.step_count % 5 == 1:
-                    self.runtime.world.update_person_sighting(
-                        raw_detected=in_fov,
-                        bearing_rad=h_bearing,
-                        range_m=h_range,
-                        waving=av.is_waving(self.sim_time_s),
-                        now_s=self.sim_time_s,
-                    )
                 if self.step_count % 10 == 0 and self._active_motion is None:
                     self.human_partner.maybe_schedule_turn(
                         self._build_human_context_unlocked(),
@@ -1911,7 +1950,7 @@ class LiveMicroduckSandbox:
                     if should_roll:
                         self._human_roll_ball_unlocked()
                     # Let Microduck localize the speaking Human's voice bearing & conversational tone!
-                    self.runtime.world.last_partner_tone = directive.tone_tag  # type: ignore[attr-defined]
+                    self.runtime.world.last_partner_tone = directive.tone_tag
                     self.runtime.world.update_heard_audio(
                         utterance=directive.utterance,
                         bearing_rad=h_bearing,
@@ -1919,8 +1958,26 @@ class LiveMicroduckSandbox:
                     )
                     self.runtime.world.spatial_map.observe_landmark("person", h_bearing, h_range, self.sim_time_s)
                     self._append_thought(f'Human ({directive.tone_tag}): "{directive.utterance}"', kind="human")
-                    cmd_to_duck = directive.duck_command or directive.utterance
-                    self.runtime.inject_verbal_text(cmd_to_duck)
+                    if directive.duck_command is not None:
+                        self.runtime.inject_verbal_text(directive.duck_command)
+                    else:
+                        # Pure banter (duck_command=None): converse in-character via CHAT_ACK without triggering motor parser!
+                        cov_pct = self.runtime.world.spatial_map.coverage_pct
+                        reply_txt = (
+                            f"*happy chirp* Heard you! Feeling {self.runtime.mind.mood.lower()} "
+                            f"with {cov_pct:.0f}% of the arena mapped."
+                        )
+                        self.runtime.mind.episodic_memory.record_dialogue(
+                            t_s=self.sim_time_s, speaker="HUMAN", text=directive.utterance, tone=directive.tone_tag
+                        )
+                        self.runtime.mind.episodic_memory.record_dialogue(
+                            t_s=self.sim_time_s,
+                            speaker="MICRODUCK",
+                            text=reply_txt,
+                            tone=self.runtime.mind.mood.lower(),
+                        )
+                        self._append_thought(f'Duck: "{reply_txt}"', kind="speech")
+                        self.human_partner.record_duck_reply(reply_txt, self.runtime.mind.mood, self.sim_time_s)
             elif self.step_count % 10 == 1:
                 self.runtime.world.update_person_sighting(raw_detected=False, now_s=self.sim_time_s)
 
@@ -1959,6 +2016,14 @@ class LiveMicroduckSandbox:
                         range_m=self._last_vision.ball_range_m,
                         now_s=self.sim_time_s,
                     )
+                    if self.human_partner.avatar.enabled:
+                        self.runtime.world.update_person_sighting(
+                            raw_detected=self._last_vision.person_visible,
+                            bearing_rad=self._last_vision.person_bearing_rad,
+                            range_m=self._last_vision.person_range_m,
+                            waving=self._last_vision.person_visible and self.human_partner.avatar.is_waving(self.sim_time_s),
+                            now_s=self.sim_time_s,
+                        )
                     # Draw overlays directly onto the EXACT frame just analyzed -> zero bbox/caption split-brain!
                     self._render_frames_unlocked(pre_eye_pil=eye_pil_raw)
 
@@ -1999,22 +2064,33 @@ class LiveMicroduckSandbox:
             in_stance = ((lf_pre > 0.35) or (rf_pre > 0.35)) and (not self.runtime.world.is_fallen) and (meas_tilt_deg < 48.0)
             lin_acc_world = self.data.qacc[self._trunk_vadr : self._trunk_vadr + 3]
             accel_body = rot.T @ (lin_acc_world - np.array([0.0, 0.0, -9.81], dtype=np.float64))
+            ekf_gyro_3 = (
+                self._imu_gyro_fifo_mean.astype(np.float64)
+                if self.step_count > 0
+                else gyro_3.astype(np.float64)
+            )
             ekf_packet = SensorPacket(
                 timestamp_s=self.sim_time_s,
                 qpos=qpos_now,
                 qvel=qvel_now,
-                gyro=gyro_3.astype(np.float64),
+                gyro=ekf_gyro_3,
                 accel=accel_body,
                 grav=grav_meas.astype(np.float64),
                 foot_forces_n=(lf_pre, rf_pre),
                 foot_contacts=(lf_pre > 0.35, rf_pre > 0.35),
             )
             ekf_est = self._kinematic_ekf.update(ekf_packet, DT_CTRL)
-            body_vel_est = (
-                (float(ekf_est.vel_body_xyz[0]), float(ekf_est.vel_body_xyz[1]))
-                if in_stance
-                else (0.0, 0.0)
-            )
+            upright_odom = (not self.runtime.world.is_fallen) and (meas_tilt_deg < 48.0)
+            ekf_xy_now = np.asarray(ekf_est.pos_xyz[:2], dtype=np.float64)
+            if upright_odom and self.step_count > 0:
+                d_w = ekf_xy_now - self._last_ekf_pos_xy
+                cy_e, sy_e = math.cos(float(ekf_est.yaw_rad)), math.sin(float(ekf_est.yaw_rad))
+                vx_b_ekf = (d_w[0] * cy_e + d_w[1] * sy_e) / DT_CTRL
+                vy_b_ekf = (-d_w[0] * sy_e + d_w[1] * cy_e) / DT_CTRL
+                body_vel_est = (float(np.clip(vx_b_ekf, -0.60, 0.60)), float(np.clip(vy_b_ekf, -0.60, 0.60)))
+            else:
+                body_vel_est = (0.0, 0.0)
+            self._last_ekf_pos_xy = ekf_xy_now.copy()
             obs = RobotObservation(
                 qpos_15=qpos_now,
                 qvel_15=qvel_now,
@@ -2023,11 +2099,21 @@ class LiveMicroduckSandbox:
                 now_s=self.sim_time_s,
                 in_stance=in_stance,
                 body_vel_xy=body_vel_est,
+                ekf_yaw_rad=float(ekf_est.yaw_rad),
             )
 
             t_pol0 = time.perf_counter()
             if self._active_motion is not None:
                 ctrl_target = self._step_studio_motion_unlocked(obs)
+            elif self._act_soccer_v5_active and self._act_soccer_v5 is not None and self._last_eyecam_raw_rgb is not None:
+                prop_36 = np.concatenate([gyro_3, grav_meas, qpos_now.astype(np.float32), qvel_now.astype(np.float32)], axis=0)
+                ctrl_target = self._act_soccer_v5.step(
+                    self._last_eyecam_raw_rgb,
+                    prop_36,
+                    obs,
+                    tilt_deg=float(meas_tilt_deg),
+                    sim_tick=self.step_count,
+                )
             else:
                 res = self.runtime.step_tick(obs)
                 self._last_tick_res = res
@@ -2100,8 +2186,11 @@ class LiveMicroduckSandbox:
 
             self._last_applied_ctrl = ctrl_target.copy()
             self.data.ctrl[:15] = applied_hw_ctrl
+            gyro_acc = np.zeros(3, dtype=np.float64)
             for _ in range(4):
                 mujoco.mj_step(self.model, self.data)
+                gyro_acc += self.data.qvel[self._trunk_vadr + 3 : self._trunk_vadr + 6]
+            self._imu_gyro_fifo_mean = (gyro_acc * 0.25).astype(np.float32)
             mujoco.mj_kinematics(self.model, self.data)
 
             # Optional UI-only upright recovery assist (strictly OFF by default for scientific honesty!)
@@ -2191,7 +2280,7 @@ class LiveMicroduckSandbox:
             return self.get_telemetry_snapshot()
 
     def handle_command(self, text: str) -> str:
-        """Process a natural-language user command through Executive v3 + Duck Brain v2."""
+        """Process a natural-language user command through Executive v3 + Duck Brain v2 (NEVER blocks 50 Hz lock!)."""
         clean = text.strip()
         if not clean:
             return "Empty command ignored."
@@ -2199,9 +2288,20 @@ class LiveMicroduckSandbox:
             if self._active_motion is not None and not clean.lower().startswith("what "):
                 self._active_motion = None
                 self._handoff_to_brain_unlocked()
-            routed_text, _ = self.executive.route_command(clean)
             self._append_thought(f'User: "{clean}"', kind="user")
-            self.runtime.inject_verbal_text(routed_text)
+            has_gguf = self.executive._llm is not None
+
+        if has_gguf:
+            # Run GGUF LLM routing strictly OUTSIDE `self._lock` so 50 Hz physics never jitters!
+            def _gguf_worker() -> None:
+                routed_text, _ = self.executive.route_command(clean)
+                self.runtime.inject_verbal_text(routed_text)
+
+            threading.Thread(target=_gguf_worker, name="executive-gguf-route", daemon=True).start()
+            return f"Queued async ({self.executive.backend}): {clean}"
+
+        routed_text, _ = self.executive.route_command(clean)
+        self.runtime.inject_verbal_text(routed_text)
         return f"Queued ({self.executive.backend}): {routed_text}"
 
     def handle_arena_action(self, payload: dict[str, Any]) -> str:
@@ -2266,15 +2366,18 @@ class LiveMicroduckSandbox:
     def toggle_microphone(self, enable: bool) -> str:
         if enable and not self._mic_active:
             try:
-                self.runtime.audio_bus.start_microphone()
+                started = self.runtime.audio_bus.start_microphone_listener()
+                if not started:
+                    self._mic_active = False
+                    return "Microphone unavailable: sounddevice not installed"
                 self._mic_active = True
-                self._append_thought("Live microphone listening enabled.", kind="arena")
+                self._append_thought("Live microphone listening enabled (adaptive VAD + barge-in).", kind="arena")
                 return "Microphone started"
             except Exception as exc:
                 self._mic_active = False
                 return f"Microphone unavailable: {exc}"
         if not enable and self._mic_active:
-            self.runtime.audio_bus.stop_microphone()
+            self.runtime.audio_bus.stop_microphone_listener()
             self._mic_active = False
             return "Microphone stopped"
         return "Microphone unchanged"
@@ -2749,6 +2852,7 @@ SANDBOX_HTML = """<!DOCTYPE html>
         <form class="cmd-form" id="choreo-form">
           <input id="choreo-input" type="text" value="bow politely, dance salsa, perform spin karate, then sprint forward" placeholder="Type any sequence: bow, salsa, spin karate, sprint..." autocomplete="off" />
           <select id="choreo-policy" aria-label="DuckMotion Policy">
+            <option value="v7_pi_fast" selected>v7_pi_fast (819 KiB · 330-D History-5)</option>
             <option value="v4_pi_fast">v4_pi_fast (521 KiB · 41 kHz)</option>
             <option value="v5_expressive">v5_expressive (126-D Contact)</option>
             <option value="v4_mouth_v1">v4_mouth_v1 (124-D Teacher)</option>
@@ -2796,6 +2900,7 @@ SANDBOX_HTML = """<!DOCTYPE html>
           <button class="btn btn-sm btn-primary" type="button" data-exp="sim2real_stress">Harsh Sim2Real Stress</button>
           <button class="btn btn-sm" id="lab-calib-btn" type="button" data-exp="toggle_calib_fix">HW Calibration: OFF</button>
           <button class="btn btn-sm" type="button" data-exp="striker_drill">Striker Goal Drill</button>
+          <button class="btn btn-sm" type="button" data-exp="visuomotor_soccer_v5">Pixel Soccer v5 (ACT)</button>
           <button class="btn btn-sm" type="button" data-exp="push_gauntlet">Push Gauntlet</button>
           <button class="btn btn-sm" type="button" data-exp="reset_nominal">Reset Nominal</button>
         </div>
@@ -2819,8 +2924,8 @@ SANDBOX_HTML = """<!DOCTYPE html>
           <div class="lab-ctrl">
             <label>Map Pose Source</label>
             <select id="lab-pose-src">
+              <option value="odom" selected>Onboard Odometry + 2D SLAM</option>
               <option value="gt">Ground Truth (Oracle)</option>
-              <option value="odom">Onboard CM4 Odometry</option>
             </select>
           </div>
           <div class="lab-ctrl">
@@ -3795,7 +3900,7 @@ class LiveSandboxServer:
                 if self.path == "/api/upload_motion":
                     raw = self.rfile.read(length) if length > 0 else b""
                     fname = self.headers.get("X-Filename", "upload.bvh")
-                    policy = self.headers.get("X-Policy", "v4_pi_fast")
+                    policy = self.headers.get("X-Policy", "v7_pi_fast")
                     try:
                         info = sandbox.play_uploaded_motion(fname, raw, policy_key=policy)
                         self._send_json({"ok": True, **info})
@@ -3826,7 +3931,7 @@ class LiveSandboxServer:
                     try:
                         info = sandbox.play_prompt_choreography(
                             str(data.get("prompt", "")),
-                            policy_key=str(data.get("policy", "v4_pi_fast")),
+                            policy_key=str(data.get("policy", "v7_pi_fast")),
                             seconds_per_move=float(data.get("seconds_per_move", 2.5)),
                         )
                         self._send_json({"ok": True, **info})
@@ -3838,7 +3943,7 @@ class LiveSandboxServer:
                     try:
                         info = sandbox.play_preset_motion(
                             str(data.get("preset", "dance")),
-                            policy_key=str(data.get("policy", "v4_pi_fast")),
+                            policy_key=str(data.get("policy", "v7_pi_fast")),
                         )
                         self._send_json({"ok": True, **info})
                     except Exception as exc:

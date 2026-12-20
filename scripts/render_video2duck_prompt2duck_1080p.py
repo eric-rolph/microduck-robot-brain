@@ -36,7 +36,7 @@ from microduck_brain.universal_duckmotion_player import (
     MotionBankIndex,
     UniversalDuckMotionPlayer,
 )
-from render_duckmotion_brain_rsi_showcase_1080p import _write_frame
+from bvh_render_utils import _write_frame
 from render_duckmotion_master_spectacular_1080p import _synthesize_cinematic_audio
 from render_real_physics_arena_showcase_1080p import FPS, HEIGHT, WIDTH, _draw_overlay
 from render_universal_duckmotion_1080p import _build_studio_model, _font, _rollout_clip_bam
@@ -285,7 +285,7 @@ def main() -> None:
     raw_mp4 = out_mp4.parent / "_tmp_v2d_raw.mp4"
     wav_path = out_mp4.parent / "_tmp_v2d_audio.wav"
 
-    samples_dir = Path(r"C:\Users\ericr\.gemini\antigravity\brain\f0bec6d1-cd6c-42c9-95e6-5edf8f7ffc4a\scratch\video2duck_samples")
+    samples_dir = Path(os.environ.get("MICRODUCK_VIDEO2DUCK_SAMPLES", str(Path(__file__).resolve().parents[1] / "output" / "video2duck_samples")))
     v2d_dir = ROOT / "data" / "video2duck"
     player = UniversalDuckMotionPlayer(DEFAULT_UNIVERSAL_V3_ONNX)
 

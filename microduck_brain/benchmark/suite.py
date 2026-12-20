@@ -423,16 +423,17 @@ def evaluate_controller(
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="microduck-bench: Standardized multi-seed robotics benchmark")
-    parser.add_argument("--seeds", type=int, default=5, help="Number of deterministic seeds per test condition")
+    parser.add_argument("--seeds", type=int, default=3, help="Number of deterministic seeds per test condition")
+    parser.add_argument("--seed-list", type=str, default="101,202,303", help="Comma-separated seed list for --motion-audit (default: 101,202,303)")
     parser.add_argument("--steps", type=int, default=120, help="50 Hz steps per velocity trial")
-    parser.add_argument("--onnx", type=Path, default=None, help="Optional extra ONNX policy to compare")
-    parser.add_argument("--bank", type=Path, default=None, help="Optional motion bank .npz for --motion-audit")
+    parser.add_argument("--onnx", type=Path, default=None, help="Optional ONNX policy (defaults to v7_pi_fast for --motion-audit)")
+    parser.add_argument("--bank", type=Path, default=None, help="Optional motion bank .npz (defaults to v7 filtered held-out bank)")
     parser.add_argument("--backlash-deg", type=float, default=1.0, help="Gear backlash (deg) for --motion-audit")
     parser.add_argument("--push-mps", type=float, default=0.15, help="Mid-clip impulse push (m/s) for --motion-audit")
     parser.add_argument("--strict-gate", action="store_true", help="Exit with code 2 when --motion-audit fails honest gate")
     parser.add_argument("--no-dr", action="store_true", help="Skip 8-condition domain-randomization sweep")
     parser.add_argument("--motion-audit", action="store_true", help="Run honest multi-seed gear-play Universal DuckMotion audit")
-    parser.add_argument("--motion-clips", type=int, default=10, help="Number of clips (stratified loco/expr) in --motion-audit")
+    parser.add_argument("--motion-clips", type=int, default=24, help="Number of clips (stratified loco/expr) in --motion-audit")
     parser.add_argument("--max-frames", type=int, default=200, help="Max 50 Hz frames per clip in --motion-audit")
     parser.add_argument("--proof-takes-dir", type=Path, default=None, help="Directory to save per-seed proof-take JSON logs")
     parser.add_argument("--output-json", type=Path, default=ROOT / "output" / "microduck_bench_report.json")
@@ -453,13 +454,23 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         from microduck_brain.universal_duckmotion_player import (
             DEFAULT_HELD_OUT_5K_BANK,
+            DEFAULT_HELD_OUT_V7_FILTERED_BANK,
             DEFAULT_UNIVERSAL_V4_PI_ONNX,
+            DEFAULT_UNIVERSAL_V7_PI_ONNX,
         )
 
+        if args.seed_list:
+            parsed_seeds = [int(s.strip()) for s in args.seed_list.split(",") if s.strip()]
+            audit_seeds = parsed_seeds[: max(1, args.seeds)] if len(parsed_seeds) >= args.seeds else parsed_seeds
+        else:
+            audit_seeds = seed_list
+        default_onnx = DEFAULT_UNIVERSAL_V7_PI_ONNX if DEFAULT_UNIVERSAL_V7_PI_ONNX.is_file() else DEFAULT_UNIVERSAL_V4_PI_ONNX
+        default_bank = DEFAULT_HELD_OUT_V7_FILTERED_BANK if DEFAULT_HELD_OUT_V7_FILTERED_BANK.is_file() else DEFAULT_HELD_OUT_5K_BANK
+
         audit = run_honest_motion_audit(
-            onnx_path=args.onnx if args.onnx is not None else DEFAULT_UNIVERSAL_V4_PI_ONNX,
-            bank_path=args.bank if args.bank is not None else DEFAULT_HELD_OUT_5K_BANK,
-            seeds=seed_list,
+            onnx_path=args.onnx if args.onnx is not None else default_onnx,
+            bank_path=args.bank if args.bank is not None else default_bank,
+            seeds=audit_seeds,
             max_clips=args.motion_clips,
             max_frames_per_clip=args.max_frames,
             backlash_deg=args.backlash_deg,

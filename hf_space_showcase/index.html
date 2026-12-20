@@ -38,7 +38,7 @@
         <div class="hero-copy">
           <h1>Autonomous control and motion tracking for Microduck</h1>
           <p class="lead">
-            <strong>Duck Brain v2</strong> and <strong>Universal DuckMotion v7</strong> provide an open-source autonomy stack and universal 5-tick history-conditioned ONNX motion controller for the Pollen Robotics Microduck biped (15-DOF <code>mouth-v1</code> and 14-DOF). Run voice-driven missions, track unseen human mocap or video clips zero-shot with real stepping locomotion at 50 Hz, and deploy an <code>819 KiB</code> policy to factory Rockchip RK3566 or Raspberry Pi CM4/CM5 boards.
+            <strong>Duck Brain v2</strong> and <strong>Universal DuckMotion v7</strong> provide an open-source autonomy stack and 5-tick history-conditioned ONNX motion controller for the Pollen Robotics Microduck biped (15-DOF <code>mouth-v1</code> and 14-DOF). Run voice missions, track unseen human mocap or video clips at 50 Hz in BAM M6 MuJoCo simulation, and prepare RK3566 / CM4 deployment with a Day-1 physical transfer kit (physical hardware validation pending unit delivery).
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="twin.html">Launch 3D Browser Twin</a>
@@ -48,15 +48,15 @@
           <dl class="hero-facts">
             <div>
               <dt>v7 Pi-Fast Policy</dt>
-              <dd>819 KiB / 86.5 kHz C++20</dd>
+              <dd id="hero-fact-policy">Loading from JSON...</dd>
             </div>
             <div>
-              <dt>78-Clip Held-Out (234 runs)</dt>
-              <dd>100% Surv / 90.3% Net Disp</dd>
+              <dt id="hero-fact-heldout-label">Held-Out Zero-Shot Bank</dt>
+              <dd id="hero-fact-heldout">Loading from JSON...</dd>
             </div>
             <div>
               <dt>Honest Audit / Full DR</dt>
-              <dd>PASS (0.622 F1) / 98.6% Flat</dd>
+              <dd id="hero-fact-audit">Loading from JSON...</dd>
             </div>
           </dl>
         </div>
@@ -240,7 +240,7 @@
         <div class="section-head">
           <h2>Local MuJoCo Research Lab &amp; Sim-to-Real Sandbox</h2>
           <p class="section-lead">
-            Launch <code>microduck-sandbox</code> locally to test policies across built-in and custom <code>.obj</code> MuJoCo arenas (Workshop, Slalom, Living Room, Soccer Pitch, Candy Factory, Zen Courtyard), trigger Pollen-compatible audio-synced emotions, perturb backlash, latency, floor friction, and IMU bias live, inspect 50 Hz waveforms, or converse with an embodied AI Human Scene Partner.
+            Launch <code>microduck-sandbox</code> locally to test policies across 6 built-in MuJoCo arenas (4 procedural: Workshop, Slalom, Living Room, Soccer Pitch + 2 bundled <code>.obj</code> worlds: Candy Factory, Zen Courtyard) plus custom drag-and-drop <code>.obj</code> meshes, trigger Pollen-compatible audio-synced emotions, perturb backlash, latency, floor friction, and IMU bias live, inspect 50 Hz waveforms, or converse with an embodied AI Human Scene Partner.
           </p>
         </div>
 
@@ -254,7 +254,7 @@
           <figure class="visual-card visual-card-studio">
             <img src="media/interactive_studio_human_soccer.png" alt="Microduck Interactive Studio Soccer Pitch arena with embodied AI Human Scene Partner and live Eye Cam" loading="lazy" />
             <figcaption>
-              <strong>Multi-Arena &amp; AI Human Partner:</strong> Switch live between four MuJoCo environments and toggle an embodied human scene partner (Gemini, local Ollama, or offline improv) for conversational missions and ball play.
+              <strong>Multi-Arena &amp; AI Human Partner:</strong> Switch live across all six built-in MuJoCo arenas (four procedural + two bundled <code>.obj</code> worlds) and toggle an embodied human scene partner (Gemini, local Ollama, or offline improv) for conversational missions and ball play.
             </figcaption>
           </figure>
         </div>
@@ -266,11 +266,47 @@
         <div class="section-head">
           <h2>Zero-Shot Policy Benchmarks</h2>
           <p class="section-lead">
-            All metrics below are loaded from the 50 Hz BAM M6 evaluation JSON files across Bandai-Namco Motion Dataset 1 &amp; 2, Ubisoft LAFAN1, and exptech/g1-moves with 0% source-file overlap between training and test clips.
+            Every metric below is loaded dynamically from committed 50 Hz BAM M6 MuJoCo evaluation JSON files across unseen Bandai-Namco Motion Dataset 1 &amp; 2 and <code>exptech/g1-moves</code> clips with 0% source-file overlap (CC BY-NC-ND LAFAN1 derivatives are omitted from public bundles and reproducible locally via <code>scripts/fetch_and_retarget_lafan1.py</code>; physical hardware validation pending unit delivery).
           </p>
         </div>
 
+        <div class="json-download-bar" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:18px;font-size:0.84rem;">
+          <strong style="color:var(--ink);">Raw Ground-Truth JSONs:</strong>
+          <a class="btn btn-secondary" style="padding:5px 11px;font-size:0.8rem;" href="data/v7_side_by_side_comparison.json" download>v7_side_by_side_comparison.json</a>
+          <a class="btn btn-secondary" style="padding:5px 11px;font-size:0.8rem;" href="data/v7_panel_benchmark.json" download>v7_panel_benchmark.json</a>
+          <a class="btn btn-secondary" style="padding:5px 11px;font-size:0.8rem;" href="data/visuomotor_ood_eval_v5.json" download id="link-soccer-json">visuomotor_ood_eval_v5.json</a>
+          <a class="btn btn-secondary" style="padding:5px 11px;font-size:0.8rem;" href="data/tug_of_war_summary.json" download>tug_of_war_summary.json</a>
+        </div>
+
         <div class="model-strip" id="model-comparison" aria-label="Model comparison summary"></div>
+
+        <div class="explorer-panel" style="margin-bottom:22px;">
+          <div class="chart-header" style="margin-bottom:10px;">
+            <h3>Frozen v7 Pareto Frontier &amp; 6-Mode Hardware-Slew Stress Matrix</h3>
+            <span class="chart-hint" id="stress-matrix-subtitle">Loaded directly from <code>data/v7_side_by_side_comparison.json</code> &amp; <code>data/v7_panel_benchmark.json</code></span>
+          </div>
+          <p style="font-size:0.86rem;color:var(--muted);margin:0 0 12px 0;">
+            No single v7 checkpoint currently clears both the immutable locomotion displacement/swing gate and strict <code>0.24 rad/tick</code> hardware-slew stress simultaneously. Both Pareto checkpoints are frozen below with locomotion RMSE separated from stationary expressive clips. Desktop x86_64 Zen 5 1-thread CPU latencies are listed; RK3566 ARM Cortex-A55 / 0.8 TOPS NPU timing is unmeasured until hardware arrives.
+          </p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Model / Condition</th>
+                  <th class="num">Rollouts</th>
+                  <th class="num">Surv (All / Loco)</th>
+                  <th class="num">Loco NDR / Signed</th>
+                  <th class="num">Swing F1 (H / GRF)</th>
+                  <th class="num">RMSE (Loco / Expr)</th>
+                  <th class="num">Slew p95 / mCoT</th>
+                </tr>
+              </thead>
+              <tbody id="stress-matrix-tbody">
+                <tr><td colspan="7">Loading stress-matrix JSON...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
 
         <div class="explorer-panel">
           <div class="explorer-toolbar">
@@ -361,11 +397,64 @@
               <button class="code-tab is-active" type="button" role="tab" aria-selected="true" data-code="python">Python (HF Hub)</button>
               <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="cli">Video-to-Duck CLI</button>
               <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="sandbox">Interactive Studio</button>
-              <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="cm4">RK3566 / CM4</button>
+              <button class="code-tab" type="button" role="tab" aria-selected="false" data-code="cm4">RK3566 / Day-1 Kit</button>
             </div>
             <button class="copy-btn" type="button" id="copy-code-btn">Copy snippet</button>
           </div>
           <pre class="code-pre"><code id="code-block"></code></pre>
+        </div>
+      </div>
+    </section>
+    <section class="section section-tinted" id="licenses">
+      <div class="container">
+        <div class="section-head">
+          <h2>Attribution &amp; Licenses</h2>
+          <p class="section-lead">
+            Source code is licensed under <strong>Apache-2.0</strong>; pretrained Universal DuckMotion weights trained on Bandai-Namco mocap are released under <strong>CC BY-NC 4.0</strong> (non-commercial research). Full terms are documented in <a href="https://github.com/eric-rolph/microduck-robot-brain/blob/main/NOTICE" target="_blank" rel="noopener noreferrer"><code>NOTICE</code></a>.
+          </p>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Asset</th>
+                <th>Source</th>
+                <th>License / Distribution Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Duck Brain v2, C++20 <code>robotd</code>, Studio &amp; Benchmarks</td>
+                <td>Eric Rolph</td>
+                <td>Apache-2.0</td>
+              </tr>
+              <tr>
+                <td>Microduck / Open Duck Mini <code>mouth-v1</code> CAD &amp; <code>robotd</code></td>
+                <td>Pollen Robotics</td>
+                <td>Apache-2.0</td>
+              </tr>
+              <tr>
+                <td>Universal DuckMotion ONNX Weights &amp; Bandai-Namco Clips</td>
+                <td>Bandai Namco Research / Eric Rolph</td>
+                <td>CC BY-NC 4.0 (Non-Commercial research use)</td>
+              </tr>
+              <tr>
+                <td><code>exptech/g1-moves</code> Clips</td>
+                <td>ExpTech / Hugging Face</td>
+                <td>MIT / Open benchmark dataset</td>
+              </tr>
+              <tr>
+                <td>Ubisoft LAFAN1</td>
+                <td>Ubisoft La Forge</td>
+                <td>CC BY-NC-ND 4.0 &mdash; omitted from public <code>.npz</code> bundles; reproduce locally via <code>scripts/fetch_and_retarget_lafan1.py</code></td>
+              </tr>
+              <tr>
+                <td>YOLO11n Head-Camera Detector Training / Weights</td>
+                <td>Ultralytics</td>
+                <td>AGPL-3.0 (separate edge perception artifact)</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </section>
@@ -375,7 +464,7 @@
     <div class="container footer-inner">
       <div class="footer-meta">
         <strong>Microduck Robot Brain &amp; Universal DuckMotion</strong>
-        <span>Open-source control and motion policies for Pollen Robotics Microduck. Apache-2.0 License.</span>
+        <span>Apache-2.0 code · CC BY-NC 4.0 pretrained mocap weights · See NOTICE for full third-party attribution.</span>
       </div>
       <div class="footer-links">
         <a href="https://huggingface.co/SilentMrE/microduck-universal-duckmotion" target="_blank" rel="noopener noreferrer">HF Models</a>

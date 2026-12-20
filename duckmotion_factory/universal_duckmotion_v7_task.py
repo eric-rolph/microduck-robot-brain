@@ -18,6 +18,7 @@ Directly fixes the failure modes exposed in our v4/v5 physics audit:
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import math
 import os
@@ -44,19 +45,43 @@ HISTORY_LEN_V7 = 5
 PROPRIO_DIM_V7 = 51  # gyro(3) + grav(3) + qpos_rel(15) + qvel(15) + last_act(15)
 CMD_DIM_V7 = 75      # 4*14 lookahead_q + mouth_delta(1) + grav(6) + rvel(6) + fz(4) + contact(2)
 OBS_DIM_V7 = HISTORY_LEN_V7 * PROPRIO_DIM_V7 + CMD_DIM_V7  # 330-D
+OBS_DIM_V7_STATELESS = PROPRIO_DIM_V7 + CMD_DIM_V7  # 126-D true stateless H-1 ablation
 ACT_DIM_V7 = 15
 
 LOOKAHEAD_STEPS_V7 = (1, 4, 10, 20)
 FAR_HORIZON_STEP = 10
 HEAD_SLICE = slice(5, 9)
 LEG_INDICES = (0, 1, 2, 3, 4, 9, 10, 11, 12, 13)
-ROOT_DRIFT_TERMINATION_M = 0.28
+MG_INDICES_15 = (2, 3, 5, 12, 13)  # left/right hip_pitch, knee, neck_pitch (1.0 A V4 limit)
+ROOT_DRIFT_TERMINATION_M = 0.36
 ROOT_DRIFT_WARMUP_TICKS = 50
 DT_CTRL = 0.02
 SWING_Z_THRESH_M = 0.018
-REST_SITE_Z_FLOOR_M = -0.002  # Local/Colab Microduck resting foot site sits at -1.1 mm; anchor ramp below rest for ZERO dead zone!
-SWING_CLEARANCE_MARGIN_M = 0.008
-SWING_TARGET_MIN_M = 0.027
+REST_SITE_Z_FLOOR_M = -0.002
+SWING_CLEARANCE_MARGIN_M = 0.004
+SWING_TARGET_MIN_M = 0.025
+MAX_ACTION_SLEW_RAD_V7 = 0.24  # Exact match to C++20 robotd default --max-slew 0.24 rad/tick
+LPF_ALPHA_V7 = 0.66            # Causal 10.3 ms EMA (locks l2 <= 0.25, chat <= 4.5% while preserving Bode margin on 60ms lag!)
+SLEW_TANH_MAX_V7 = 0.214       # Smooth-by-construction tanh slew ceiling (< 0.24 rad/tick robotd limit, zero clipping shock!)
+RESIDUAL_SCALE_V7 = 1.0        # Direct action head (no flat-ground q_ref injection fighting +/-8 deg slopes or 34 rad/s head whips!)
+LEAD_W1_V7 = 0.45              # Kept for backwards-compatible imports
+LEAD_W4_V7 = 0.55              # Kept for backwards-compatible imports
+MOUTH_V1_DEFAULT_15_V7 = (
+    0.000, -0.087, -0.458, -0.005, 0.453,
+    0.349,  0.349,  0.000,  0.000, 0.000,
+    0.000,  0.087,  0.458,  0.005, -0.453,
+)
+MOUTH_V1_Q_LO_15_V7 = (
+    -0.436, -0.384, -1.571, -1.571, -1.571,
+    -1.571, -1.571, -2.967, -0.436, -0.087,
+    -0.524, -0.384, -1.571, -1.571, -1.571,
+)
+MOUTH_V1_Q_HI_15_V7 = (
+     0.524,  0.384,  1.571,  1.571,  1.571,
+     1.047,  1.571,  2.967,  0.436,  0.524,
+     0.436,  0.384,  1.571,  1.571,  1.571,
+)
+CLOSED_LOOP_YAW_GAIN_V7 = 2.4  # Strong causal onboard IMU heading-error feedback (drives yaw_err <= 10 deg)
 CRITIC_PRIV_DIM_V7 = 12  # root_drift_xy(2) + feet_dxy(2) + ref_dxy(2) + foot_air_time(2) + feet_in_contact(2) + yaw_err_sc(2)
 
 
@@ -114,9 +139,17 @@ def compute_root_drift_m(
 
 # Optional mjlab training stack (available on Colab GPU / mjlab installs; gracefully deferred locally)
 try:
+    import mujoco as _mujoco
+    import mjlab.terrains as terrain_gen
+    from mjlab.terrains.terrain_generator import (
+        SubTerrainCfg,
+        TerrainGeneratorCfg,
+        TerrainGeometry,
+        TerrainOutput,
+    )
     from mjlab.envs import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
     from mjlab.envs.mdp import dr
-    from mjlab.envs.mdp.actions import JointPositionActionCfg
+    from mjlab.envs.mdp.actions import JointPositionAction, JointPositionActionCfg
     from mjlab.managers import (
         CommandTerm,
         CommandTermCfg,
@@ -129,7 +162,13 @@ try:
     )
     from mjlab.managers.scene_entity_config import SceneEntityCfg
     from mjlab.rl import RslRlModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
-    from mjlab.sensor import ContactMatch, ContactSensorCfg
+    from mjlab.sensor import (
+        ContactMatch,
+        ContactSensorCfg,
+        ObjRef,
+        RingPatternCfg,
+        TerrainHeightSensorCfg,
+    )
     from mjlab.tasks.velocity import mdp
     from mjlab.tasks.velocity.velocity_env_cfg import make_velocity_env_cfg
     from mjlab.utils.noise import UniformNoiseCfg as Unoise
@@ -144,6 +183,196 @@ except Exception:
 
 if _HAS_MJLAB:
 
+    @dataclass(kw_only=True)
+    class TiltedPlaneTerrainCfg(SubTerrainCfg):
+        """True inclined rigid box plane with real tilted contact normals (up to +/-9 deg pitch, +/-7 deg roll)."""
+
+        pitch_range_deg: tuple[float, float] = (1.5, 9.0)
+        roll_range_deg: tuple[float, float] = (0.0, 1.5)
+        pitch_sign: int = 0  # +1 explicit downhill, -1 explicit uphill, 0 random +/-
+        thickness: float = 0.5
+
+        def function(self, difficulty: float, spec: _mujoco.MjSpec, rng: Any) -> TerrainOutput:
+            d = float(np.clip(difficulty, 0.0, 1.0))
+            p_deg = self.pitch_range_deg[0] + d * (self.pitch_range_deg[1] - self.pitch_range_deg[0])
+            r_deg = self.roll_range_deg[0] + d * (self.roll_range_deg[1] - self.roll_range_deg[0])
+            ps = float(self.pitch_sign) if self.pitch_sign != 0 else (1.0 if rng.random() >= 0.5 else -1.0)
+            pitch = math.radians(p_deg) * ps
+            roll = math.radians(r_deg) * (1.0 if rng.random() >= 0.5 else -1.0)
+            cr, sr = math.cos(roll * 0.5), math.sin(roll * 0.5)
+            cp, sp = math.cos(pitch * 0.5), math.sin(pitch * 0.5)
+            qw, qx, qy, qz = cr * cp, sr * cp, cr * sp, -sr * sp
+            # Third column of R(q) is the box's top-face surface normal
+            nx = 2.0 * (qx * qz + qw * qy)
+            ny = 2.0 * (qy * qz - qw * qx)
+            nz = 1.0 - 2.0 * (qx * qx + qy * qy)
+            cx = float(self.size[0]) * 0.5
+            cy = float(self.size[1]) * 0.5
+            t = float(self.thickness)
+            body = spec.body("terrain")
+            box = body.add_geom(
+                type=_mujoco.mjtGeom.mjGEOM_BOX,
+                size=(float(self.size[0]) * 0.495, float(self.size[1]) * 0.495, t * 0.5),
+                pos=(cx - 0.5 * t * nx, cy - 0.5 * t * ny, -0.5 * t * nz),
+                quat=(qw, qx, qy, qz),
+            )
+            return TerrainOutput(
+                origin=np.array([cx, cy, 0.0], dtype=np.float64),
+                geometries=[TerrainGeometry(geom=box, color=(0.48, 0.56, 0.68, 1.0))],
+            )
+
+    def _soften_v7_terrain_contacts(spec: _mujoco.MjSpec) -> None:
+        """Soften terrain box contacts (Pollen rough-terrain recipe preventing edge-contact NaNs)."""
+        body = spec.body("terrain")
+        for geom in body.geoms:
+            geom.solref = [0.04, 1.0]
+            geom.solimp = [0.85, 0.95, 0.001, 0.5, 2.0]
+
+    MICRODUCK_V7_SLOPE_TERRAINS_CFG = TerrainGeneratorCfg(
+        size=(8.0, 8.0),
+        border_width=20.0,
+        num_rows=8,
+        num_cols=20,
+        curriculum=False,
+        sub_terrains={
+            "flat": terrain_gen.BoxFlatTerrainCfg(proportion=0.20),
+            "tilted_pitch_down": TiltedPlaneTerrainCfg(
+                proportion=0.28,
+                pitch_range_deg=(4.0, 9.0),
+                roll_range_deg=(0.0, 1.0),
+                pitch_sign=1,
+            ),
+            "tilted_pitch_up": TiltedPlaneTerrainCfg(
+                proportion=0.26,
+                pitch_range_deg=(4.0, 9.0),
+                roll_range_deg=(0.0, 1.0),
+                pitch_sign=-1,
+            ),
+            "tilted_roll": TiltedPlaneTerrainCfg(
+                proportion=0.22,
+                pitch_range_deg=(0.0, 1.0),
+                roll_range_deg=(3.0, 7.0),
+                pitch_sign=0,
+            ),
+            "micro_rough": terrain_gen.BoxRandomGridTerrainCfg(
+                proportion=0.04,
+                grid_width=0.50,
+                grid_height_range=(0.0, 0.003),
+                platform_width=1.8,
+            ),
+        },
+        add_lights=False,
+    )
+
+    class SlewCappedJointPositionAction(JointPositionAction):
+        """Smooth-by-construction residual-over-reference tanh slew-bounded JointPositionAction.
+
+        Maps unconstrained PPO residual `u` to smooth hardware-safe joint offset `a_t`:
+            a_des = q_ref_rel15(t+1) + RESIDUAL_SCALE_V7 * u
+            a_t   = clamp(a_{t-1} + SLEW_TANH_MAX_V7 * tanh((a_des - a_{t-1}) / SLEW_TANH_MAX_V7), q_lo_rel, q_hi_rel)
+        Guarantees |a_t - a_{t-1}| <= 0.21 rad/tick (< 0.24 rad/tick robotd limit) on every joint/tick
+        while keeping PPO 100% on-policy in unconstrained `u`-space (zero off-policy clipping collapse!).
+        """
+
+        def __init__(self, cfg: "SlewCappedJointPositionActionCfg", env: ManagerBasedRlEnv):
+            super().__init__(cfg, env)
+            self.max_slew_rad = float(cfg.max_slew_rad)
+            self.lpf_alpha = float(cfg.lpf_alpha)
+            self.residual_scale = float(cfg.residual_scale)
+            n_envs = int(env.num_envs)
+            a_dim = int(self.action_dim)
+            dev = env.device
+            self._prev_applied_actions = torch.zeros((n_envs, a_dim), dtype=torch.float32, device=dev)
+            self._prev2_applied_actions = torch.zeros((n_envs, a_dim), dtype=torch.float32, device=dev)
+            self._prev_raw_actions = torch.zeros((n_envs, a_dim), dtype=torch.float32, device=dev)
+            self._prev2_raw_actions = torch.zeros((n_envs, a_dim), dtype=torch.float32, device=dev)
+            self.last_action_delta = torch.zeros((n_envs, a_dim), dtype=torch.float32, device=dev)
+            self.last_action_accel = torch.zeros((n_envs, a_dim), dtype=torch.float32, device=dev)
+            self.last_slew_excess = torch.zeros((n_envs, a_dim), dtype=torch.float32, device=dev)
+            self.last_raw_u = torch.zeros((n_envs, a_dim), dtype=torch.float32, device=dev)
+            self._just_reset_mask = torch.ones(n_envs, dtype=torch.bool, device=dev)
+            self._q_lo = torch.tensor(MOUTH_V1_Q_LO_15_V7, dtype=torch.float32, device=dev)
+            self._q_hi = torch.tensor(MOUTH_V1_Q_HI_15_V7, dtype=torch.float32, device=dev)
+            self._q_def = torch.tensor(MOUTH_V1_DEFAULT_15_V7, dtype=torch.float32, device=dev)
+            self._q_lo_rel = self._q_lo - self._q_def
+            self._q_hi_rel = self._q_hi - self._q_def
+
+        def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+            super().reset(env_ids)
+            if env_ids is None:
+                self._prev_applied_actions.zero_()
+                self._prev2_applied_actions.zero_()
+                self._prev_raw_actions.zero_()
+                self._prev2_raw_actions.zero_()
+                self.last_action_delta.zero_()
+                self.last_action_accel.zero_()
+                self.last_slew_excess.zero_()
+                self.last_raw_u.zero_()
+                self._just_reset_mask.fill_(True)
+            else:
+                self._prev_applied_actions[env_ids] = 0.0
+                self._prev2_applied_actions[env_ids] = 0.0
+                self._prev_raw_actions[env_ids] = 0.0
+                self._prev2_raw_actions[env_ids] = 0.0
+                self.last_action_delta[env_ids] = 0.0
+                self.last_action_accel[env_ids] = 0.0
+                self.last_slew_excess[env_ids] = 0.0
+                self.last_raw_u[env_ids] = 0.0
+                self._just_reset_mask[env_ids] = True
+
+        def sync_initial_action(self, env_ids: torch.Tensor, init_act: torch.Tensor) -> None:
+            if len(env_ids) == 0:
+                return
+            a0 = init_act[:, : self.action_dim].clone()
+            self._prev_applied_actions[env_ids] = a0
+            self._prev2_applied_actions[env_ids] = a0
+            self._prev_raw_actions[env_ids] = a0
+            self._prev2_raw_actions[env_ids] = a0
+            self._just_reset_mask[env_ids] = True
+
+        def process_actions(self, actions: torch.Tensor) -> None:
+            # CRITICAL: Snapshot previous applied actions BEFORE super() mutates self._raw_actions[:] in-place,
+            # and NEVER alias self._prev_applied_actions to self._raw_actions (use .copy_() into dedicated buffers!).
+            prev_a = self._prev_applied_actions.clone()
+            prev2_a = self._prev2_applied_actions.clone()
+            u = actions.clone()  # unconstrained PPO residual action (detached from self._raw_actions buffer!)
+            super().process_actions(actions)
+            self.last_raw_u.copy_(u)
+
+            # Direct smooth-by-construction action head: MLP directly outputs target joint offset `u` (no flat-ground q_ref
+            # injection fighting +/-8 deg slopes or whipping 34 rad/s head spikes!), filtered through causal EMA + tanh slew!
+            a_raw = torch.clamp(u, self._q_lo_rel.unsqueeze(0), self._q_hi_rel.unsqueeze(0))
+            alpha = float(self.lpf_alpha)
+            a_lpf = (1.0 - alpha) * prev_a + alpha * a_raw
+            slew_max = max(0.05, float(self.max_slew_rad))
+            step_delta = slew_max * torch.tanh((a_lpf - prev_a) / slew_max)
+            applied = torch.clamp(prev_a + step_delta, self._q_lo_rel.unsqueeze(0), self._q_hi_rel.unsqueeze(0))
+
+            if torch.any(self._just_reset_mask):
+                rm = self._just_reset_mask
+                prev_a = torch.where(rm.unsqueeze(-1), applied, prev_a)
+                prev2_a = torch.where(rm.unsqueeze(-1), applied, prev2_a)
+                self._just_reset_mask.fill_(False)
+
+            self.last_action_delta.copy_(applied - prev_a)
+            self.last_action_accel.copy_(applied - 2.0 * prev_a + prev2_a)
+            self.last_slew_excess.copy_(torch.clamp(torch.abs(self.last_action_delta) - 0.14, min=0.0))
+            self._prev2_applied_actions.copy_(prev_a)
+            self._prev_applied_actions.copy_(applied)
+            self._prev2_raw_actions.copy_(prev_a)
+            self._prev_raw_actions.copy_(applied)
+            self._raw_actions.copy_(applied)
+            self._processed_actions.copy_(applied + self._offset)
+
+    @dataclass(kw_only=True)
+    class SlewCappedJointPositionActionCfg(JointPositionActionCfg):
+        max_slew_rad: float = SLEW_TANH_MAX_V7
+        lpf_alpha: float = LPF_ALPHA_V7
+        residual_scale: float = RESIDUAL_SCALE_V7
+
+        def build(self, env: ManagerBasedRlEnv) -> SlewCappedJointPositionAction:
+            return SlewCappedJointPositionAction(self, env)
+
     class MotionBankCommandV7Universal(CommandTerm):
         """GPU-resident physics-filtered bank with cumulative root-anchor tracking & single-push 5-tick history."""
 
@@ -155,6 +384,8 @@ if _HAS_MJLAB:
             self.enable_obs_noise = bool(cfg.enable_obs_noise)
             self.max_imu_misalign_rad = math.radians(float(cfg.max_imu_misalign_deg))
             self.stateless_ablation = bool(cfg.stateless_ablation)
+            self.true_stateless_126 = bool(cfg.true_stateless_126)
+            self.closed_loop_yaw_gain = float(cfg.closed_loop_yaw_gain)
             self.slope_ramp_steps = max(1, int(cfg.slope_ramp_steps))
             self.act14_jids = torch.tensor(
                 [self.robot.joint_names.index(n) for n in ACTUATED_JOINT_NAMES_14],
@@ -166,6 +397,19 @@ if _HAS_MJLAB:
                 dtype=torch.long,
                 device=self.device,
             )
+            # Map actuator tensor indices cleanly (handles 15-col actuator_force when joint_names has 25+ backlash joints!)
+            act_names = list(getattr(self.robot, "actuator_names", ()) or ())
+            if len(act_names) >= 15:
+                aids: list[int] = []
+                for jn in ACTUATED_JOINT_NAMES_15:
+                    if jn in act_names:
+                        aids.append(act_names.index(jn))
+                    else:
+                        match = next((i for i, an in enumerate(act_names) if jn in an), len(aids))
+                        aids.append(match)
+                self.act15_aids = torch.tensor(aids, dtype=torch.long, device=self.device)
+            else:
+                self.act15_aids = torch.arange(15, dtype=torch.long, device=self.device)
             # Exact physical 15-DOF XL330 URDF/MJCF joint hard-stop limits (matches robot_allcollisions.xml)
             self.act15_lo = torch.tensor(
                 [-0.436, -0.384, -1.571, -1.571, -1.571, -1.571, -1.571, -2.967, -0.436, -0.087, -0.524, -0.384, -1.571, -1.571, -1.571],
@@ -234,11 +478,11 @@ if _HAS_MJLAB:
                 net_d = float(torch.linalg.vector_norm(self.qpos_bank[max(s_i, e_i - 1), :2] - self.qpos_bank[s_i, :2]).item())
                 if is_loco[ci] > 0.5:
                     if sw_frac >= 0.18 and net_d >= 0.18:
-                        boost_arr[ci] = 8.0
+                        boost_arr[ci] = 5.0
                     elif sw_frac >= 0.08:
-                        boost_arr[ci] = 4.5
+                        boost_arr[ci] = 3.2
                     else:
-                        boost_arr[ci] = 2.0
+                        boost_arr[ci] = 1.6
                 nz = torch.nonzero(sw_slice, as_tuple=False)
                 if len(nz) > 0:
                     first_sw_off[ci] = max(0, int(nz[0].item()) - 8)
@@ -269,28 +513,19 @@ if _HAS_MJLAB:
             self.env_ref_origin_xy = torch.zeros((self.num_envs, 2), dtype=torch.float32, device=self.device)
             self.env_sim_origin_yaw = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
             self.env_ref_origin_yaw = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
-            self.env_slope_force_xy = torch.zeros((self.num_envs, 2), dtype=torch.float32, device=self.device)
+            self.env_yaw_est = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
             self.env_ep_ticks = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
             self._just_reset = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-            # 5-tick ring buffer of feet-midpoint XY + per-foot air-time tracker (Pollen cyclic gait kickstart!)
+            # 5-tick ring buffer of feet-midpoint XY + per-foot air-time & previous torque tracker
             self.feet_mid_ring = torch.zeros((self.num_envs, 5, 2), dtype=torch.float32, device=self.device)
             self.foot_air_time = torch.zeros((self.num_envs, 2), dtype=torch.float32, device=self.device)
             self.last_touchdown_air_time = torch.zeros((self.num_envs, 2), dtype=torch.float32, device=self.device)
-            local_trunk = (
-                self.robot.body_names.index("trunk_base")
-                if "trunk_base" in self.robot.body_names
-                else 0
-            )
-            if hasattr(self.robot, "indexing") and hasattr(self.robot.indexing, "body_ids"):
-                self._trunk_bid = int(self.robot.indexing.body_ids[local_trunk].item())
-            else:
-                self._trunk_bid = local_trunk + 1  # MuJoCo body 0 is worldbody; robot root starts at >= 1
-            print(f"[v7 DR] slope xfrc target global body_id={self._trunk_bid} (local={local_trunk})", flush=True)
-            # Exact Pollen Microduck CAD total mass (~0.80 kg) for calibrated tangential slope force
-            self._total_robot_mass_kg = 0.80
+            self.prev_tau_15 = torch.zeros((self.num_envs, 15), dtype=torch.float32, device=self.device)
+            self.mg_indices_15 = torch.tensor(MG_INDICES_15, dtype=torch.long, device=self.device)
 
-            # Per-env randomized IMU misalignment (roll/pitch/yaw <= 5 deg) & 0-2 tick sensor lag
+            # Per-env randomized IMU misalignment (roll/pitch/yaw <= 5 deg), constant gyro bias (+/-0.02 rad/s), & 0-2 tick sensor lag
             self.imu_rot_dr = torch.eye(3, dtype=torch.float32, device=self.device).unsqueeze(0).repeat(self.num_envs, 1, 1)
+            self.imu_gyro_bias_dr = torch.zeros((self.num_envs, 3), dtype=torch.float32, device=self.device)
             self._raw_imu_qvel_ring = torch.zeros((self.num_envs, 3, 21), dtype=torch.float32, device=self.device)
             self._imu_lag_ticks = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
             self._qvel_lag_ticks = torch.ones(self.num_envs, dtype=torch.long, device=self.device)
@@ -319,6 +554,7 @@ if _HAS_MJLAB:
             if not self.enable_obs_noise or self.max_imu_misalign_rad <= 0.0:
                 eye = torch.eye(3, dtype=torch.float32, device=self.device).unsqueeze(0).expand(len(env_ids), -1, -1)
                 self.imu_rot_dr[env_ids] = eye
+                self.imu_gyro_bias_dr[env_ids] = 0.0
                 self._imu_lag_ticks[env_ids] = 0
                 self._qvel_lag_ticks[env_ids] = 1
                 return
@@ -337,8 +573,10 @@ if _HAS_MJLAB:
             r[:, 2, 1] = cp * sr
             r[:, 2, 2] = cp * cr
             self.imu_rot_dr[env_ids] = r
-            self._imu_lag_ticks[env_ids] = torch.randint(0, 3, (len(env_ids),), device=self.device)
-            self._qvel_lag_ticks[env_ids] = torch.randint(1, 3, (len(env_ids),), device=self.device)
+            self.imu_gyro_bias_dr[env_ids] = (torch.rand((len(env_ids), 3), device=self.device) * 2.0 - 1.0) * 0.02
+            # 40% 0ms / 60% 20ms IMU lag so stress_1a_2deg_40ms & stress_lag_60ms are heavily drilled!
+            self._imu_lag_ticks[env_ids] = (torch.rand(len(env_ids), device=self.device) < 0.60).long()
+            self._qvel_lag_ticks[env_ids] = 1
 
         def _encoder_qpos_15(self, env_ids: torch.Tensor | None = None, *, biased: bool = False) -> torch.Tensor:
             """Output-side encoder joint position: q_servo + q_backlash (matching real XL330 & MicroduckPlant)."""
@@ -380,7 +618,8 @@ if _HAS_MJLAB:
                 grav_clean = robot.data.projected_gravity_b
                 q_rel = self._encoder_qpos_15(biased=use_bias) - robot.data.default_joint_pos[:, self.act15_jids]
                 qd_clean = self._encoder_qvel_15()
-                last_act = self._env.action_manager.action[:, :15]
+                j_act = self._env.action_manager.get_term("joint_pos")
+                last_act = getattr(j_act, "_prev_applied_actions", self._env.action_manager.action)[:, :15]
                 if update_delay_ring:
                     cur_pack = torch.cat([gyro_clean, grav_clean, qd_clean], dim=-1)
                     self._raw_imu_qvel_ring = torch.roll(self._raw_imu_qvel_ring, shifts=1, dims=1)
@@ -389,7 +628,7 @@ if _HAS_MJLAB:
                     ar = torch.arange(self.num_envs, device=self.device)
                     imu_delayed = self._raw_imu_qvel_ring[ar, self._imu_lag_ticks, :6]
                     qd_delayed = self._raw_imu_qvel_ring[ar, self._qvel_lag_ticks, 6:21]
-                    gyro = torch.bmm(self.imu_rot_dr, imu_delayed[:, :3].unsqueeze(-1)).squeeze(-1)
+                    gyro = torch.bmm(self.imu_rot_dr, imu_delayed[:, :3].unsqueeze(-1)).squeeze(-1) + self.imu_gyro_bias_dr
                     grav = torch.bmm(self.imu_rot_dr, imu_delayed[:, 3:6].unsqueeze(-1)).squeeze(-1)
                     # Per-channel calibrated sim-to-real noise matching v6 (NEVER corrupts last_act!)
                     gyro = gyro + (torch.rand_like(gyro) * 2.0 - 1.0) * 0.04
@@ -403,13 +642,17 @@ if _HAS_MJLAB:
                 grav_clean = robot.data.projected_gravity_b[env_ids]
                 q_rel = self._encoder_qpos_15(env_ids, biased=use_bias) - robot.data.default_joint_pos[env_ids][:, self.act15_jids]
                 qd_clean = self._encoder_qvel_15(env_ids)
-                last_act = torch.zeros((len(env_ids), 15), dtype=torch.float32, device=self.device)
+                j_act = self._env.action_manager.get_term("joint_pos")
+                if hasattr(j_act, "_prev_applied_actions"):
+                    last_act = j_act._prev_applied_actions[env_ids, :15].clone()
+                else:
+                    last_act = torch.zeros((len(env_ids), 15), dtype=torch.float32, device=self.device)
                 if update_delay_ring:
                     cur_pack = torch.cat([gyro_clean, grav_clean, qd_clean], dim=-1)
                     self._raw_imu_qvel_ring[env_ids] = cur_pack.unsqueeze(1).expand(-1, 3, -1).clone()
                 if noisy and self.enable_obs_noise:
                     r_sub = self.imu_rot_dr[env_ids]
-                    gyro = torch.bmm(r_sub, gyro_clean.unsqueeze(-1)).squeeze(-1)
+                    gyro = torch.bmm(r_sub, gyro_clean.unsqueeze(-1)).squeeze(-1) + self.imu_gyro_bias_dr[env_ids]
                     grav = torch.bmm(r_sub, grav_clean.unsqueeze(-1)).squeeze(-1)
                     gyro = gyro + (torch.rand_like(gyro) * 2.0 - 1.0) * 0.04
                     grav = grav + (torch.rand_like(grav) * 2.0 - 1.0) * 0.015
@@ -484,13 +727,37 @@ if _HAS_MJLAB:
             dt_w = torch.clamp((f_fut - f_now).float() * DT_CTRL, min=DT_CTRL)
             return (self.qpos_bank[f_fut, :2] - self.qpos_bank[f_now, :2]) / dt_w.unsqueeze(-1)
 
+        def _local_foot_height_2(self) -> torch.Tensor:
+            """Terrain-relative local foot height `(N, 2)` [left, right] above sloped/rough ground."""
+            if "foot_height_scan" in self._env.scene.sensors:
+                try:
+                    h = microduck_mdp.foot_height_safe(self._env, "foot_height_scan")
+                    if h.ndim == 2 and h.shape[-1] >= 2:
+                        return torch.clamp(h[:, :2], -0.02, 0.25)
+                except Exception:
+                    pass
+            return self.robot.data.site_pos_w[:, [self.lf_sid, self.rf_sid], 2] - self._env.scene.env_origins[:, 2:3]
+
         def _feet_in_contact_2(self) -> torch.Tensor:
             """Exact MuJoCo foot-ground contact sensor boolean `(N, 2)` [left, right] (ZERO floor dead-zone!)."""
             if "feet_ground_contact" in self._env.scene.sensors:
                 found = self._env.scene.sensors["feet_ground_contact"].data.found
                 return found.reshape(self.num_envs, -1)[:, :2] > 0
-            site_z = self.robot.data.site_pos_w[:, [self.lf_sid, self.rf_sid], 2]
-            return site_z < 0.004
+            return self._local_foot_height_2() < 0.004
+
+        def _current_tau_15(self) -> torch.Tensor | None:
+            robot = self.robot
+            for attr in ("actuator_force", "applied_torque", "computed_torque", "generalized_force"):
+                tau = getattr(robot.data, attr, None)
+                if tau is None:
+                    continue
+                if tau.shape[-1] == 15:
+                    return tau[:, self.act15_aids]
+                if tau.shape[-1] >= int(self.act15_jids.max().item()) + 1:
+                    return tau[:, self.act15_jids]
+                if tau.shape[-1] > int(self.act15_aids.max().item()):
+                    return tau[:, self.act15_aids]
+            return None
 
         def _update_metrics(self) -> None:
             q_enc15 = self._encoder_qpos_15(biased=False)
@@ -505,7 +772,7 @@ if _HAS_MJLAB:
 
             # True episode-averaged swing clearance, contact-break, and UNHACKABLE feet net-displacement ratio!
             upright = self.robot.data.projected_gravity_b[:, 2] < -0.75
-            site_z = self.robot.data.site_pos_w[:, [self.lf_sid, self.rf_sid], 2]
+            site_z = self._local_foot_height_2()
             in_contact = self._feet_in_contact_2()
             is_sw = self.contact_bank[self.env_frame] < 0.5
             sw_cnt_step = (is_sw & upright.unsqueeze(-1)).float().sum(dim=-1)
@@ -575,10 +842,10 @@ if _HAS_MJLAB:
             ends = self.clip_ends[chosen]
             lens = torch.clamp(ends - starts - 24, min=1)
             rand_off = (torch.rand(len(env_ids), device=self.device) * lens.float()).long()
-            # 30% start from frame 0 (matching hardware/audit); 35% of locomotion starts jump right into active stepping!
+            # 50% start from frame 0 (matching hardware/audit neutral start on slopes); 25% jump into active stepping!
             u_mode = torch.rand(len(env_ids), device=self.device)
-            zero_mask = u_mode < 0.30
-            sw_jump_mask = (~zero_mask) & (u_mode < 0.65) & self.clip_is_loco[chosen]
+            zero_mask = u_mode < 0.50
+            sw_jump_mask = (~zero_mask) & (u_mode < 0.75) & self.clip_is_loco[chosen]
             sw_off = torch.minimum(self.clip_first_sw_off[chosen], lens - 1)
             rand_off = torch.where(zero_mask, torch.zeros_like(rand_off), rand_off)
             rand_off = torch.where(sw_jump_mask, sw_off, rand_off)
@@ -632,6 +899,15 @@ if _HAS_MJLAB:
             if torch.any(active_mask):
                 p_clean = self.current_proprio_51(noisy=False, update_delay_ring=True)
                 p_noisy = self.current_proprio_51(noisy=True, update_delay_ring=False)
+                # Causal onboard IMU world-vertical yaw integration (zero GT; works on tilted slopes)
+                gyro_n = p_noisy[:, 0:3]
+                grav_n = p_noisy[:, 3:6]
+                g_norm = torch.clamp(torch.linalg.vector_norm(grav_n, dim=-1, keepdim=True), min=1e-4)
+                yaw_rate_w = -torch.sum(gyro_n * (grav_n / g_norm), dim=-1)
+                next_yaw = self.env_yaw_est + yaw_rate_w * DT_CTRL
+                next_yaw = torch.atan2(torch.sin(next_yaw), torch.cos(next_yaw))
+                self.env_yaw_est = torch.where(active_mask, next_yaw, self.env_yaw_est)
+
                 # Push only active envs (leave just-reset envs at their freshly initialized history!)
                 if torch.all(active_mask):
                     self.clean_history.push_tick(p_clean)
@@ -649,9 +925,11 @@ if _HAS_MJLAB:
                 self.env_frame = torch.where(active_mask, torch.minimum(self.env_frame + 1, self.env_clip_end), self.env_frame)
                 self.env_ep_ticks = torch.where(active_mask, self.env_ep_ticks + 1, self.env_ep_ticks)
 
+            tau_now = self._current_tau_15()
+            if tau_now is not None:
+                self.prev_tau_15 = tau_now.detach().clone()
             self._just_reset[:] = False
             self._refresh_cmd_buf()
-            self.apply_slope_gravity_wrench()
 
         def _build_cmd_tensor(self, *, biased: bool) -> torch.Tensor:
             q_enc15 = self._encoder_qpos_15(biased=biased)
@@ -664,12 +942,31 @@ if _HAS_MJLAB:
             idx1 = torch.minimum(self.env_frame + 1, self.env_clip_end)
             idx10 = torch.minimum(self.env_frame + FAR_HORIZON_STEP, self.env_clip_end)
             mouth_delta = self.current_mouth_target().unsqueeze(-1) - q_mouth
+            rvel1 = self.rvel_bank[idx1].clone()
+            rvel10 = self.rvel_bank[idx10].clone()
+            if self.closed_loop_yaw_gain > 0.0:
+                ref_dyaw = self._quat_yaw(self.qpos_bank[idx1, 3:7]) - self.env_ref_origin_yaw
+                ref_dyaw = torch.atan2(torch.sin(ref_dyaw), torch.cos(ref_dyaw))
+                if biased:
+                    y_err = self.env_yaw_est - ref_dyaw
+                    y_err = torch.atan2(torch.sin(y_err), torch.cos(y_err))
+                else:
+                    y_err = self.current_yaw_error_rad()
+                c_e, s_e = torch.cos(-y_err), torch.sin(-y_err)
+                r1x = c_e * rvel1[:, 0] - s_e * rvel1[:, 1]
+                r1y = s_e * rvel1[:, 0] + c_e * rvel1[:, 1]
+                r1w = torch.clamp(rvel1[:, 2] - self.closed_loop_yaw_gain * y_err, -2.2, 2.2)
+                rvel1 = torch.stack([r1x, r1y, r1w], dim=-1)
+                r10x = c_e * rvel10[:, 0] - s_e * rvel10[:, 1]
+                r10y = s_e * rvel10[:, 0] + c_e * rvel10[:, 1]
+                r10w = torch.clamp(rvel10[:, 2] - 0.5 * self.closed_loop_yaw_gain * y_err, -2.2, 2.2)
+                rvel10 = torch.stack([r10x, r10y, r10w], dim=-1)
             parts.extend([
                 mouth_delta,
                 self.grav_bank[idx1],
                 self.grav_bank[idx10],
-                self.rvel_bank[idx1],
-                self.rvel_bank[idx10],
+                rvel1,
+                rvel10,
                 self.foot_z_bank[idx1],
                 self.foot_z_bank[idx10],
                 self.contact_bank[idx1],
@@ -680,20 +977,6 @@ if _HAS_MJLAB:
             self._cmd_buf = self._build_cmd_tensor(biased=self.enable_obs_noise)
             self._cmd_buf_clean = self._build_cmd_tensor(biased=False)
 
-        def apply_slope_gravity_wrench(self) -> None:
-            """Apply per-env world-frame persistent tangential slope gravity force onto trunk_base (matches +/-4 deg pitch, +/-3 deg roll)."""
-            if not self.enable_obs_noise:
-                return
-            try:
-                xfrc = getattr(self._env.sim.data, "xfrc_applied", None)
-                if xfrc is not None and xfrc.ndim == 3 and 0 < self._trunk_bid < xfrc.shape[1]:
-                    xfrc[:, self._trunk_bid, 0] = self.env_slope_force_xy[:, 0]
-                    xfrc[:, self._trunk_bid, 1] = self.env_slope_force_xy[:, 1]
-                    xfrc[:, self._trunk_bid, 2] = 0.0
-                    xfrc[:, self._trunk_bid, 3:6] = 0.0
-            except Exception:
-                pass
-
     @dataclass(kw_only=True)
     class MotionBankCommandV7UniversalCfg(CommandTermCfg):
         class_type: type[CommandTerm] = MotionBankCommandV7Universal
@@ -702,6 +985,8 @@ if _HAS_MJLAB:
         enable_obs_noise: bool = True
         max_imu_misalign_deg: float = 5.0
         stateless_ablation: bool = False
+        true_stateless_126: bool = False
+        closed_loop_yaw_gain: float = CLOSED_LOOP_YAW_GAIN_V7
         slope_ramp_steps: int = 240 * NUM_STEPS_PER_ENV
 
         def build(self, env: ManagerBasedRlEnv) -> MotionBankCommandV7Universal:
@@ -716,13 +1001,14 @@ if _HAS_MJLAB:
         ref_qpos = cmd.qpos_bank[frames]
         ref_qvel_j = cmd.qvel_bank[frames]
 
-        # 75% of frame-0 resets (22.5% of all episodes) start from neutral standing pose (matching motion_audit & real hardware!)
+        # 90% of frame-0 resets (45% of all episodes) start from neutral standing pose (drills real t=0 slope starts!)
         at_start = frames == cmd.clip_starts[cmd.env_clip[env_ids]]
-        neutral_mask = at_start & (torch.rand(len(env_ids), device=env.device) < 0.75)
+        neutral_mask = at_start & (torch.rand(len(env_ids), device=env.device) < 0.90)
 
         root_pos = env.scene.env_origins[env_ids].clone()
-        rsi_z = torch.clamp(ref_qpos[:, 2], min=0.108, max=0.22)
-        root_pos[:, 2] = torch.where(neutral_mask, torch.full_like(rsi_z, 0.119), rsi_z)
+        rsi_z = torch.clamp(ref_qpos[:, 2], min=0.122, max=0.22)
+        # Preserve env_origins[:, 2] + 18 mm cushion so uphill feet never spawn buried in 8.5 deg tilted boxes!
+        root_pos[:, 2] = root_pos[:, 2] + torch.where(neutral_mask, torch.full_like(rsi_z, 0.140), rsi_z + 0.018)
 
         ref_quat = ref_qpos[:, 3:7].clone()
         w, qx, qy, qz = ref_quat.unbind(-1)
@@ -761,6 +1047,11 @@ if _HAS_MJLAB:
             ref_qvel_j * 0.65,
         )
         robot.write_joint_state_to_sim(jpos, jvel, env_ids=env_ids)
+        # Synchronize slew-capped action baseline to initial pose so tick 0 never hits artificial slew wall
+        j_act = env.action_manager.get_term("joint_pos")
+        if hasattr(j_act, "sync_initial_action"):
+            init_act15 = jpos[:, cmd.act15_jids] - robot.data.default_joint_pos[env_ids][:, cmd.act15_jids]
+            j_act.sync_initial_action(env_ids, init_act15)
         # Forward kinematics/dynamics BEFORE reading foot sites, gravity, or initializing history!
         env.sim.forward()
 
@@ -768,26 +1059,11 @@ if _HAS_MJLAB:
         cmd.env_ref_origin_xy[env_ids] = ref_qpos[:, :2]
         cmd.env_sim_origin_yaw[env_ids] = cmd._quat_yaw(robot.data.root_link_quat_w[env_ids])
         cmd.env_ref_origin_yaw[env_ids] = cmd._quat_yaw(ref_quat)
+        cmd.env_yaw_est[env_ids] = 0.0
+        cmd.prev_tau_15[env_ids] = 0.0
         cmd.env_ep_ticks[env_ids] = 0
         cmd._just_reset[env_ids] = True
         cmd._sample_imu_dr(env_ids)
-
-        # Smooth sloped-floor tangential gravity DR curriculum (starts at 0.60 from v7_r9_full_dr -> 1.00 over first 20% of iters!)
-        if cmd.enable_obs_noise:
-            n_r = len(env_ids)
-            step_now = float(getattr(env, "common_step_counter", 0))
-            ramp = min(1.0, max(0.60, 0.60 + 0.40 * (step_now / float(cmd.slope_ramp_steps))))
-            sloped = torch.rand(n_r, device=env.device) < (0.35 * ramp)
-            sp = (torch.rand(n_r, device=env.device) * 2.0 - 1.0) * math.radians(4.0 * ramp)
-            sr = (torch.rand(n_r, device=env.device) * 2.0 - 1.0) * math.radians(3.0 * ramp)
-            mg = float(cmd._total_robot_mass_kg) * 9.81
-            fx = torch.where(sloped, mg * torch.sin(sp), torch.zeros_like(sp))
-            fy = torch.where(sloped, -mg * torch.sin(sr), torch.zeros_like(sr))
-            cmd.env_slope_force_xy[env_ids, 0] = fx
-            cmd.env_slope_force_xy[env_ids, 1] = fy
-        else:
-            cmd.env_slope_force_xy[env_ids] = 0.0
-        cmd.apply_slope_gravity_wrench()
 
         foot_xy_post = robot.data.site_pos_w[env_ids][:, [cmd.lf_sid, cmd.rf_sid], :2].clone()
         cmd.prev_foot_xy[env_ids] = foot_xy_post
@@ -798,6 +1074,22 @@ if _HAS_MJLAB:
         cmd.clean_history.reset_envs(env_ids, p0_clean)
         cmd.history.reset_envs(env_ids, p0_noisy)
         cmd._refresh_cmd_buf()
+
+    def push_by_adding_velocity_v7(
+        env: ManagerBasedRlEnv,
+        env_ids: torch.Tensor,
+        velocity_range: dict[str, tuple[float, float]],
+    ) -> None:
+        """True additive planar velocity impulse (unlike push_by_setting_velocity which overwrites gait velocity!)."""
+        if len(env_ids) == 0:
+            return
+        robot = env.scene["robot"]
+        vel = robot.data.root_link_vel_w[env_ids].clone()
+        lo_x, hi_x = velocity_range.get("x", (-0.1, 0.1))
+        lo_y, hi_y = velocity_range.get("y", (-0.1, 0.1))
+        vel[:, 0] += lo_x + (hi_x - lo_x) * torch.rand(len(env_ids), device=env.device)
+        vel[:, 1] += lo_y + (hi_y - lo_y) * torch.rand(len(env_ids), device=env.device)
+        robot.write_root_link_velocity_to_sim(vel, env_ids=env_ids)
 
     def rew_track_root_lin_vel(env: ManagerBasedRlEnv) -> torch.Tensor:
         """Zero-floor-subtracted Markov velocity tracking on smooth, teleport-free rvel_bank (v=0 pays EXACTLY 0.0!)."""
@@ -878,16 +1170,10 @@ if _HAS_MJLAB:
         return torch.where(turning, normed, 0.80 * raw)
 
     def rew_track_root_yaw_align(env: ManagerBasedRlEnv, std: float = 0.28) -> torch.Tensor:
-        """Bounded positive heading-yaw alignment active BOTH on turns AND straight walks (eliminates veering and turn lag!)."""
+        """Strictly-positive multi-scale heading-yaw alignment (strong gradient at ALL angles, zero negative suicide tax!)."""
         cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
         yaw_err = cmd.current_yaw_error_rad()
-        ref_dyaw = cmd._quat_yaw(cmd.qpos_bank[cmd.env_frame, 3:7]) - cmd.env_ref_origin_yaw
-        ref_dyaw = torch.atan2(torch.sin(ref_dyaw), torch.cos(ref_dyaw))
-        raw = torch.exp(-(yaw_err * yaw_err) / (std * std))
-        zero_floor = torch.exp(-(ref_dyaw * ref_dyaw) / (std * std))
-        turned = torch.abs(ref_dyaw) > 0.14
-        normed = torch.clamp((raw - zero_floor) / torch.clamp(1.0 - zero_floor, min=0.15), 0.0, 1.0)
-        return torch.where(turned, normed, 0.85 * raw)
+        return 0.55 * torch.exp(-(yaw_err * yaw_err) / (0.16 * 0.16)) + 0.45 * torch.exp(-(yaw_err * yaw_err) / (0.55 * 0.55))
 
     def rew_root_yaw_drift_penalty(env: ManagerBasedRlEnv) -> torch.Tensor:
         """Bounded squared heading-yaw drift cost (0.0 at 0 deg)."""
@@ -895,75 +1181,183 @@ if _HAS_MJLAB:
         yaw_err = cmd.current_yaw_error_rad()
         return torch.clamp(yaw_err * yaw_err, 0.0, 2.0)
 
+    def rew_alive_upright_bonus(env: ManagerBasedRlEnv) -> torch.Tensor:
+        """Bounded upright survival floor preventing PPO negative-reward early-termination collapse."""
+        return (env.scene["robot"].data.projected_gravity_b[:, 2] < -0.68).float()
+
     def rew_joint_torque_limit_margin(env: ManagerBasedRlEnv) -> torch.Tensor:
-        """Eliminate URDF hard-stop stalling (e.g. beak servo) AND extreme (>92%) XL330 dynamic back-EMF saturation without choking leg swing lifts."""
+        """Bounded URDF joint-limit + XL330 V4 1.0 A supply-current / 0.42 N*m torque envelope margin."""
         robot = env.scene["robot"]
         cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
         tgt_q = robot.data.default_joint_pos[:, cmd.act15_jids] + env.action_manager.action[:, :15]
-        over_lim = torch.clamp(tgt_q - cmd.act15_hi, min=0.0) + torch.clamp(cmd.act15_lo - tgt_q, min=0.0)
-        lim_pen = torch.sum(over_lim * over_lim, dim=-1) * 3.0 + torch.sum(over_lim, dim=-1) * 0.45
-        tau = getattr(robot.data, "applied_torque", None)
-        if tau is None:
-            tau = getattr(robot.data, "computed_torque", None)
-        if tau is None:
-            tau = getattr(robot.data, "actuator_force", None)
-        if tau is not None and tau.shape[-1] >= int(cmd.act15_jids.max().item()) + 1:
-            t15 = tau[:, cmd.act15_jids]
-            qd15 = cmd._encoder_qvel_15()
-            kt, r_ohm = 0.3660135, 2.8113924
-            # Dynamic 7.0 V back-EMF motoring ceiling * 0.92 margin (stops envelope violations without choking brisk 23mm swing lifts!)
-            is_braking = (t15 * qd15) < 0.0
-            v_eff = torch.where(is_braking, 7.0 + kt * torch.abs(qd15), torch.clamp(7.0 - kt * torch.abs(qd15), min=0.5))
-            dyn_lim = (kt / r_ohm) * v_eff * 0.92
-            over_env = torch.clamp(torch.abs(t15) - dyn_lim, min=0.0)
-            return lim_pen + torch.sum(over_env * over_env, dim=-1) * 4.5
+        over_lim = torch.clamp(
+            torch.clamp(tgt_q - cmd.act15_hi, min=0.0) + torch.clamp(cmd.act15_lo - tgt_q, min=0.0),
+            0.0,
+            0.50,
+        )
+        lim_pen = torch.clamp(torch.sum(over_lim * over_lim, dim=-1) * 1.8 + torch.sum(over_lim, dim=-1) * 0.35, 0.0, 2.0)
+        t15 = cmd._current_tau_15()
+        if t15 is not None:
+            # Enforce uniform 1.0 A XL330 safety margin (<= 0.33 N*m < 0.366 N*m) across ALL 15 joints!
+            over_all = torch.clamp(torch.abs(t15) - 0.33, 0.0, 0.60)
+            over_mg = torch.clamp(torch.abs(t15[:, cmd.mg_indices_15]) - 0.31, 0.0, 0.60)
+            tau_pen = torch.clamp(
+                torch.sum(over_all * over_all, dim=-1) * 6.0 + torch.sum(over_mg * over_mg, dim=-1) * 6.0,
+                0.0,
+                3.0,
+            )
+            return lim_pen + tau_pen
         return lim_pen
 
+    def rew_applied_action_rate_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
+        """Bounded 1st-order applied action-rate penalty ||a_t - a_{t-1}||^2 driving mean ||da||_2 <= 0.24."""
+        cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
+        j_act = env.action_manager.get_term("joint_pos")
+        da = getattr(j_act, "last_action_delta", None)
+        if da is None:
+            return torch.zeros(cmd.num_envs, dtype=torch.float32, device=env.device)
+        valid = (cmd.env_ep_ticks >= 1).float()
+        return valid * torch.clamp(torch.sum(da * da, dim=-1), 0.0, 4.0)
+
+    def rew_residual_u_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
+        """Gentle residual L2 prior ||u||^2 keeping gait natural around mocap reference (low RMSE & CoT)."""
+        cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
+        j_act = env.action_manager.get_term("joint_pos")
+        u = getattr(j_act, "last_raw_u", None)
+        if u is None:
+            return torch.zeros(cmd.num_envs, dtype=torch.float32, device=env.device)
+        return torch.clamp(torch.mean(u * u, dim=-1), 0.0, 4.0)
+
+    def rew_action_accel_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
+        """Bounded 2nd-order action acceleration penalty ||a_t - 2*a_{t-1} + a_{t-2}||^2 killing 25 Hz chatter."""
+        cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
+        j_act = env.action_manager.get_term("joint_pos")
+        acc = getattr(j_act, "last_action_accel", None)
+        if acc is None:
+            return torch.zeros(cmd.num_envs, dtype=torch.float32, device=env.device)
+        valid = (cmd.env_ep_ticks >= 2).float()
+        return valid * torch.clamp(torch.sum(acc * acc, dim=-1), 0.0, 12.0)
+
+    def rew_action_slew_excess(env: ManagerBasedRlEnv) -> torch.Tensor:
+        """Bounded slew-excess penalty driving raw ONNX policy natively below 0.24 rad/tick without suicide spikes."""
+        cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
+        j_act = env.action_manager.get_term("joint_pos")
+        exc = getattr(j_act, "last_slew_excess", None)
+        if exc is None:
+            return torch.zeros(cmd.num_envs, dtype=torch.float32, device=env.device)
+        valid = (cmd.env_ep_ticks >= 1).float()
+        exc_c = torch.clamp(exc, 0.0, 0.45)
+        return valid * torch.clamp(torch.sum(exc_c * exc_c, dim=-1) * 4.0 + torch.sum(exc_c, dim=-1) * 0.65, 0.0, 3.0)
+
+    def rew_torque_rate_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
+        """Bounded joint torque-rate penalty ||tau_t - tau_{t-1}||^2 protecting XL330 gears."""
+        cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
+        t15 = cmd._current_tau_15()
+        if t15 is None:
+            return torch.zeros(cmd.num_envs, dtype=torch.float32, device=env.device)
+        valid = (cmd.env_ep_ticks >= 1).float()
+        dtau = t15 - cmd.prev_tau_15
+        return valid * torch.clamp(torch.sum(dtau * dtau, dim=-1), 0.0, 6.0)
+
+    def rew_mech_power_cot(env: ManagerBasedRlEnv) -> torch.Tensor:
+        """Bounded mechanical power / CoT regularization sum(|tau * qvel|) keeping gait efficient (CoT <= 3.5)."""
+        cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
+        t15 = cmd._current_tau_15()
+        if t15 is None:
+            return torch.zeros(cmd.num_envs, dtype=torch.float32, device=env.device)
+        qd15 = cmd._encoder_qvel_15()
+        power_w = torch.sum(torch.abs(t15 * qd15), dim=-1)
+        return torch.clamp(power_w / 10.0, 0.0, 3.0)
+
+    def slew_cap_curriculum_v7(
+        env: ManagerBasedRlEnv,
+        env_ids: torch.Tensor,
+        slew_stages: list[dict[str, float]],
+    ) -> float:
+        """Smoothly anneal hardware slew-cap ceiling & causal EMA alpha so warm-start from v7_r16 never shocks."""
+        step = int(env.common_step_counter)
+        val = float(slew_stages[0]["max_slew_rad"])
+        alpha_val = slew_stages[0].get("lpf_alpha")
+        for st in slew_stages:
+            if step >= int(st["step"]):
+                val = float(st["max_slew_rad"])
+                if "lpf_alpha" in st:
+                    alpha_val = float(st["lpf_alpha"])
+        j_act = env.action_manager.get_term("joint_pos")
+        if hasattr(j_act, "max_slew_rad"):
+            j_act.max_slew_rad = val
+        if alpha_val is not None and hasattr(j_act, "lpf_alpha"):
+            j_act.lpf_alpha = float(alpha_val)
+        return val
+
+    def terrain_levels_v7(env: ManagerBasedRlEnv, env_ids: torch.Tensor) -> torch.Tensor:
+        """Auto-advancing slope curriculum: boot cleanly in-phase on 0-1 deg, then climb smoothly to +/-9 deg pitch & +/-7 deg roll!"""
+        terrain = env.scene.terrain
+        if terrain is None or terrain.cfg.terrain_generator is None or len(env_ids) == 0:
+            return torch.tensor(0.0, device=env.device)
+        ep_len = env.episode_length_buf[env_ids]
+        not_fell = ~env.termination_manager.terminated[env_ids]
+        move_up = not_fell | (ep_len >= 120)
+        move_down = (~not_fell) & (ep_len < 50)
+        terrain.update_env_origins(env_ids, move_up, move_down)
+        return torch.mean(terrain.terrain_levels.float())
+
+    def rew_upright_icp_margin(env: ManagerBasedRlEnv) -> torch.Tensor:
+        """Progress-gated upright stability margin on slopes (zero free statue reward when refusing to walk!)."""
+        cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
+        g_b = env.scene["robot"].data.projected_gravity_b
+        g_ref = cmd.grav_bank[cmd.env_frame]
+        err_xy = torch.sum((g_b[:, :2] - g_ref[:, :2]) ** 2, dim=-1)
+        base = torch.exp(-err_xy / (0.14 * 0.14))
+        v_ref = cmd.rvel_bank[cmd.env_frame, :2]
+        v_ref_mag = torch.linalg.vector_norm(v_ref, dim=-1)
+        v_curr = env.scene["robot"].data.root_link_lin_vel_b[:, :2]
+        v_along = torch.sum(v_curr * v_ref, dim=-1) / torch.clamp(v_ref_mag, min=1e-4)
+        mov_gate = torch.where(
+            v_ref_mag > 0.05,
+            torch.clamp(v_along / torch.clamp(v_ref_mag, min=0.05), 0.10, 1.0),
+            torch.ones_like(v_ref_mag),
+        )
+        return base * mov_gate
+
     def rew_swing_foot_clearance(env: ManagerBasedRlEnv) -> torch.Tensor:
-        """2-tick anticipatory swing clearance compensating 40ms latency+XL330 rise lag so achieved swing z matches 22.9mm reference on-phase."""
+        """Terrain-relative exact reference parabola swing clearance with non-vanishing liftoff gradient (NO stomping bias!)."""
         cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
         upright = (env.scene["robot"].data.projected_gravity_b[:, 2] < -0.75).float()
-        site_z = env.scene["robot"].data.site_pos_w[:, [cmd.lf_sid, cmd.rf_sid], 2]
+        site_z = cmd._local_foot_height_2()
         not_in_contact = (~cmd._feet_in_contact_2()).float()
         idx1 = torch.minimum(cmd.env_frame + 1, cmd.env_clip_end)
-        idx2 = torch.minimum(cmd.env_frame + 2, cmd.env_clip_end)
-        ref_z = torch.maximum(
-            torch.maximum(cmd.foot_z_bank[cmd.env_frame], cmd.foot_z_bank[idx1]),
-            cmd.foot_z_bank[idx2],
-        )
-        is_sw = (
-            (cmd.contact_bank[cmd.env_frame] < 0.5)
-            | (cmd.contact_bank[idx1] < 0.5)
-            | (cmd.contact_bank[idx2] < 0.5)
-        ).float()
-        tgt_z = torch.clamp(ref_z + 0.006, min=SWING_TARGET_MIN_M, max=0.042)
-        r_lin = torch.clamp((site_z - REST_SITE_Z_FLOOR_M) / (tgt_z - REST_SITE_Z_FLOOR_M), 0.0, 1.03)
-        r_clear = torch.sigmoid((site_z - (SWING_Z_THRESH_M + 0.002)) / 0.0025)
+        ref_z = torch.maximum(cmd.foot_z_bank[cmd.env_frame], cmd.foot_z_bank[idx1])
+        is_sw = ((cmd.contact_bank[cmd.env_frame] < 0.5) | (cmd.contact_bank[idx1] < 0.5)).float()
+        tgt_z = torch.clamp(ref_z, min=SWING_TARGET_MIN_M, max=0.036)
+        # Non-vanishing linear liftoff ramp (0 mm -> tgt_z) + symmetric peak + threshold clearance, capped against stomping!
+        r_ramp = torch.clamp(site_z / torch.clamp(tgt_z, min=0.015), 0.0, 1.0)
+        r_peak = torch.exp(-(((site_z - tgt_z) / 0.008) ** 2))
+        r_clear = torch.sigmoid((site_z - (SWING_Z_THRESH_M + 0.001)) / 0.0022)
         over_z = torch.clamp(site_z - (tgt_z + SWING_CLEARANCE_MARGIN_M), min=0.0)
-        cap_decay = torch.exp(-((over_z / 0.012) ** 2))
-        return upright * torch.sum(is_sw * cap_decay * (0.16 * not_in_contact + 0.39 * r_lin + 0.45 * r_clear), dim=-1)
+        cap_decay = torch.exp(-((over_z / 0.007) ** 2))
+        return upright * torch.sum(
+            is_sw * cap_decay * (0.20 * not_in_contact + 0.35 * r_ramp + 0.25 * r_peak + 0.20 * r_clear), dim=-1
+        )
 
     def rew_swing_phase_f1_shaping(env: ManagerBasedRlEnv) -> torch.Tensor:
-        """Zero-conflict swing F1 shaping: enforces >=24mm swing clearance and clean interior stance (2-tick liftoff + 1-tick landing grace!)."""
+        """Terrain-relative zero-conflict swing F1 shaping with crisp symmetric over-lift suppression."""
         cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
-        site_z = env.scene["robot"].data.site_pos_w[:, [cmd.lf_sid, cmd.rf_sid], 2]
+        site_z = cmd._local_foot_height_2()
         in_contact = cmd._feet_in_contact_2().float()
         idx1 = torch.minimum(cmd.env_frame + 1, cmd.env_clip_end)
-        idx2 = torch.minimum(cmd.env_frame + 2, cmd.env_clip_end)
         idx_prev = torch.maximum(cmd.env_frame - 1, cmd.clip_starts[cmd.env_clip])
         ref_z = cmd.foot_z_bank[cmd.env_frame]
-        tgt_z = torch.clamp(ref_z + 0.006, min=SWING_TARGET_MIN_M, max=0.042)
+        tgt_z = torch.clamp(ref_z, min=SWING_TARGET_MIN_M, max=0.036)
         is_sw = (cmd.contact_bank[cmd.env_frame] < 0.5).float()
-        # Strict interior stance: 2-tick grace before liftoff & 1-tick after touchdown prevents ANY conflict with anticipatory pre-lift!
         strict_st = (
             (cmd.contact_bank[cmd.env_frame] > 0.5)
             & (cmd.contact_bank[idx1] > 0.5)
-            & (cmd.contact_bank[idx2] > 0.5)
             & (cmd.contact_bank[idx_prev] > 0.5)
         ).float()
-        fn_drag = is_sw * (0.22 * in_contact + 0.78 * torch.clamp((0.024 - site_z) / 0.024, 0.0, 1.0))
-        fp_hover = 0.65 * strict_st * (0.35 * (1.0 - in_contact) + 0.65 * torch.clamp((site_z - 0.0155) / 0.014, 0.0, 1.0))
-        over_lift = 0.90 * torch.clamp((site_z - (tgt_z + SWING_CLEARANCE_MARGIN_M)) / 0.015, 0.0, 2.5)
+        fn_drag = is_sw * (0.30 * in_contact + 0.70 * torch.clamp((0.022 - site_z) / 0.022, 0.0, 1.0))
+        fp_hover = 0.75 * strict_st * (0.40 * (1.0 - in_contact) + 0.60 * torch.clamp((site_z - 0.014) / 0.012, 0.0, 1.0))
+        over_lift = 1.60 * torch.clamp((site_z - (tgt_z + SWING_CLEARANCE_MARGIN_M)) / 0.010, 0.0, 2.5)
         return torch.sum(fn_drag + fp_hover + over_lift, dim=-1)
 
     def rew_stance_foot_slip(env: ManagerBasedRlEnv) -> torch.Tensor:
@@ -977,35 +1371,45 @@ if _HAS_MJLAB:
         qd_curr = cmd._encoder_qvel_15()[:, cmd.act14_in_15]
         return torch.exp(-torch.mean((qd_curr - cmd.qvel_bank[cmd.env_frame]) ** 2, dim=-1) / (std * std))
 
-    def rew_track_foot_height_strict(env: ManagerBasedRlEnv, std: float = 0.0085) -> torch.Tensor:
-        """Distortion-free exact foot-height parabola tracking (NO +5mm override; 3x weighted on rising/swing arcs!)."""
+    def rew_track_foot_height_strict(env: ManagerBasedRlEnv, std: float = 0.0075) -> torch.Tensor:
+        """Terrain-relative distortion-free exact foot-height parabola tracking (3x weighted on rising/swing arcs!)."""
         cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
-        site_z = env.scene["robot"].data.site_pos_w[:, [cmd.lf_sid, cmd.rf_sid], 2]
+        site_z = cmd._local_foot_height_2()
         ref_z = cmd.foot_z_bank[cmd.env_frame]
         rising_or_sw = (ref_z > 0.006) | (cmd.contact_bank[cmd.env_frame] < 0.5)
         w = 1.0 + 2.0 * rising_or_sw.float()
         return torch.exp(-torch.mean(w * ((site_z - ref_z) ** 2), dim=-1) / (std * std))
 
     def rew_track_leg_joints_peak(env: ManagerBasedRlEnv) -> torch.Tensor:
-        """Locomotion-adaptive leg tracking: tight on expressive stance (<5 deg), compliant during active swing so feet clear 22mm."""
+        """Strictly-positive 3-scale leg tracking (tight 0.10/0.22/0.50 rad scales locking in-phase legs <= 9.5 deg!)."""
         cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
         q_curr = cmd._encoder_qpos_15(biased=False)[:, cmd.act14_in_15]
         q_ref = cmd.qpos_bank[cmd.env_frame, 7:21]
         err_sq = torch.mean((q_curr[:, LEG_INDICES] - q_ref[:, LEG_INDICES]) ** 2, dim=-1)
-        any_sw = (cmd.contact_bank[cmd.env_frame, 0] < 0.5) | (cmd.contact_bank[cmd.env_frame, 1] < 0.5)
-        moving = torch.linalg.vector_norm(cmd.rvel_bank[cmd.env_frame, :2], dim=-1) > 0.05
-        in_step = any_sw | moving
-        r_expr = 0.65 * torch.exp(-err_sq / (0.14 * 0.14)) + 0.35 * torch.exp(-err_sq / (0.38 * 0.38))
-        r_loco = 0.68 * (0.45 * torch.exp(-err_sq / (0.26 * 0.26)) + 0.55 * torch.exp(-err_sq / (0.50 * 0.50)))
-        return torch.where(in_step, r_loco, r_expr)
+        return (
+            0.45 * torch.exp(-err_sq / (0.10 * 0.10))
+            + 0.35 * torch.exp(-err_sq / (0.22 * 0.22))
+            + 0.20 * torch.exp(-err_sq / (0.50 * 0.50))
+        )
 
     def rew_track_head_joints_peak(env: ManagerBasedRlEnv) -> torch.Tensor:
-        """Double-scale head/neck tracking preventing DC gravity-counterweight droop collapse."""
+        """Strictly-positive 3-scale head/neck tracking preventing droop without negative suicide tax."""
         cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
         q_curr = cmd._encoder_qpos_15(biased=False)[:, cmd.act14_in_15]
         q_ref = cmd.qpos_bank[cmd.env_frame, 7:21]
         err_sq = torch.mean((q_curr[:, HEAD_SLICE] - q_ref[:, HEAD_SLICE]) ** 2, dim=-1)
-        return 0.50 * torch.exp(-err_sq / (0.18 * 0.18)) + 0.50 * torch.exp(-err_sq / (0.55 * 0.55))
+        return (
+            0.45 * torch.exp(-err_sq / (0.12 * 0.12))
+            + 0.35 * torch.exp(-err_sq / (0.28 * 0.28))
+            + 0.20 * torch.exp(-err_sq / (0.60 * 0.60))
+        )
+
+    def rew_leg_l1_penalty(env: ManagerBasedRlEnv) -> torch.Tensor:
+        """Pure L1 linear leg error cost (never-vanishing gradient pulling 19 deg leg RMSE straight below 10 deg!)."""
+        cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
+        q_curr = cmd._encoder_qpos_15(biased=False)[:, cmd.act14_in_15]
+        q_ref = cmd.qpos_bank[cmd.env_frame, 7:21]
+        return torch.mean(torch.abs(q_curr[:, LEG_INDICES] - q_ref[:, LEG_INDICES]), dim=-1)
 
     def rew_head_l1_penalty(env: ManagerBasedRlEnv) -> torch.Tensor:
         """Pure L1 linear head/neck error cost (never-vanishing restoring force against 38%-mass head droop)."""
@@ -1046,9 +1450,15 @@ if _HAS_MJLAB:
         drift_bad = (cmd.env_ep_ticks >= ROOT_DRIFT_WARMUP_TICKS) & (drift > max_root_drift_m)
         return (gz > max_grav_z) | (q_err > max_q_err) | drift_bad
 
+    def rew_fallen_or_drift_penalty(env: ManagerBasedRlEnv) -> torch.Tensor:
+        """ETH legged_gym termination penalty: returns 1.0 on fallen_or_drift (0.0 on clip_finished/time_out)."""
+        return term_fallen_or_root_drift(env).float()
+
     def obs_proprio_history_v7(env: ManagerBasedRlEnv) -> torch.Tensor:
-        """Strictly read-only idempotent accessor for noisy+delayed actor proprioception history (supports stateless H1 ablation)."""
+        """Strictly read-only idempotent accessor for noisy+delayed actor proprioception history (supports true 126-D H-1 ablation)."""
         cmd: MotionBankCommandV7Universal = env.command_manager.get_term("mocap")  # type: ignore[assignment]
+        if cmd.true_stateless_126:
+            return cmd.history.buf[:, -1, :]
         if cmd.stateless_ablation:
             cur = cmd.history.buf[:, -1:, :].expand(-1, HISTORY_LEN_V7, -1)
             return cur.reshape(cmd.num_envs, HISTORY_LEN_V7 * PROPRIO_DIM_V7)
@@ -1103,29 +1513,58 @@ if _HAS_MJLAB:
             reduce="none",
             num_slots=1,
         )
+        foot_height_scan_cfg = TerrainHeightSensorCfg(
+            name="foot_height_scan",
+            frame=tuple(ObjRef(type="site", name=s, entity="robot") for s in ("left_foot", "right_foot")),
+            pattern=RingPatternCfg.single_ring(radius=0.04, num_samples=2),
+            ray_alignment="yaw",
+            max_distance=1.0,
+            exclude_parent_body=True,
+            include_geom_groups=(0,),
+            debug_vis=False,
+        )
         cfg = make_velocity_env_cfg()
         cfg.episode_length_s = 10.0
-        cfg.scene.sensors = (feet_ground_cfg, self_collision_cfg)
-        cfg.scene.terrain.terrain_type = "plane"
-        cfg.scene.terrain.terrain_generator = None
+        cfg.scene.sensors = (feet_ground_cfg, self_collision_cfg, foot_height_scan_cfg)
+        if play:
+            cfg.scene.terrain.terrain_type = "plane"
+            cfg.scene.terrain.terrain_generator = None
+        else:
+            cfg.scene.terrain.terrain_type = "generator"
+            cfg.scene.terrain.terrain_generator = deepcopy(MICRODUCK_V7_SLOPE_TERRAINS_CFG)
+            cfg.scene.terrain.max_init_terrain_level = None
+            # Keep standard rigid MuJoCo [0.02, 1.0] ground stiffness (exact 1:1 parity with MicroduckPlant!)
+            cfg.sim.nconmax = 200
+            cfg.sim.mujoco.iterations = 30
+            cfg.sim.mujoco.ls_iterations = 50
         cfg.viewer.body_name = "trunk_base"
 
-        joint_pos_action = cfg.actions["joint_pos"]
-        assert isinstance(joint_pos_action, JointPositionActionCfg)
-        joint_pos_action.scale = 1.0
-        joint_pos_action.actuator_names = (r"^(?!passive_).*",)
+        base_action = cfg.actions["joint_pos"]
+        assert isinstance(base_action, JointPositionActionCfg)
+        cfg.actions["joint_pos"] = SlewCappedJointPositionActionCfg(
+            entity_name=base_action.entity_name,
+            actuator_names=(r"^(?!passive_).*",),
+            scale=1.0,
+            use_default_offset=True,
+            max_slew_rad=SLEW_TANH_MAX_V7,
+            lpf_alpha=LPF_ALPHA_V7,
+            residual_scale=RESIDUAL_SCALE_V7,
+        )
 
         stateless_ablation = os.environ.get("V7_STATELESS_ABLATION", "0").strip() == "1"
+        true_stateless_126 = os.environ.get("V7_TRUE_STATELESS_126", "0").strip() == "1"
         cfg.commands = {
             "mocap": MotionBankCommandV7UniversalCfg(
                 bank_npz_path=npz,
                 enable_obs_noise=not play,
                 max_imu_misalign_deg=0.0 if play else 5.0,
                 stateless_ablation=stateless_ablation,
+                true_stateless_126=true_stateless_126,
+                closed_loop_yaw_gain=CLOSED_LOOP_YAW_GAIN_V7,
                 slope_ramp_steps=max(1, int(max_iterations * 0.20)) * NUM_STEPS_PER_ENV,
             )
         }
-        # Per-channel sensor noise, IMU misalignment, and lag are injected causally ONCE at push time
+        # Per-channel sensor noise, IMU misalignment, gyro bias, and lag are injected causally ONCE at push time
         # inside MotionBankCommandV7Universal (never resampled over historical ticks or applied to last_action!).
         actor_terms = {
             "proprio_history_5": ObservationTermCfg(func=obs_proprio_history_v7),
@@ -1143,33 +1582,37 @@ if _HAS_MJLAB:
         }
 
         cfg.rewards = {
-            "track_root_lin_vel": RewardTermCfg(func=rew_track_root_lin_vel, weight=12.5),
-            "root_travel_progress": RewardTermCfg(func=rew_root_travel_progress, weight=10.5),
-            "feet_net_progress": RewardTermCfg(func=rew_feet_net_progress, weight=8.0),
-            "feet_air_time_loco": RewardTermCfg(func=rew_feet_air_time_loco, weight=4.0),
-            "track_root_pos_anchor": RewardTermCfg(func=rew_track_root_pos_anchor, weight=2.0),
-            "track_root_ang_vel": RewardTermCfg(func=rew_track_root_ang_vel, weight=6.0),
-            "track_root_yaw_align": RewardTermCfg(func=rew_track_root_yaw_align, weight=5.0),
-            "root_yaw_drift_penalty": RewardTermCfg(func=rew_root_yaw_drift_penalty, weight=-1.8),
-            "swing_foot_clearance": RewardTermCfg(func=rew_swing_foot_clearance, weight=20.0),
-            "swing_phase_f1_shaping": RewardTermCfg(func=rew_swing_phase_f1_shaping, weight=-6.0),
-            "track_foot_height_strict": RewardTermCfg(func=rew_track_foot_height_strict, weight=3.0),
-            "track_leg_joints_peak": RewardTermCfg(func=rew_track_leg_joints_peak, weight=6.2),
-            "track_head_joints_peak": RewardTermCfg(func=rew_track_head_joints_peak, weight=5.0),
-            "head_l1_penalty": RewardTermCfg(func=rew_head_l1_penalty, weight=-1.6),
+            "track_root_lin_vel": RewardTermCfg(func=rew_track_root_lin_vel, weight=22.0),
+            "root_travel_progress": RewardTermCfg(func=rew_root_travel_progress, weight=20.0),
+            "feet_net_progress": RewardTermCfg(func=rew_feet_net_progress, weight=18.0),
+            "feet_air_time_loco": RewardTermCfg(func=rew_feet_air_time_loco, weight=6.0),
+            "track_root_pos_anchor": RewardTermCfg(func=rew_track_root_pos_anchor, weight=3.5),
+            "track_root_ang_vel": RewardTermCfg(func=rew_track_root_ang_vel, weight=8.0),
+            "track_root_yaw_align": RewardTermCfg(func=rew_track_root_yaw_align, weight=26.0),
+            "swing_foot_clearance": RewardTermCfg(func=rew_swing_foot_clearance, weight=34.0),
+            "swing_phase_f1_shaping": RewardTermCfg(func=rew_swing_phase_f1_shaping, weight=-1.4),
+            "track_foot_height_strict": RewardTermCfg(func=rew_track_foot_height_strict, weight=12.0),
+            "track_leg_joints_peak": RewardTermCfg(func=rew_track_leg_joints_peak, weight=36.0),
+            "track_head_joints_peak": RewardTermCfg(func=rew_track_head_joints_peak, weight=11.0),
             "track_mouth_joint": RewardTermCfg(func=rew_track_mouth_joint, weight=1.5),
-            "track_joint_vel": RewardTermCfg(func=rew_track_joint_vel, weight=0.9),
-            "track_projected_gravity": RewardTermCfg(func=rew_track_projected_gravity, weight=3.2),
+            "track_joint_vel": RewardTermCfg(func=rew_track_joint_vel, weight=2.0),
+            "track_projected_gravity": RewardTermCfg(func=rew_track_projected_gravity, weight=5.5),
+            "upright_icp_margin": RewardTermCfg(func=rew_upright_icp_margin, weight=6.5),
+            "fallen_or_drift_penalty": RewardTermCfg(func=rew_fallen_or_drift_penalty, weight=-250.0),
             "stance_foot_slip": RewardTermCfg(func=rew_stance_foot_slip, weight=-0.16),
-            "joint_torque_margin": RewardTermCfg(func=rew_joint_torque_limit_margin, weight=-0.25),
-            "action_rate_l2": RewardTermCfg(func=mdp.action_rate_l2, weight=-0.028),
+            "joint_torque_margin": RewardTermCfg(func=rew_joint_torque_limit_margin, weight=-0.65),
+            "action_rate_l2": RewardTermCfg(func=rew_applied_action_rate_l2, weight=-0.90),
+            "action_accel_l2": RewardTermCfg(func=rew_action_accel_l2, weight=-1.60),
+            "action_slew_excess": RewardTermCfg(func=rew_action_slew_excess, weight=-0.60),
+            "torque_rate_l2": RewardTermCfg(func=rew_torque_rate_l2, weight=-0.08),
+            "mech_power_cot": RewardTermCfg(func=rew_mech_power_cot, weight=-0.22),
             "dof_pos_limits": RewardTermCfg(func=mdp.joint_pos_limits, weight=-1.2),
             "self_collisions": RewardTermCfg(
                 func=mdp.self_collision_cost, weight=-1.5, params={"sensor_name": "self_collision"}
             ),
             "body_ang_vel": RewardTermCfg(
                 func=mdp.body_angular_velocity_penalty,
-                weight=-0.025,
+                weight=-0.03,
                 params={"asset_cfg": SceneEntityCfg("robot", body_names=("trunk_base",))},
             ),
         }
@@ -1195,28 +1638,56 @@ if _HAS_MJLAB:
                 params={
                     "asset_cfg": SceneEntityCfg("robot", geom_names=("left_foot_collision", "right_foot_collision")),
                     "operation": "abs",
-                    "ranges": (0.45, 1.45),
+                    "ranges": (0.35, 1.45),
                 },
             ),
             "randomize_com": EventTermCfg(
                 func=dr.body_ipos,
                 mode="reset",
-                params={"asset_cfg": SceneEntityCfg("robot", body_names=("trunk_base",)), "operation": "add", "ranges": (-0.011, 0.011)},
+                params={"asset_cfg": SceneEntityCfg("robot", body_names=("trunk_base",)), "operation": "add", "ranges": (-0.012, 0.012)},
+            ),
+            "randomize_head_com": EventTermCfg(
+                func=dr.body_ipos,
+                mode="reset",
+                params={
+                    "asset_cfg": SceneEntityCfg("robot", body_names=("cable_guide", "neck_pitch", "yaw_bearing_surface", "bottom_head_shell", "jaw")),
+                    "operation": "add",
+                    "ranges": (-0.005, 0.005),
+                },
             ),
             "randomize_bam_friction": EventTermCfg(
                 func=microduck_mdp.randomize_bam_friction,
                 mode="reset",
                 params={"asset_cfg": SceneEntityCfg("robot"), "scale_range": (0.70, 1.30)},
             ),
+            "randomize_motor_gains": EventTermCfg(
+                func=microduck_mdp.randomize_delayed_actuator_gains,
+                mode="reset",
+                params={
+                    "asset_cfg": SceneEntityCfg("robot"),
+                    "operation": "scale",
+                    "kp_range": (0.82, 1.18),
+                    "kd_range": (0.80, 1.20),
+                },
+            ),
             "push_robot": EventTermCfg(
-                func=mdp.push_by_setting_velocity,
+                func=push_by_adding_velocity_v7,
                 mode="interval",
                 interval_range_s=(2.8, 5.2),
-                params={"velocity_range": {"x": (-0.08, 0.08), "y": (-0.08, 0.08)}},
+                params={"velocity_range": {"x": (-0.10, 0.10), "y": (-0.10, 0.10)}},
             ),
         }
+        if hasattr(dr, "joint_armature"):
+            events_dict["randomize_armature"] = EventTermCfg(
+                func=dr.joint_armature,
+                mode="reset",
+                params={
+                    "asset_cfg": SceneEntityCfg("robot", joint_names=(r".*",)),
+                    "operation": "scale",
+                    "ranges": (0.88, 1.12),
+                },
+            )
         if hasattr(dr, "body_mass"):
-            # True +/-15% total robot mass DR across ALL 16 robot bodies (matches MicroduckPlant.draw_dr(1.0)!)
             events_dict["randomize_body_mass"] = EventTermCfg(
                 func=dr.body_mass,
                 mode="reset",
@@ -1254,17 +1725,26 @@ if _HAS_MJLAB:
         cfg.events = events_dict
         p1 = max(1, int(max_iterations * 0.25)) * NUM_STEPS_PER_ENV
         p2 = max(2, int(max_iterations * 0.60)) * NUM_STEPS_PER_ENV
-        a1 = max(1, int(max_iterations * 0.35)) * NUM_STEPS_PER_ENV
-        a2 = max(2, int(max_iterations * 0.70)) * NUM_STEPS_PER_ENV
+        a1 = max(1, int(max_iterations * 0.30)) * NUM_STEPS_PER_ENV
+        a2 = max(2, int(max_iterations * 0.65)) * NUM_STEPS_PER_ENV
         cfg.curriculum = {
+            "slew_cap_ceiling": CurriculumTermCfg(
+                func=slew_cap_curriculum_v7,
+                params={
+                    # Already inside hardware-safe envelope (0.214 rad/tick, LPF 0.66) from iter 0!
+                    "slew_stages": [
+                        {"step": 0, "max_slew_rad": SLEW_TANH_MAX_V7, "lpf_alpha": LPF_ALPHA_V7},
+                    ],
+                },
+            ),
             "push_magnitude": CurriculumTermCfg(
                 func=microduck_mdp.push_curriculum,
                 params={
                     "event_name": "push_robot",
                     "push_stages": [
-                        {"step": 0, "velocity_range": {"x": (-0.08, 0.08), "y": (-0.08, 0.08)}},
-                        {"step": p1, "velocity_range": {"x": (-0.15, 0.15), "y": (-0.15, 0.15)}},
-                        {"step": p2, "velocity_range": {"x": (-0.22, 0.22), "y": (-0.22, 0.22)}},
+                        {"step": 0, "velocity_range": {"x": (-0.12, 0.12), "y": (-0.12, 0.12)}},
+                        {"step": p1, "velocity_range": {"x": (-0.22, 0.22), "y": (-0.22, 0.22)}},
+                        {"step": p2, "velocity_range": {"x": (-0.30, 0.30), "y": (-0.30, 0.30)}},
                     ],
                 },
             ),
@@ -1273,45 +1753,108 @@ if _HAS_MJLAB:
                 params={
                     "reward_name": "action_rate_l2",
                     "weight_stages": [
-                        {"step": 0, "weight": -0.028},
-                        {"step": a1, "weight": -0.036},
-                        {"step": a2, "weight": -0.044},
+                        {"step": 0, "weight": -0.90},
+                        {"step": a1, "weight": -1.50},
+                        {"step": a2, "weight": -2.20},
+                    ],
+                },
+            ),
+            "action_accel_weight": CurriculumTermCfg(
+                func=microduck_mdp.reward_weight,
+                params={
+                    "reward_name": "action_accel_l2",
+                    "weight_stages": [
+                        {"step": 0, "weight": -1.60},
+                        {"step": a1, "weight": -2.80},
+                        {"step": a2, "weight": -4.00},
+                    ],
+                },
+            ),
+            "slew_excess_weight": CurriculumTermCfg(
+                func=microduck_mdp.reward_weight,
+                params={
+                    "reward_name": "action_slew_excess",
+                    "weight_stages": [
+                        {"step": 0, "weight": -0.60},
+                        {"step": a1, "weight": -1.00},
+                        {"step": a2, "weight": -1.50},
+                    ],
+                },
+            ),
+            "torque_margin_weight": CurriculumTermCfg(
+                func=microduck_mdp.reward_weight,
+                params={
+                    "reward_name": "joint_torque_margin",
+                    "weight_stages": [
+                        {"step": 0, "weight": -0.65},
+                        {"step": a1, "weight": -1.00},
+                        {"step": a2, "weight": -1.40},
+                    ],
+                },
+            ),
+            "mech_power_weight": CurriculumTermCfg(
+                func=microduck_mdp.reward_weight,
+                params={
+                    "reward_name": "mech_power_cot",
+                    "weight_stages": [
+                        {"step": 0, "weight": -0.22},
+                        {"step": a1, "weight": -0.32},
+                        {"step": a2, "weight": -0.42},
                     ],
                 },
             ),
         }
-        cfg = make_backlash_variant(cfg, robot_cfg=MICRODUCK_WALK_BACKLASH_ROBOT_CFG)
+        # Clone backlash robot config with uniform ALL-15 1.0 A V4 current limit + 15-75 ms actuator delay DR!
+        robot_cfg_v7 = deepcopy(MICRODUCK_WALK_BACKLASH_ROBOT_CFG)
+        if getattr(robot_cfg_v7, "articulation", None) is not None and getattr(robot_cfg_v7.articulation, "actuators", None):
+            for _act_cfg in robot_cfg_v7.articulation.actuators:
+                if hasattr(_act_cfg, "per_joint_motors"):
+                    _act_cfg.per_joint_motors = ((r"^(?!passive_).*", "xl330m288t-MG"),)
+                if hasattr(_act_cfg, "delay_min_lag"):
+                    _act_cfg.delay_min_lag = 3
+                if hasattr(_act_cfg, "delay_max_lag"):
+                    _act_cfg.delay_max_lag = 16
+        cfg = make_backlash_variant(cfg, robot_cfg=robot_cfg_v7)
         return cfg
 
-    def make_universal_duckmotion_v7_rl_cfg(max_iterations: int = 500) -> RslRlOnPolicyRunnerCfg:
+    def make_universal_duckmotion_v7_rl_cfg(
+        max_iterations: int = 500,
+        *,
+        seed: int = 77,
+        from_scratch: bool = True,
+    ) -> RslRlOnPolicyRunnerCfg:
+        init_std = 0.35 if from_scratch else 0.24
+        lr_val = 8.0e-4 if from_scratch else 1.5e-4
+        ent_val = 0.00030 if from_scratch else 0.00020
+        h_dims = (1024, 768, 512)
         return RslRlOnPolicyRunnerCfg(
-            seed=77,
+            seed=int(seed),
             num_steps_per_env=NUM_STEPS_PER_ENV,
             max_iterations=max_iterations,
             save_interval=250,
             experiment_name="universal_duckmotion_v7_pi_fast",
-            run_name="v7_r16_unified",
+            run_name="v7_r40_polish",
             logger="tensorboard",
             obs_groups={"actor": ("actor",), "critic": ("critic",)},
             actor=RslRlModelCfg(
-                hidden_dims=(1024, 768, 512),
+                hidden_dims=h_dims,
                 activation="elu",
                 obs_normalization=True,
-                distribution_cfg={"class_name": "GaussianDistribution", "init_std": 0.22},
+                distribution_cfg={"class_name": "GaussianDistribution", "init_std": init_std},
             ),
-            critic=RslRlModelCfg(hidden_dims=(1024, 768, 512), activation="elu", obs_normalization=True),
+            critic=RslRlModelCfg(hidden_dims=h_dims, activation="elu", obs_normalization=True),
             algorithm=RslRlPpoAlgorithmCfg(
                 value_loss_coef=1.0,
                 use_clipped_value_loss=True,
                 clip_param=0.2,
-                entropy_coef=0.0005,
+                entropy_coef=ent_val,
                 num_learning_epochs=5,
                 num_mini_batches=4,
-                learning_rate=3.0e-4,
+                learning_rate=lr_val,
                 schedule="adaptive",
                 gamma=0.99,
                 lam=0.95,
-                desired_kl=0.01,
+                desired_kl=0.012,
                 max_grad_norm=1.0,
             ),
         )

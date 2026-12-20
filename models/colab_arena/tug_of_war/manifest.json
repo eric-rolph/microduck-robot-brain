@@ -1,0 +1,22 @@
+{
+  "schema_version": 2,
+  "model_api": 1,
+  "obs_len": 61,
+  "action_len": 14,
+  "robot": {
+    "model": "microduck",
+    "hw_rev": 1,
+    "servos": "xl330",
+    "control_hz": 50,
+    "accessories": []
+  },
+  "name": "tug-of-war",
+  "kind": "perpetual",
+  "entry_pose": "standing",
+  "description": "Mjlab-TugOfWar-MicroDuck",
+  "arena": {
+    "event": "tug-of-war"
+  },
+  "policy_onnx": "best_tug_of_war_policy.onnx",
+  "policy_sha256_16": "ad1399988f0ebc98"
+}

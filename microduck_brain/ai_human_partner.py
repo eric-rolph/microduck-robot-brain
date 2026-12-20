@@ -161,6 +161,7 @@ class AIHumanScenePartner:
         self._last_utterance: str = ""
         self._pending_directive: Optional[HumanTurnDirective] = None
         self._thinking: bool = False
+        self._thinking_started_mono: float = 0.0
         self._last_backend_used: str = "local_improv"
         self._last_error: str = ""
         self._lock = threading.RLock()
@@ -243,8 +244,15 @@ class AIHumanScenePartner:
     def maybe_schedule_turn(self, context: dict[str, Any], *, now_s: float, force: bool = False) -> None:
         """Non-blockingly trigger the next AI Human turn when due (never stalls 50 Hz loop)."""
         with self._lock:
-            if not self.avatar.enabled or self._thinking:
+            if not self.avatar.enabled:
                 return
+            # Watchdog: recover automatically if a network LLM call hangs > 14 s
+            if self._thinking:
+                if (time.monotonic() - self._thinking_started_mono) > 14.0:
+                    self._thinking = False
+                    self._last_error = "LLM request watchdog timeout (>14s); fell back to local_improv"
+                else:
+                    return
             if not force and (now_s - self._last_turn_s) < self.turn_interval_s:
                 return
             # Avoid interrupting Microduck mid-somersault/kick unless forced
@@ -252,17 +260,21 @@ class AIHumanScenePartner:
             if not force and active_step in ("SOMERSAULT", "KICK_BALL", "FALL_RECOVER"):
                 return
             self._thinking = True
+            self._thinking_started_mono = time.monotonic()
             self._last_turn_s = now_s
             ctx_copy = dict(context)
             turn_idx = self._turn_count + 1
 
         def _worker() -> None:
+            err_msg = ""
             try:
                 directive = self._reason_turn(ctx_copy, turn_idx)
             except Exception as exc:
-                self._last_error = str(exc)[:180]
+                err_msg = str(exc)[:180]
                 directive = self._local_improv_turn(ctx_copy, turn_idx)
             with self._lock:
+                if err_msg:
+                    self._last_error = err_msg
                 self._pending_directive = directive
                 self._last_backend_used = directive.backend_used
                 self._thinking = False
@@ -406,7 +418,8 @@ class AIHumanScenePartner:
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=self.api_key)
+        http_opts = types.HttpOptions(timeout=10000)  # 10 s hard timeout prevents hung _thinking lock!
+        client = genai.Client(api_key=self.api_key, http_options=http_opts)
         resp = client.models.generate_content(
             model=self.gemini_model,
             contents=self._build_user_prompt(ctx, turn_idx),
@@ -451,6 +464,25 @@ class AIHumanScenePartner:
         ball_range = float(ctx.get("ball_range_m", 1.0))
         is_fallen = bool(ctx.get("is_fallen", False))
         tilt_deg = float(ctx.get("tilt_deg", 0.0))
+
+        # Condition offline improv on Microduck's actual last spoken reply + episodic memory!
+        last_duck_reply = ""
+        with self._lock:
+            for item in reversed(self.transcript):
+                if item.get("speaker") == "MICRODUCK" and item.get("text"):
+                    last_duck_reply = str(item["text"])
+                    break
+        reply_low = last_duck_reply.lower()
+        reply_prefix = ""
+        if last_duck_reply and turn_idx > 1:
+            if any(w in reply_low for w in ("tight runway", "can't safely", "clearance", "refuse")):
+                reply_prefix = "Smart call checking your clearance first! "
+            elif any(w in reply_low for w in ("blush", "shy", "sheepish")):
+                reply_prefix = "Haha, no need to be shy after that move — "
+            elif any(w in reply_low for w in ("mapped", "landmark", "pinned")):
+                reply_prefix = f"Impressive recall at {cov:.0f}% map coverage! "
+            elif any(w in reply_low for w in ("watch me", "stunt", "own this floor", "trash")):
+                reply_prefix = "Love the confidence, little biped — "
 
         # Pick effective tone for this beat (random_mix weaves drama, comedy, twists & heartfelt moments)
         if self.mode == "random_mix":
@@ -597,7 +629,7 @@ class AIHumanScenePartner:
                 ),
             ]
             u, cmd, act, beat, stg = drills[beat_idx]
-            return HumanTurnDirective(u, cmd, act, "coach", beat, stg, "local_improv")
+            return HumanTurnDirective(reply_prefix + u, cmd, act, "coach", beat, stg, "local_improv")
 
         if tone == "comedy":
             ball_desc = f"({ball_range:.2f} m away)" if 0.05 < ball_range < 3.5 else "sitting over there"
@@ -646,7 +678,7 @@ class AIHumanScenePartner:
                 ),
             ]
             u, cmd, act, beat, stg = bits[beat_idx]
-            return HumanTurnDirective(u, cmd, act, "comedy", beat, stg, "local_improv")
+            return HumanTurnDirective(reply_prefix + u, cmd, act, "comedy", beat, stg, "local_improv")
 
         if tone == "drama":
             openers = [
@@ -699,7 +731,7 @@ class AIHumanScenePartner:
                 ),
             ]
             u, cmd, act, beat, stg = scenes[beat_idx]
-            return HumanTurnDirective(u, cmd, act, "drama", beat, stg, "local_improv")
+            return HumanTurnDirective(reply_prefix + u, cmd, act, "drama", beat, stg, "local_improv")
 
         # Heartfelt / Plot Twist beats inside random_mix
         if tone == "twist":
@@ -720,11 +752,11 @@ class AIHumanScenePartner:
                 ),
             ]
             u, cmd, act, beat, stg = self._rng.choice(twists)
-            return HumanTurnDirective(u, cmd, act, "twist", beat, stg, "local_improv")
+            return HumanTurnDirective(reply_prefix + u, cmd, act, "twist", beat, stg, "local_improv")
 
         # Heartfelt beat
         return HumanTurnDirective(
-            utterance=f"Honestly? Watching you map {cov:.0f}% of {env_name} with that {mood} little head tilt is pretty awesome. Come say hi!",
+            utterance=reply_prefix + f"Honestly? Watching you map {cov:.0f}% of {env_name} with that {mood} little head tilt is pretty awesome. Come say hi!",
             duck_command="greet me",
             human_action="walk_closer",
             tone_tag="heartfelt",

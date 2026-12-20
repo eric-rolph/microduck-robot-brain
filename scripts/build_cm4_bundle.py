@@ -32,9 +32,13 @@ CORE_FILES: tuple[str, ...] = (
     "include/duck_shm.hpp",
     "include/shm_client.hpp",
     "include/hardware_transport.hpp",
+    "include/mini_json.hpp",
+    "include/flight_recorder.hpp",
+    "include/safety_controller.hpp",
     "include/onnx_policy_runner.hpp",
     "src/robotd_main.cpp",
     "src/bt_bridge_node.cpp",
+    "tests/cpp/test_robotd_unit.cpp",
     "systemd/robotd.service",
     "systemd/microduck-brain.service",
     "systemd/realtime.slice",
@@ -54,6 +58,7 @@ ONNX_ASSETS_COMMON: tuple[str, ...] = (
     "models/universal_duckmotion/v4_mouth_v1/universal_duckmotion_v4_pi_fast.onnx",
     "models/universal_duckmotion/v3_5k/universal_mocap_5k_held_out.npz",
     "models/official_pollen_v2026_12/velocity_mouth_v1.onnx",
+    "models/official_pollen_v2026_12/ground_pick_mouth_v1.onnx",
     "models/official_pollen_v2026_12/roulade_mouth_v1.onnx",
     "models/official_pollen_v2026_12/ball_kick_left_mouth_v1.onnx",
     "models/official_pollen_v2026_12/deep_bow_v2_mouth_v1.onnx",
@@ -70,9 +75,16 @@ RK3566_INT8_ASSETS: tuple[str, ...] = (
 OPTIONAL_ONNX_ASSETS: tuple[str, ...] = (
     "models/universal_duckmotion/v7_pi_fast/universal_mocap_5k_held_out_v7_filtered.npz",
     "models/universal_duckmotion/v6_pi_fast/universal_duckmotion_v6_pi_fast.onnx",
+    "models/colab_distilled/dagger_act_soccer_v5/headcam_act_soccer_policy_v5.onnx",
     "models/colab_visuomotor/headcam_act_soccer_policy_v4.onnx",
     "models/colab_visuomotor/headcam_soccer_policy_v4.onnx",
     "models/colab_visuomotor/headcam_soccer_policy_v3.onnx",
+    "models/rk3566_detector_v2/head_camera_detector_v2_rk3566_int8.rknn",
+    "models/rk3566_detector_v2/head_camera_detector_v2_320_int8.onnx",
+    "models/rk3566_detector_v2/head_camera_detector_v2_320.onnx",
+    "models/rk3566_detector_v2/convert_to_rknn_rk3566.py",
+    "models/rk3566_detector_v2/calib_images.txt",
+    "models/rk3566_detector_v2/rk3566_detector_manifest.json",
     "config/hardware_calibration.json",
 )
 
@@ -105,17 +117,26 @@ def collect_cm4_files(
 
     if target == "rk3566":
         export_dir = Path(rk3566_export_dir) if rk3566_export_dir is not None else (ROOT / "output" / "rk3566_export")
-        int8_name = Path(RK3566_INT8_ASSETS[0]).name
-        int8_p = export_dir / int8_name
-        if not int8_p.is_file() and not include_fp32_detector:
+        v2_int8_p = export_dir / "head_camera_detector_v2_320_int8.onnx"
+        v2_rknn_p = export_dir / "head_camera_detector_v2_rk3566_int8.rknn"
+        legacy_int8_p = export_dir / Path(RK3566_INT8_ASSETS[0]).name
+        has_any_int8 = v2_int8_p.is_file() or v2_rknn_p.is_file() or legacy_int8_p.is_file()
+        if not has_any_int8 and not include_fp32_detector:
             raise FileNotFoundError(
-                f"RK3566 bundle requires INT8 detector '{int8_p}'. "
+                f"RK3566 bundle requires INT8/RKNN detector in '{export_dir}'. "
                 "Run `python scripts/export_rknn_detector.py` first (or pass --include-fp32-detector)."
             )
-        for rel in RK3566_INT8_ASSETS:
-            p = export_dir / Path(rel).name
+        for fname in (
+            "head_camera_detector_v2_rk3566_int8.rknn",
+            "head_camera_detector_v2_320_int8.onnx",
+            "head_camera_detector_v2_320.onnx",
+            "head_camera_detector_sim2real_s_int8.onnx",
+            "convert_to_rknn_rk3566.py",
+            "rk3566_detector_manifest.json",
+        ):
+            p = export_dir / fname
             if p.is_file():
-                files.append((p, rel))
+                files.append((p, f"output/rk3566_export/{fname}"))
         # Include RKNN calibration manifest & frames when present alongside convert_to_rknn_rk3566.py
         calib_txt = export_dir / "calib_images.txt"
         if calib_txt.is_file():
@@ -125,7 +146,16 @@ def collect_cm4_files(
             for cp in sorted(calib_dir.glob("*")):
                 if cp.is_file():
                     files.append((cp, f"output/rk3566_export/calib/{cp.name}"))
-        if include_fp32_detector:
+        # Always include the staged FP32 detector alongside convert_to_rknn_rk3566.py when present
+        # (so on-host RKNN conversion never fails with FileNotFoundError!)
+        staged_fp32 = export_dir / Path(FP32_DETECTOR_ASSET).name
+        if staged_fp32.is_file():
+            files.append((staged_fp32, f"output/rk3566_export/{staged_fp32.name}"))
+        elif include_fp32_detector:
+            p = ROOT / FP32_DETECTOR_ASSET
+            if p.is_file():
+                files.append((p, FP32_DETECTOR_ASSET))
+        if include_fp32_detector and not any(rel == FP32_DETECTOR_ASSET for _, rel in files):
             p = ROOT / FP32_DETECTOR_ASSET
             if p.is_file():
                 files.append((p, FP32_DETECTOR_ASSET))

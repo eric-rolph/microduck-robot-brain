@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -13,6 +14,9 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include "hardware_transport.hpp"
+#include "mini_json.hpp"
 
 #ifdef MICRODUCK_WITH_ONNXRUNTIME
 #ifdef _WIN32
@@ -35,12 +39,42 @@ inline constexpr std::array<float, 15> MOUTH_V1_DEFAULT_QPOS = {
     0.000f,  0.087f,  0.458f,  0.005f, -0.453f,
 };
 
+// Canonical XL330 physical joint hard stops from robot_allcollisions.xml with 0.02 rad inward safety margin
+inline constexpr std::array<float, 15> MOUTH_V1_Q_MIN = {
+    -0.4163f, -0.3640f, -1.5508f, -1.5508f, -1.5508f,
+    -1.5508f, -1.5508f, -2.9471f, -0.4163f, -0.0673f,
+    -0.5036f, -0.3640f, -1.5508f, -1.5508f, -1.5508f,
+};
+
+inline constexpr std::array<float, 15> MOUTH_V1_Q_MAX = {
+     0.5036f,  0.3640f,  1.5508f,  1.5508f,  1.5508f,
+     1.0272f,  1.5508f,  2.9471f,  0.4163f,  0.5036f,
+     0.4163f,  0.3640f,  1.5508f,  1.5508f,  1.5508f,
+};
+
+inline constexpr float MIN_SAFE_SLEW_RAD = 0.05f;
+inline constexpr float MAX_SAFE_SLEW_RAD = 0.55f;
+
+inline std::string get_env_safe(const char* name) {
+#ifdef _WIN32
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
+        std::string val(buf);
+        std::free(buf);
+        return val;
+    }
+    return {};
+#else
+    const char* v = std::getenv(name);
+    return (v && v[0] != '\0') ? std::string(v) : std::string{};
+#endif
+}
+
 // Rotate world-down [0, 0, -1] into body frame using unit quaternion [w, x, y, z].
 // Matches MuJoCo `mju_quat2Mat(R, quat)` -> `R.T @ [0, 0, -1]` bit-for-bit.
-inline void project_gravity_from_quat_wxyz(const float q[4], float out_grav[3]) {
+inline void project_gravity_from_quat_wxyz(const float q[4], float out_grav[3]) noexcept {
     const float w = q[0], x = q[1], y = q[2], z = q[3];
-    // Third row of R is [2(xz - wy), 2(yz + wx), 1 - 2(x^2 + y^2)]
-    // R^T @ [0, 0, -1] = -row2(R)
     out_grav[0] = -2.0f * (x * z - w * y);
     out_grav[1] = -2.0f * (y * z + w * x);
     out_grav[2] = -(1.0f - 2.0f * (x * x + y * y));
@@ -48,7 +82,7 @@ inline void project_gravity_from_quat_wxyz(const float q[4], float out_grav[3]) 
 
 // Compute tilt angle in degrees from body-frame projected gravity.
 // Normalizes ||grav|| and fails safe (180 deg -> immediate arrest) on NaN/Inf/near-zero input.
-inline float compute_tilt_deg_from_grav(const float grav[3]) {
+inline float compute_tilt_deg_from_grav(const float grav[3]) noexcept {
     if (!std::isfinite(grav[0]) || !std::isfinite(grav[1]) || !std::isfinite(grav[2])) {
         return 180.0f;
     }
@@ -158,88 +192,51 @@ struct HardwareCalibrationData {
     std::array<float, 15> joint_zero_offsets_rad{};
     float brownout_cutoff_v{6.5f};
 
-    static bool parse_scalar_after_key(const std::string& json, const std::string& key, float& out_val) {
-        const std::string needle = "\"" + key + "\"";
-        const size_t pos = json.find(needle);
-        if (pos == std::string::npos) return false;
-        const size_t colon = json.find(':', pos + needle.size());
-        if (colon == std::string::npos) return false;
-        size_t start = colon + 1;
-        while (start < json.size() && std::isspace(static_cast<unsigned char>(json[start]))) {
-            ++start;
-        }
-        char* end_ptr = nullptr;
-        const float parsed = std::strtof(json.c_str() + start, &end_ptr);
-        if (end_ptr == json.c_str() + start) return false;
-        out_val = parsed;
-        return true;
-    }
-
-    bool load_from_json(const std::string& path) {
-        std::ifstream in(path);
-        if (!in.is_open()) {
-            return false;
-        }
-        std::ostringstream ss;
-        ss << in.rdbuf();
-        const std::string text = ss.str();
-
-        const size_t open_b = text.find('{');
-        const size_t close_b = text.rfind('}');
-        if (open_b == std::string::npos || close_b == std::string::npos || close_b <= open_b) {
-            std::cerr << "[robotd] ERROR: calibration file '" << path << "' is not a valid JSON object.\n";
+    bool load_from_json_string(const std::string& text, const std::string& label = "<memory>") {
+        json::Value root;
+        std::string err;
+        if (!json::parse(text, root, err) || !root.is_object()) {
+            std::cerr << "[robotd] ERROR: calibration JSON '" << label << "' parse failed: " << err << "\n";
             *this = HardwareCalibrationData{};
             return false;
         }
-
-        // Required scalar fields MUST be present and parse cleanly (rejects malformed JSON / null values)
-        if (!parse_scalar_after_key(text, "imu_roll_bias_rad", imu_roll_bias_rad)
-            || !parse_scalar_after_key(text, "imu_pitch_bias_rad", imu_pitch_bias_rad)
-            || !parse_scalar_after_key(text, "brownout_cutoff_v", brownout_cutoff_v)) {
-            std::cerr << "[robotd] ERROR: calibration file '" << path
-                      << "' missing or malformed required scalar keys (imu_roll_bias_rad, imu_pitch_bias_rad, brownout_cutoff_v).\n";
+        const auto* roll_v = root.get("imu_roll_bias_rad");
+        const auto* pitch_v = root.get("imu_pitch_bias_rad");
+        const auto* brown_v = root.get("brownout_cutoff_v");
+        const auto* zoff_v = root.get("joint_zero_offsets_rad");
+        if (!roll_v || !roll_v->is_number() || !pitch_v || !pitch_v->is_number()
+            || !brown_v || !brown_v->is_number() || !zoff_v || !zoff_v->is_array()) {
+            std::cerr << "[robotd] ERROR: calibration '" << label
+                      << "' missing required typed keys (imu_roll_bias_rad, imu_pitch_bias_rad, brownout_cutoff_v, joint_zero_offsets_rad).\n";
             *this = HardwareCalibrationData{};
             return false;
         }
+        imu_roll_bias_rad = roll_v->as_float();
+        imu_pitch_bias_rad = pitch_v->as_float();
+        brownout_cutoff_v = brown_v->as_float();
 
-        auto parse_array = [&](const std::string& key, float* dst, size_t expected_n) -> bool {
-            const std::string arr_key = "\"" + key + "\"";
-            const size_t kpos = text.find(arr_key);
-            if (kpos == std::string::npos) return true;  // optional key absent -> keep clean zeros
-            const size_t colon = text.find(':', kpos + arr_key.size());
-            if (colon == std::string::npos) return false;
-            size_t scan = colon + 1;
-            while (scan < text.size() && std::isspace(static_cast<unsigned char>(text[scan]))) ++scan;
-            if (scan >= text.size() || text[scan] != '[') return false;
-            const size_t lb = scan;
-            const size_t rb = text.find(']', lb + 1);
-            if (rb == std::string::npos || rb <= lb) return false;
-            const char* cur = text.c_str() + lb + 1;
-            const char* end = text.c_str() + rb;
-            size_t idx = 0;
-            while (cur < end) {
-                while (cur < end && (std::isspace(static_cast<unsigned char>(*cur)) || *cur == ',')) {
-                    ++cur;
-                }
-                if (cur >= end) break;
-                if (idx >= expected_n) return false;
-                char* next = nullptr;
-                const float val = std::strtof(cur, &next);
-                if (next == cur) return false;
-                dst[idx++] = val;
-                cur = next;
+        std::vector<float> zvec;
+        if (!zoff_v->extract_float_array(zvec) || zvec.size() != joint_zero_offsets_rad.size()) {
+            std::cerr << "[robotd] ERROR: calibration '" << label << "' invalid joint_zero_offsets_rad (must be 15 finite floats).\n";
+            *this = HardwareCalibrationData{};
+            return false;
+        }
+        for (size_t i = 0; i < joint_zero_offsets_rad.size(); ++i) joint_zero_offsets_rad[i] = zvec[i];
+
+        if (const auto* gbias_v = root.get("imu_gyro_bias_rad_s")) {
+            std::vector<float> gvec;
+            if (!gbias_v->extract_float_array(gvec) || gvec.size() != 3) {
+                std::cerr << "[robotd] ERROR: calibration '" << label << "' invalid imu_gyro_bias_rad_s.\n";
+                *this = HardwareCalibrationData{};
+                return false;
             }
-            return idx == expected_n;
-        };
-        if (!parse_array("joint_zero_offsets_rad", joint_zero_offsets_rad.data(), joint_zero_offsets_rad.size())
-            || !parse_array("imu_gyro_bias_rad_s", imu_gyro_bias_rad_s.data(), imu_gyro_bias_rad_s.size())) {
-            std::cerr << "[robotd] ERROR: calibration file '" << path << "' contains malformed array field.\n";
-            *this = HardwareCalibrationData{};
-            return false;
+            for (size_t i = 0; i < 3; ++i) imu_gyro_bias_rad_s[i] = gvec[i];
+        } else {
+            imu_gyro_bias_rad_s.fill(0.0f);
         }
 
         // Strict hardware bounds & finiteness check (matches hardware_calibration.py +/-8 deg IMU, +/-15 deg joint)
-        constexpr float MAX_IMU_BIAS_RAD = 0.13963f;  // 8.0 deg (matches Python validate_calibration)
+        constexpr float MAX_IMU_BIAS_RAD = 0.13963f;  // 8.0 deg
         constexpr float MAX_JOINT_OFF_RAD = 0.2618f;  // 15.0 deg
         constexpr float MAX_GYRO_BIAS_RAD_S = 1.0f;
         bool valid = std::isfinite(imu_roll_bias_rad) && std::isfinite(imu_pitch_bias_rad)
@@ -254,20 +251,28 @@ struct HardwareCalibrationData {
             if (!std::isfinite(jo) || std::fabs(jo) > MAX_JOINT_OFF_RAD) valid = false;
         }
         if (!valid) {
-            std::cerr << "[robotd] ERROR: calibration file '" << path << "' contains NaN or out-of-bounds offsets; rejecting.\n";
+            std::cerr << "[robotd] ERROR: calibration '" << label << "' out-of-bounds or non-finite values; rejecting.\n";
             *this = HardwareCalibrationData{};
             return false;
         }
         return true;
     }
 
-    void apply_gyro_bias(float gyro[3]) const {
+    bool load_from_json(const std::string& path) {
+        std::ifstream in(path);
+        if (!in.is_open()) return false;
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        return load_from_json_string(ss.str(), path);
+    }
+
+    void apply_gyro_bias(float gyro[3]) const noexcept {
         gyro[0] -= imu_gyro_bias_rad_s[0];
         gyro[1] -= imu_gyro_bias_rad_s[1];
         gyro[2] -= imu_gyro_bias_rad_s[2];
     }
 
-    void apply_imu_bias(float grav[3]) const {
+    void apply_imu_bias(float grav[3]) const noexcept {
         const float cr = std::cos(-imu_roll_bias_rad);
         const float sr = std::sin(-imu_roll_bias_rad);
         const float cp = std::cos(-imu_pitch_bias_rad);
@@ -283,10 +288,7 @@ struct HardwareCalibrationData {
     }
 };
 
-// Assemble canonical 65-D Pollen Dec 2026 velocity_mouth_v1 observation vector:
-// [gyro(3), grav(3), qpos_rel(15), qvel(15), last_action(15), cmd_vel(3), unused_pad(11)]
-// Wait: matches exact OnnxPolicyController layout:
-// [gyro(3), grav(3), qpos_rel(15), qvel(15), last_action(15), cmd(3), ... zeros to 65]
+// Assemble canonical 65-D Pollen Dec 2026 velocity_mouth_v1 observation vector.
 inline void assemble_velocity_obs_65(
     const float gyro[3],
     const float grav[3],
@@ -297,7 +299,7 @@ inline void assemble_velocity_obs_65(
     const HardwareCalibrationData& calib,
     float out_obs[65],
     float mouth_cmd = 0.0f
-) {
+) noexcept {
     std::fill(out_obs, out_obs + 65, 0.0f);
     for (int j = 0; j < 3; ++j) {
         out_obs[j] = gyro[j];
@@ -315,9 +317,6 @@ inline void assemble_velocity_obs_65(
 }
 
 // Zero-allocation 5-tick proprioception ring buffer for Universal DuckMotion v7 (330-D -> 15-D).
-// Matches Python `ProprioHistoryBuffer` and `UniversalDuckMotionPlayer` bit-for-bit:
-//   - Slot 0 = oldest tick (t-4), Slot 4 = newest tick (t)
-//   - On first tick after reset(), broadcasts the initial 51-D tick across all 5 slots.
 struct ProprioHistory5 {
     static constexpr size_t HISTORY_LEN = 5;
     static constexpr size_t PROPRIO_DIM = 51;
@@ -327,7 +326,7 @@ struct ProprioHistory5 {
     std::array<float, HISTORY_LEN * PROPRIO_DIM> buf{};
     bool primed{false};
 
-    void reset() {
+    void reset() noexcept {
         buf.fill(0.0f);
         primed = false;
     }
@@ -339,16 +338,16 @@ struct ProprioHistory5 {
         const float qvel[15],
         const float last_action[15],
         const HardwareCalibrationData& calib
-    ) {
+    ) noexcept {
         std::array<float, PROPRIO_DIM> tick{};
         for (int j = 0; j < 3; ++j) {
-            tick[j] = gyro[j];
-            tick[3 + j] = grav[j];
+            tick[static_cast<size_t>(j)] = gyro[j];
+            tick[static_cast<size_t>(3 + j)] = grav[j];
         }
         for (int j = 0; j < 15; ++j) {
-            tick[6 + j] = (qpos_raw[j] - calib.joint_zero_offsets_rad[j]) - MOUTH_V1_DEFAULT_QPOS[j];
-            tick[21 + j] = qvel[j];
-            tick[36 + j] = last_action[j];
+            tick[static_cast<size_t>(6 + j)] = (qpos_raw[j] - calib.joint_zero_offsets_rad[j]) - MOUTH_V1_DEFAULT_QPOS[j];
+            tick[static_cast<size_t>(21 + j)] = qvel[j];
+            tick[static_cast<size_t>(36 + j)] = last_action[j];
         }
         if (!primed) {
             for (size_t s = 0; s < HISTORY_LEN; ++s) {
@@ -361,32 +360,207 @@ struct ProprioHistory5 {
         }
     }
 
-    // Strictly read-only assembly of 330-D Universal DuckMotion v7 observation (never mutates history).
-    void pack_obs_330(const float cmd_75[CMD_DIM], float out_obs[OBS_DIM]) const {
+    void pack_obs_330(const float cmd_75[CMD_DIM], float out_obs[OBS_DIM]) const noexcept {
         std::copy(buf.begin(), buf.end(), out_obs);
         std::copy(cmd_75, cmd_75 + CMD_DIM, out_obs + HISTORY_LEN * PROPRIO_DIM);
     }
 };
 
-// Compute calibrated, slew-clamped 15-DOF XL330 servo targets from raw ONNX actions.
+// Compute hard-joint-limit-clamped, calibrated, slew-limited 15-DOF XL330 servo targets from raw ONNX actions.
+// Enforces MOUTH_V1_Q_MIN..MOUTH_V1_Q_MAX BEFORE and AFTER applying joint_zero_offsets_rad so no OOD action
+// can ever drive an XL330 into a 3D-printed mechanical hard stop.
 inline void compute_calibrated_targets_15(
     const float raw_action[15],
     const float prev_target[15],
     const HardwareCalibrationData& calib,
     float action_scale,
     float max_slew_rad,
-    float out_target[15]
-) {
+    float out_target[15],
+    bool* out_limit_clipped = nullptr,
+    bool enforce_hard_limits = true
+) noexcept {
+    bool clipped = false;
     for (int j = 0; j < 15; ++j) {
-        const float desired = MOUTH_V1_DEFAULT_QPOS[j] + action_scale * raw_action[j] + calib.joint_zero_offsets_rad[j];
-        if (max_slew_rad > 0.0f) {
-            const float delta = std::clamp(desired - prev_target[j], -max_slew_rad, max_slew_rad);
-            out_target[j] = prev_target[j] + delta;
-        } else {
-            out_target[j] = desired;
+        const float act_j = std::isfinite(raw_action[j]) ? raw_action[j] : 0.0f;
+        float desired_phys = MOUTH_V1_DEFAULT_QPOS[j] + action_scale * act_j;
+        if (enforce_hard_limits) {
+            const float c1 = std::clamp(desired_phys, MOUTH_V1_Q_MIN[j], MOUTH_V1_Q_MAX[j]);
+            if (c1 != desired_phys) clipped = true;
+            desired_phys = c1;
         }
+        float desired = desired_phys + calib.joint_zero_offsets_rad[j];
+        if (enforce_hard_limits) {
+            const float c2 = std::clamp(desired, MOUTH_V1_Q_MIN[j], MOUTH_V1_Q_MAX[j]);
+            if (c2 != desired) clipped = true;
+            desired = c2;
+        }
+        float out_j = desired;
+        if (max_slew_rad > 0.0f) {
+            const float prev_j = std::isfinite(prev_target[j]) ? prev_target[j] : MOUTH_V1_DEFAULT_QPOS[j];
+            const float delta = std::clamp(desired - prev_j, -max_slew_rad, max_slew_rad);
+            out_j = prev_j + delta;
+        }
+        if (enforce_hard_limits) {
+            const float c3 = std::clamp(out_j, MOUTH_V1_Q_MIN[j], MOUTH_V1_Q_MAX[j]);
+            if (c3 != out_j) clipped = true;
+            out_j = c3;
+        }
+        out_target[j] = out_j;
+    }
+    if (out_limit_clipped != nullptr) {
+        *out_limit_clipped = clipped;
     }
 }
+
+/// Hardware Day-1 bench pre-flight sanity verifier (`robotd --preflight`).
+/// Always disables torque first; returns true ONLY when all 15 servos, battery, thermals,
+/// encoder zero offsets, and IMU gravity norm/tilt pass strict safety thresholds.
+struct PreflightReport {
+    bool passed{false};
+    bool torque_disabled{false};
+    bool transport_connected{false};
+    int servos_present{0};
+    bool sensor_valid{false};
+    float battery_volts{0.0f};
+    float max_temp_c{0.0f};
+    int hw_error_count{0};
+    float max_zero_offset_err_deg{0.0f};
+    float grav_norm{0.0f};
+    float tilt_deg{180.0f};
+    std::string failure_reason;
+};
+
+inline PreflightReport run_preflight_check(
+    HardwareTransport& transport,
+    const HardwareCalibrationData& calib
+) {
+    PreflightReport rep{};
+    rep.transport_connected = transport.is_connected();
+    if (!rep.transport_connected) {
+        rep.failure_reason = "transport_disconnected";
+        return rep;
+    }
+    rep.torque_disabled = transport.set_torque_enable(false);
+    if (!rep.torque_disabled) {
+        rep.failure_reason = "failed_to_disable_torque";
+        return rep;
+    }
+    std::array<bool, MICRODUCK_NUM_DOFS> present{};
+    const bool all_ping = transport.ping_servos(present);
+    for (bool ok : present) {
+        if (ok) ++rep.servos_present;
+    }
+    if (!all_ping || rep.servos_present != MICRODUCK_NUM_DOFS) {
+        rep.failure_reason = "missing_servos(" + std::to_string(rep.servos_present) + "/15)";
+        return rep;
+    }
+    HalSensorFrame sf{};
+    rep.sensor_valid = transport.read_sensors(sf) && sf.valid;
+    if (!rep.sensor_valid) {
+        rep.failure_reason = "sensor_read_failed";
+        return rep;
+    }
+    rep.battery_volts = sf.battery_volts;
+    if (!std::isfinite(sf.battery_volts) || sf.battery_volts < 7.0f) {
+        rep.failure_reason = "low_battery_volts";
+        return rep;
+    }
+    float max_t = 0.0f;
+    int hw_errs = 0;
+    float max_off_deg = 0.0f;
+    for (int j = 0; j < MICRODUCK_NUM_DOFS; ++j) {
+        if (!std::isfinite(sf.joint_pos[static_cast<size_t>(j)]) || !std::isfinite(sf.servo_temp_c[static_cast<size_t>(j)])) {
+            rep.failure_reason = "non_finite_servo_telemetry";
+            return rep;
+        }
+        max_t = std::max(max_t, sf.servo_temp_c[static_cast<size_t>(j)]);
+        if (sf.servo_hw_error[static_cast<size_t>(j)] != 0u) ++hw_errs;
+        const float expected_q = MOUTH_V1_DEFAULT_QPOS[static_cast<size_t>(j)] + calib.joint_zero_offsets_rad[static_cast<size_t>(j)];
+        const float err_deg = std::fabs(sf.joint_pos[static_cast<size_t>(j)] - expected_q) * 57.2957795f;
+        max_off_deg = std::max(max_off_deg, err_deg);
+    }
+    rep.max_temp_c = max_t;
+    rep.hw_error_count = hw_errs;
+    rep.max_zero_offset_err_deg = max_off_deg;
+    if (max_t >= 50.0f) {
+        rep.failure_reason = "high_servo_temperature";
+        return rep;
+    }
+    if (hw_errs > 0) {
+        rep.failure_reason = "servo_hw_error_flags_nonzero";
+        return rep;
+    }
+    if (max_off_deg > 15.0f) {
+        rep.failure_reason = "encoder_zero_offset_mismatch";
+        return rep;
+    }
+    float grav[3] = {sf.grav[0], sf.grav[1], sf.grav[2]};
+    rep.grav_norm = std::sqrt(grav[0] * grav[0] + grav[1] * grav[1] + grav[2] * grav[2]);
+    if (!std::isfinite(rep.grav_norm) || rep.grav_norm < 0.92f || rep.grav_norm > 1.08f) {
+        rep.failure_reason = "imu_gravity_norm_out_of_range";
+        return rep;
+    }
+    calib.apply_imu_bias(grav);
+    rep.tilt_deg = compute_tilt_deg_from_grav(grav);
+    if (!std::isfinite(rep.tilt_deg) || rep.tilt_deg >= 5.0f) {
+        rep.failure_reason = "robot_not_level_for_preflight";
+        return rep;
+    }
+    rep.passed = true;
+    return rep;
+}
+
+/// C++20 Temporal Action Ensembler matching Python `TemporalActionEnsembler` (exponential weighting over overlapping chunks).
+class TemporalActionEnsemblerCpp {
+public:
+    TemporalActionEnsemblerCpp(size_t chunk_len = 8, size_t act_dim = 15, float k_decay = 0.08f)
+        : chunk_len_(std::max<size_t>(1, chunk_len)),
+          act_dim_(std::max<size_t>(1, act_dim)),
+          k_decay_(k_decay) {
+        reset();
+    }
+
+    void reset() {
+        history_.clear();
+    }
+
+    void push_chunk(const float* chunk_flat, size_t n_elems) {
+        if (n_elems < chunk_len_ * act_dim_) return;
+        std::vector<float> c(chunk_flat, chunk_flat + chunk_len_ * act_dim_);
+        history_.push_back(std::move(c));
+        if (history_.size() > chunk_len_) {
+            history_.erase(history_.begin());
+        }
+    }
+
+    bool compute_action(float* out_act, size_t n_act) const noexcept {
+        if (history_.empty() || n_act < act_dim_) return false;
+        std::fill(out_act, out_act + act_dim_, 0.0f);
+        float w_sum = 0.0f;
+        const size_t n_hist = history_.size();
+        for (size_t i = 0; i < n_hist; ++i) {
+            const size_t age = (n_hist - 1u) - i; // newest chunk has age 0 -> index 0
+            if (age >= chunk_len_) continue;
+            const float w = std::exp(-k_decay_ * static_cast<float>(age));
+            const float* row = history_[i].data() + age * act_dim_;
+            for (size_t j = 0; j < act_dim_; ++j) {
+                out_act[j] += w * row[j];
+            }
+            w_sum += w;
+        }
+        if (w_sum <= 1e-8f) return false;
+        for (size_t j = 0; j < act_dim_; ++j) {
+            out_act[j] /= w_sum;
+        }
+        return true;
+    }
+
+private:
+    size_t chunk_len_{8};
+    size_t act_dim_{15};
+    float k_decay_{0.08f};
+    std::vector<std::vector<float>> history_;
+};
 
 // Zero-allocation-per-step C++20 ONNX Runtime runner for Core-3 SCHED_FIFO motor control.
 class OnnxPolicyRunner {
@@ -400,8 +574,9 @@ public:
 
         std::vector<std::string> candidates;
         if (!explicit_lib_path.empty()) candidates.push_back(explicit_lib_path);
-        if (const char* env_p = std::getenv("MICRODUCK_ORT_LIB"); env_p && env_p[0] != '\0') {
-            candidates.emplace_back(env_p);
+        const std::string env_p = get_env_safe("MICRODUCK_ORT_LIB");
+        if (!env_p.empty()) {
+            candidates.push_back(env_p);
         }
 #ifdef _WIN32
         auto utf8_to_wide = [](const std::string& s) -> std::wstring {
@@ -516,7 +691,6 @@ public:
             input_dims_ = {1, static_cast<int64_t>(obs_dim_)};
             output_dims_ = {1, static_cast<int64_t>(act_dim_)};
 
-            // Pre-allocate Ort::MemoryInfo, Ort::RunOptions, and tensor views ONCE for true zero-alloc 50 Hz infer()!
             mem_info_ = std::make_unique<Ort::MemoryInfo>(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault));
             run_opts_ = std::make_unique<Ort::RunOptions>(nullptr);
             in_tensor_ = std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
@@ -541,33 +715,166 @@ public:
 #endif
     }
 
-    bool is_onnx_active() const { return loaded_; }
-    size_t obs_dim() const { return obs_dim_; }
-    size_t act_dim() const { return act_dim_; }
+    bool is_onnx_active() const noexcept { return loaded_; }
+    size_t obs_dim() const noexcept { return obs_dim_; }
+    size_t act_dim() const noexcept { return act_dim_; }
 
-    void infer(const float* obs, size_t n_obs, float* out_action, size_t n_act) {
+    /// Strictly noexcept RT inference: catches any Ort::Exception instead of invoking std::terminate().
+    bool infer(const float* obs, size_t n_obs, float* out_action, size_t n_act) noexcept {
         const size_t copy_in = std::min(n_obs, input_buf_.size());
         std::fill(input_buf_.begin(), input_buf_.end(), 0.0f);
         for (size_t i = 0; i < copy_in; ++i) {
+            if (!std::isfinite(obs[i])) {
+                std::fill(out_action, out_action + n_act, 0.0f);
+                return false;
+            }
             input_buf_[i] = obs[i];
         }
 
 #ifdef MICRODUCK_WITH_ONNXRUNTIME
         if (loaded_ && session_ && in_tensor_ && out_tensor_ && run_opts_) {
-            session_->Run(*run_opts_, in_names_.data(), in_tensor_.get(), 1, out_names_.data(), out_tensor_.get(), 1);
-            const size_t copy_out = std::min(n_act, output_buf_.size());
-            for (size_t i = 0; i < copy_out; ++i) {
-                out_action[i] = output_buf_[i];
+            try {
+                session_->Run(*run_opts_, in_names_.data(), in_tensor_.get(), 1, out_names_.data(), out_tensor_.get(), 1);
+                const size_t copy_out = std::min(n_act, output_buf_.size());
+                bool all_ok = true;
+                for (size_t i = 0; i < copy_out; ++i) {
+                    const float v = output_buf_[i];
+                    if (!std::isfinite(v)) {
+                        all_ok = false;
+                        out_action[i] = 0.0f;
+                    } else {
+                        out_action[i] = v;
+                    }
+                }
+                return all_ok;
+            } catch (...) {
+                std::fill(out_action, out_action + n_act, 0.0f);
+                return false;
             }
-            return;
         }
 #endif
-        for (size_t i = 0; i < n_act; ++i) {
-            out_action[i] = 0.0f;
-        }
+        std::fill(out_action, out_action + n_act, 0.0f);
+        return true;
     }
 
-    // Verify calibration math, MuJoCo end-to-end obs/target math, AND native C++ ONNX outputs against golden JSON.
+    // Dual/multi-input C++20 ACT Visuomotor Runner (`rgb [1,3,64,64]` + optional `proprio [1,P]` -> `action_chunk [1,H,A]`).
+    class ActOnnxRunner {
+    public:
+        bool load(const std::string& onnx_path, const std::string& ort_lib_path = "") {
+#ifdef MICRODUCK_WITH_ONNXRUNTIME
+            if (!OnnxPolicyRunner::init_ort_runtime(ort_lib_path)) return false;
+            try {
+                env_ = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "microduck_act");
+                Ort::SessionOptions opts;
+                opts.SetIntraOpNumThreads(1);
+                opts.SetInterOpNumThreads(1);
+                opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+#ifdef _WIN32
+                const int wn = MultiByteToWideChar(CP_UTF8, 0, onnx_path.c_str(), static_cast<int>(onnx_path.size()), nullptr, 0);
+                std::wstring wpath(static_cast<size_t>(std::max(0, wn)), L'\0');
+                if (wn > 0) MultiByteToWideChar(CP_UTF8, 0, onnx_path.c_str(), static_cast<int>(onnx_path.size()), wpath.data(), wn);
+                else wpath.assign(onnx_path.begin(), onnx_path.end());
+                session_ = std::make_unique<Ort::Session>(*env_, wpath.c_str(), opts);
+#else
+                session_ = std::make_unique<Ort::Session>(*env_, onnx_path.c_str(), opts);
+#endif
+                Ort::AllocatorWithDefaultOptions alloc;
+                const size_t n_in = session_->GetInputCount();
+                if (n_in < 1 || n_in > 2) return false;
+                in_names_str_.clear();
+                in_names_.clear();
+                in_shapes_.clear();
+                in_bufs_.clear();
+                for (size_t i = 0; i < n_in; ++i) {
+                    in_names_str_.push_back(session_->GetInputNameAllocated(i, alloc).get());
+                    auto shp = session_->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
+                    size_t elems = 1;
+                    for (auto& d : shp) {
+                        if (d <= 0) d = 1;
+                        elems *= static_cast<size_t>(d);
+                    }
+                    in_shapes_.push_back(shp);
+                    in_bufs_.emplace_back(elems, 0.0f);
+                }
+                for (const auto& s : in_names_str_) in_names_.push_back(s.c_str());
+
+                out_name_str_ = session_->GetOutputNameAllocated(0, alloc).get();
+                out_name_ptr_[0] = out_name_str_.c_str();
+                out_shape_ = session_->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+                size_t out_elems = 1;
+                for (auto& d : out_shape_) {
+                    if (d <= 0) d = 1;
+                    out_elems *= static_cast<size_t>(d);
+                }
+                out_buf_.assign(out_elems, 0.0f);
+                mem_info_ = std::make_unique<Ort::MemoryInfo>(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault));
+                run_opts_ = std::make_unique<Ort::RunOptions>(nullptr);
+                loaded_ = true;
+                return true;
+            } catch (...) {
+                loaded_ = false;
+                return false;
+            }
+#else
+            (void)onnx_path;
+            (void)ort_lib_path;
+            return false;
+#endif
+        }
+
+        size_t num_inputs() const noexcept { return in_bufs_.size(); }
+        size_t input_elems(size_t idx) const noexcept { return (idx < in_bufs_.size()) ? in_bufs_[idx].size() : 0; }
+        size_t output_elems() const noexcept { return out_buf_.size(); }
+
+        bool infer_multi(const std::vector<std::vector<float>>& inputs, std::vector<float>& out_flat) noexcept {
+#ifdef MICRODUCK_WITH_ONNXRUNTIME
+            if (!loaded_ || !session_ || inputs.size() != in_bufs_.size()) return false;
+            try {
+                std::vector<Ort::Value> in_tensors;
+                in_tensors.reserve(in_bufs_.size());
+                for (size_t i = 0; i < in_bufs_.size(); ++i) {
+                    if (inputs[i].size() != in_bufs_[i].size()) return false;
+                    std::copy(inputs[i].begin(), inputs[i].end(), in_bufs_[i].begin());
+                    in_tensors.push_back(Ort::Value::CreateTensor<float>(
+                        *mem_info_, in_bufs_[i].data(), in_bufs_[i].size(), in_shapes_[i].data(), in_shapes_[i].size()));
+                }
+                Ort::Value out_t = Ort::Value::CreateTensor<float>(
+                    *mem_info_, out_buf_.data(), out_buf_.size(), out_shape_.data(), out_shape_.size());
+                session_->Run(*run_opts_, in_names_.data(), in_tensors.data(), in_tensors.size(), out_name_ptr_.data(), &out_t, 1);
+                out_flat = out_buf_;
+                for (float v : out_flat) {
+                    if (!std::isfinite(v)) return false;
+                }
+                return true;
+            } catch (...) {
+                return false;
+            }
+#else
+            (void)inputs;
+            (void)out_flat;
+            return false;
+#endif
+        }
+
+    private:
+        bool loaded_{false};
+        std::vector<std::string> in_names_str_;
+        std::vector<const char*> in_names_;
+        std::vector<std::vector<int64_t>> in_shapes_;
+        std::vector<std::vector<float>> in_bufs_;
+        std::string out_name_str_;
+        std::array<const char*, 1> out_name_ptr_{nullptr};
+        std::vector<int64_t> out_shape_;
+        std::vector<float> out_buf_;
+#ifdef MICRODUCK_WITH_ONNXRUNTIME
+        std::unique_ptr<Ort::Env> env_;
+        std::unique_ptr<Ort::Session> session_;
+        std::unique_ptr<Ort::MemoryInfo> mem_info_;
+        std::unique_ptr<Ort::RunOptions> run_opts_;
+#endif
+    };
+
+    // Strict RFC-8259 JSON verification of calibration, MuJoCo E2E, v7 330-D E2E, 1D policies, AND multi-input ACT policies.
     static bool verify_golden_json(
         const std::string& golden_path,
         bool require_onnx = false,
@@ -584,7 +891,13 @@ public:
         ss << in.rdbuf();
         const std::string text = ss.str();
 
-        // Resolve repo root relative to golden_path (e.g., <repo>/tests/golden_vectors/file.json)
+        json::Value root;
+        std::string perr;
+        if (!json::parse(text, root, perr) || !root.is_object()) {
+            std::cerr << "[robotd] ERROR: malformed golden JSON '" << golden_path << "': " << perr << "\n";
+            return false;
+        }
+
         namespace fs = std::filesystem;
         fs::path gpath = fs::absolute(fs::path(golden_path));
         fs::path repo_root = gpath.parent_path();
@@ -598,99 +911,6 @@ public:
             return rel;
         };
 
-        auto parse_float_array_from = [&](const std::string& block, const std::string& key, std::vector<float>& out) -> bool {
-            out.clear();
-            const std::string k = "\"" + key + "\"";
-            const size_t pos = block.find(k);
-            if (pos == std::string::npos) return false;
-            const size_t lb = block.find('[', pos + k.size());
-            const size_t rb = (lb != std::string::npos) ? block.find(']', lb + 1) : std::string::npos;
-            if (lb == std::string::npos || rb == std::string::npos || rb <= lb) return false;
-            const char* cur = block.c_str() + lb + 1;
-            const char* end = block.c_str() + rb;
-            while (cur < end) {
-                while (cur < end && (std::isspace(static_cast<unsigned char>(*cur)) || *cur == ',')) ++cur;
-                if (cur >= end) break;
-                char* nxt = nullptr;
-                const float v = std::strtof(cur, &nxt);
-                if (nxt == cur) break;
-                out.push_back(v);
-                cur = nxt;
-            }
-            return !out.empty();
-        };
-
-        // 1. Calibration cases
-        const size_t cal_pos = text.find("\"calibration_cases\"");
-        const size_t e2e_pos = text.find("\"mujoco_e2e_cases\"");
-        const size_t v7_e2e_pos = text.find("\"v7_history_e2e_cases\"");
-        const size_t pol_pos = text.find("\"policies\"");
-        if (cal_pos == std::string::npos) {
-            std::cerr << "[robotd] ERROR: missing calibration_cases in golden JSON\n";
-            return false;
-        }
-        const size_t cal_arr_start = text.find('[', cal_pos);
-        const size_t cal_section_end = (e2e_pos != std::string::npos) ? e2e_pos : (pol_pos != std::string::npos ? pol_pos : text.size());
-
-        int cal_checked = 0;
-        float max_cal_err = 0.0f;
-        float max_tilt_err = 0.0f;
-        size_t scan = cal_arr_start;
-        while (scan < cal_section_end) {
-            const size_t ob = text.find('{', scan);
-            if (ob == std::string::npos || ob >= cal_section_end) break;
-            const size_t cb = text.find('}', ob);
-            if (cb == std::string::npos || cb >= cal_section_end) break;
-            const std::string blk = text.substr(ob, cb - ob + 1);
-            scan = cb + 1;
-
-            HardwareCalibrationData cal{};
-            HardwareCalibrationData::parse_scalar_after_key(blk, "roll_bias_rad", cal.imu_roll_bias_rad);
-            HardwareCalibrationData::parse_scalar_after_key(blk, "pitch_bias_rad", cal.imu_pitch_bias_rad);
-            std::vector<float> gb, gi, wi, ge, we;
-            if (!parse_float_array_from(blk, "gyro_bias", gb) || gb.size() < 3) continue;
-            if (!parse_float_array_from(blk, "grav_in", gi) || gi.size() < 3) continue;
-            if (!parse_float_array_from(blk, "gyro_in", wi) || wi.size() < 3) continue;
-            if (!parse_float_array_from(blk, "grav_expected", ge) || ge.size() < 3) continue;
-            if (!parse_float_array_from(blk, "gyro_expected", we) || we.size() < 3) continue;
-
-            for (int k = 0; k < 3; ++k) cal.imu_gyro_bias_rad_s[k] = gb[k];
-            float g[3] = {gi[0], gi[1], gi[2]};
-            float w[3] = {wi[0], wi[1], wi[2]};
-            cal.apply_imu_bias(g);
-            cal.apply_gyro_bias(w);
-
-            auto update_abs_err = [](float got, float exp, float& max_err) -> bool {
-                if (!std::isfinite(got) || !std::isfinite(exp)) return false;
-                const float d = std::fabs(got - exp);
-                if (!std::isfinite(d)) return false;
-                if (d > max_err) max_err = d;
-                return true;
-            };
-            for (int k = 0; k < 3; ++k) {
-                if (!update_abs_err(g[k], ge[k], max_cal_err) || !update_abs_err(w[k], we[k], max_cal_err)) {
-                    std::cerr << "[robotd] FAIL golden calibration parity: non-finite value detected!\n";
-                    return false;
-                }
-            }
-            float tilt_exp = 0.0f;
-            if (HardwareCalibrationData::parse_scalar_after_key(blk, "tilt_deg_expected", tilt_exp)) {
-                const float tilt_got = compute_tilt_deg_from_grav(g);
-                if (!update_abs_err(tilt_got, tilt_exp, max_tilt_err)) {
-                    std::cerr << "[robotd] FAIL golden calibration parity: non-finite tilt detected!\n";
-                    return false;
-                }
-            }
-            ++cal_checked;
-        }
-        if (cal_checked == 0 || !std::isfinite(max_cal_err) || !std::isfinite(max_tilt_err) || max_cal_err > tol || max_tilt_err > tilt_tol_deg) {
-            std::cerr << "[robotd] FAIL golden calibration parity: checked=" << cal_checked
-                      << " max_err=" << max_cal_err << " max_tilt_err=" << max_tilt_err << "\n";
-            return false;
-        }
-        std::cout << "[robotd] PASS golden calibration parity (" << cal_checked
-                  << " cases, max_err=" << max_cal_err << ", max_tilt_err=" << max_tilt_err << " deg)\n";
-
         auto update_abs_err = [](float got, float exp, float& max_err) -> bool {
             if (!std::isfinite(got) || !std::isfinite(exp)) return false;
             const float d = std::fabs(got - exp);
@@ -699,69 +919,99 @@ public:
             return true;
         };
 
-        // 2. MuJoCo End-to-End Parity Cases (quat -> grav -> calib -> obs_65 -> [C++ ORT infer] -> target_qpos_15)
-        const bool ort_ready_e2e = init_ort_runtime(ort_lib_path);
-        OnnxPolicyRunner vel_e2e_runner;
-        bool vel_e2e_loaded = false;
-        if (ort_ready_e2e) {
-            vel_e2e_loaded = vel_e2e_runner.load(resolve_model_path("models/official_pollen_v2026_12/velocity_mouth_v1.onnx"), ort_lib_path);
-        }
-        if (require_onnx && !vel_e2e_loaded) {
-            std::cerr << "[robotd] FAIL --require-onnx set, but velocity_mouth_v1.onnx could not be loaded for E2E parity!\n";
+        const auto* schema_v = root.get("schema");
+        const std::string schema = (schema_v && schema_v->is_string()) ? schema_v->as_string() : "";
+        const bool is_v3_plus = (schema == "microduck-golden-vectors-v3" || schema == "microduck-golden-vectors-v4");
+
+        // 1. Calibration cases
+        const auto* cal_arr_v = root.get("calibration_cases");
+        if (!cal_arr_v || !cal_arr_v->is_array()) {
+            std::cerr << "[robotd] ERROR: missing calibration_cases array in golden JSON\n";
             return false;
         }
-        if (e2e_pos == std::string::npos) {
-            std::cerr << "[robotd] FAIL missing \"mujoco_e2e_cases\" section in golden JSON!\n";
+        int cal_checked = 0;
+        float max_cal_err = 0.0f;
+        float max_tilt_err = 0.0f;
+        for (const auto& item : cal_arr_v->as_array()) {
+            if (!item.is_object()) return false;
+            HardwareCalibrationData cal{};
+            if (const auto* r = item.get("roll_bias_rad"); r && r->is_number()) cal.imu_roll_bias_rad = r->as_float();
+            if (const auto* p = item.get("pitch_bias_rad"); p && p->is_number()) cal.imu_pitch_bias_rad = p->as_float();
+            std::vector<float> gb, gi, wi, ge, we;
+            if (!item.get("gyro_bias") || !item.get("gyro_bias")->extract_float_array(gb) || gb.size() < 3) return false;
+            if (!item.get("grav_in") || !item.get("grav_in")->extract_float_array(gi) || gi.size() < 3) return false;
+            if (!item.get("gyro_in") || !item.get("gyro_in")->extract_float_array(wi) || wi.size() < 3) return false;
+            if (!item.get("grav_expected") || !item.get("grav_expected")->extract_float_array(ge) || ge.size() < 3) return false;
+            if (!item.get("gyro_expected") || !item.get("gyro_expected")->extract_float_array(we) || we.size() < 3) return false;
+
+            for (int k = 0; k < 3; ++k) cal.imu_gyro_bias_rad_s[static_cast<size_t>(k)] = gb[static_cast<size_t>(k)];
+            float g[3] = {gi[0], gi[1], gi[2]};
+            float w[3] = {wi[0], wi[1], wi[2]};
+            cal.apply_imu_bias(g);
+            cal.apply_gyro_bias(w);
+            for (int k = 0; k < 3; ++k) {
+                if (!update_abs_err(g[k], ge[static_cast<size_t>(k)], max_cal_err)
+                    || !update_abs_err(w[k], we[static_cast<size_t>(k)], max_cal_err)) return false;
+            }
+            if (const auto* te = item.get("tilt_deg_expected"); te && te->is_number()) {
+                if (!update_abs_err(compute_tilt_deg_from_grav(g), te->as_float(), max_tilt_err)) return false;
+            }
+            ++cal_checked;
+        }
+        if (cal_checked == 0 || max_cal_err > tol || max_tilt_err > tilt_tol_deg) {
+            std::cerr << "[robotd] FAIL golden calibration parity: checked=" << cal_checked
+                      << " max_err=" << max_cal_err << " max_tilt_err=" << max_tilt_err << "\n";
+            return false;
+        }
+        std::cout << "[robotd] PASS golden calibration parity (" << cal_checked
+                  << " cases, max_err=" << max_cal_err << ", max_tilt_err=" << max_tilt_err << " deg)\n";
+
+        // 2. MuJoCo End-to-End 65-D Parity Cases
+        const bool ort_ready = init_ort_runtime(ort_lib_path);
+        OnnxPolicyRunner vel_e2e_runner;
+        bool vel_e2e_loaded = ort_ready && vel_e2e_runner.load(resolve_model_path("models/official_pollen_v2026_12/velocity_mouth_v1.onnx"), ort_lib_path);
+        if (require_onnx && !vel_e2e_loaded) {
+            std::cerr << "[robotd] FAIL --require-onnx set, but velocity_mouth_v1.onnx could not be loaded!\n";
+            return false;
+        }
+        const auto* e2e_arr_v = root.get("mujoco_e2e_cases");
+        if (!e2e_arr_v || !e2e_arr_v->is_array()) {
+            std::cerr << "[robotd] FAIL missing mujoco_e2e_cases array!\n";
             return false;
         }
         {
-            const size_t e2e_end = (v7_e2e_pos != std::string::npos && v7_e2e_pos > e2e_pos)
-                ? v7_e2e_pos
-                : ((pol_pos != std::string::npos && pol_pos > e2e_pos) ? pol_pos : text.size());
-            size_t escan = text.find('[', e2e_pos);
             int e2e_checked = 0;
             float max_e2e_err = 0.0f;
-            while (escan != std::string::npos && escan < e2e_end) {
-                const size_t ob = text.find('{', escan);
-                if (ob == std::string::npos || ob >= e2e_end) break;
-                const size_t cb = text.find('}', ob);
-                if (cb == std::string::npos || cb >= e2e_end) break;
-                const std::string blk = text.substr(ob, cb - ob + 1);
-                escan = cb + 1;
-
+            for (const auto& item : e2e_arr_v->as_array()) {
                 std::vector<float> q_wxyz, gyro, qpos, qvel, last_act, cmd3, zoff, grav_exp, obs_exp, raw_act_exp, tgt_exp;
-                if (!parse_float_array_from(blk, "quat_wxyz", q_wxyz) || q_wxyz.size() < 4) continue;
-                if (!parse_float_array_from(blk, "gyro", gyro) || gyro.size() < 3) continue;
-                if (!parse_float_array_from(blk, "qpos_15", qpos) || qpos.size() < 15) continue;
-                if (!parse_float_array_from(blk, "qvel_15", qvel) || qvel.size() < 15) continue;
-                if (!parse_float_array_from(blk, "last_action_15", last_act) || last_act.size() < 15) continue;
-                if (!parse_float_array_from(blk, "cmd_vel", cmd3) || cmd3.size() < 3) continue;
-                if (!parse_float_array_from(blk, "joint_zero_offsets_rad", zoff) || zoff.size() < 15) continue;
-                if (!parse_float_array_from(blk, "expected_grav", grav_exp) || grav_exp.size() < 3) continue;
-                if (!parse_float_array_from(blk, "expected_obs_65", obs_exp) || obs_exp.size() < 65) continue;
-                if (!parse_float_array_from(blk, "expected_raw_action_15", raw_act_exp) || raw_act_exp.size() < 15) continue;
-                if (!parse_float_array_from(blk, "expected_target_qpos_15", tgt_exp) || tgt_exp.size() < 15) continue;
+                if (!item.get("quat_wxyz") || !item.get("quat_wxyz")->extract_float_array(q_wxyz) || q_wxyz.size() < 4) return false;
+                if (!item.get("gyro") || !item.get("gyro")->extract_float_array(gyro) || gyro.size() < 3) return false;
+                if (!item.get("qpos_15") || !item.get("qpos_15")->extract_float_array(qpos) || qpos.size() < 15) return false;
+                if (!item.get("qvel_15") || !item.get("qvel_15")->extract_float_array(qvel) || qvel.size() < 15) return false;
+                if (!item.get("last_action_15") || !item.get("last_action_15")->extract_float_array(last_act) || last_act.size() < 15) return false;
+                if (!item.get("cmd_vel") || !item.get("cmd_vel")->extract_float_array(cmd3) || cmd3.size() < 3) return false;
+                if (!item.get("joint_zero_offsets_rad") || !item.get("joint_zero_offsets_rad")->extract_float_array(zoff) || zoff.size() < 15) return false;
+                if (!item.get("expected_grav") || !item.get("expected_grav")->extract_float_array(grav_exp) || grav_exp.size() < 3) return false;
+                if (!item.get("expected_obs_65") || !item.get("expected_obs_65")->extract_float_array(obs_exp) || obs_exp.size() < 65) return false;
+                if (!item.get("expected_raw_action_15") || !item.get("expected_raw_action_15")->extract_float_array(raw_act_exp) || raw_act_exp.size() < 15) return false;
+                if (!item.get("expected_target_qpos_15") || !item.get("expected_target_qpos_15")->extract_float_array(tgt_exp) || tgt_exp.size() < 15) return false;
 
                 HardwareCalibrationData cal{};
-                HardwareCalibrationData::parse_scalar_after_key(blk, "roll_bias_rad", cal.imu_roll_bias_rad);
-                HardwareCalibrationData::parse_scalar_after_key(blk, "pitch_bias_rad", cal.imu_pitch_bias_rad);
+                if (const auto* r = item.get("roll_bias_rad"); r && r->is_number()) cal.imu_roll_bias_rad = r->as_float();
+                if (const auto* p = item.get("pitch_bias_rad"); p && p->is_number()) cal.imu_pitch_bias_rad = p->as_float();
                 float mouth_cmd = 0.0f;
-                HardwareCalibrationData::parse_scalar_after_key(blk, "mouth_cmd", mouth_cmd);
+                if (const auto* mc = item.get("mouth_cmd"); mc && mc->is_number()) mouth_cmd = mc->as_float();
                 std::vector<float> gbias;
-                if (parse_float_array_from(blk, "gyro_bias", gbias) && gbias.size() >= 3) {
-                    for (int k = 0; k < 3; ++k) cal.imu_gyro_bias_rad_s[k] = gbias[k];
+                if (item.get("gyro_bias") && item.get("gyro_bias")->extract_float_array(gbias) && gbias.size() >= 3) {
+                    for (int k = 0; k < 3; ++k) cal.imu_gyro_bias_rad_s[static_cast<size_t>(k)] = gbias[static_cast<size_t>(k)];
                 }
-                for (int j = 0; j < 15; ++j) cal.joint_zero_offsets_rad[j] = zoff[j];
+                for (int j = 0; j < 15; ++j) cal.joint_zero_offsets_rad[static_cast<size_t>(j)] = zoff[static_cast<size_t>(j)];
 
                 float g_got[3];
                 project_gravity_from_quat_wxyz(q_wxyz.data(), g_got);
                 for (int k = 0; k < 3; ++k) {
-                    if (!update_abs_err(g_got[k], grav_exp[k], max_e2e_err)) {
-                        std::cerr << "[robotd] FAIL golden MuJoCo E2E parity: non-finite gravity!\n";
-                        return false;
-                    }
+                    if (!update_abs_err(g_got[k], grav_exp[static_cast<size_t>(k)], max_e2e_err)) return false;
                 }
-
                 float g_cal[3] = {g_got[0], g_got[1], g_got[2]};
                 float w_cal[3] = {gyro[0], gyro[1], gyro[2]};
                 cal.apply_imu_bias(g_cal);
@@ -769,102 +1019,70 @@ public:
                 float obs65[65];
                 assemble_velocity_obs_65(w_cal, g_cal, qpos.data(), qvel.data(), last_act.data(), cmd3.data(), cal, obs65, mouth_cmd);
                 for (int k = 0; k < 65; ++k) {
-                    if (!update_abs_err(obs65[k], obs_exp[k], max_e2e_err)) {
-                        std::cerr << "[robotd] FAIL golden MuJoCo E2E parity: non-finite obs65!\n";
-                        return false;
-                    }
+                    if (!update_abs_err(obs65[k], obs_exp[static_cast<size_t>(k)], max_e2e_err)) return false;
                 }
-
                 float act_for_tgt[15];
                 if (vel_e2e_loaded) {
-                    vel_e2e_runner.infer(obs65, 65, act_for_tgt, 15);
+                    if (!vel_e2e_runner.infer(obs65, 65, act_for_tgt, 15)) return false;
                     for (int j = 0; j < 15; ++j) {
-                        if (!update_abs_err(act_for_tgt[j], raw_act_exp[j], max_e2e_err)) {
-                            std::cerr << "[robotd] FAIL golden MuJoCo E2E parity: non-finite raw action!\n";
-                            return false;
-                        }
+                        if (!update_abs_err(act_for_tgt[j], raw_act_exp[static_cast<size_t>(j)], max_e2e_err)) return false;
                     }
                 } else {
-                    for (int j = 0; j < 15; ++j) {
-                        if (!std::isfinite(raw_act_exp[j])) {
-                            std::cerr << "[robotd] FAIL golden MuJoCo E2E parity: non-finite expected_raw_action_15!\n";
-                            return false;
-                        }
-                        act_for_tgt[j] = raw_act_exp[j];
-                    }
+                    for (int j = 0; j < 15; ++j) act_for_tgt[j] = raw_act_exp[static_cast<size_t>(j)];
                 }
-
                 float tgt15[15];
-                compute_calibrated_targets_15(act_for_tgt, MOUTH_V1_DEFAULT_QPOS.data(), cal, 1.0f, 0.0f, tgt15);
+                compute_calibrated_targets_15(act_for_tgt, MOUTH_V1_DEFAULT_QPOS.data(), cal, 1.0f, 0.0f, tgt15, nullptr, false);
                 for (int j = 0; j < 15; ++j) {
-                    if (!update_abs_err(tgt15[j], tgt_exp[j], max_e2e_err)) {
-                        std::cerr << "[robotd] FAIL golden MuJoCo E2E parity: non-finite target!\n";
-                        return false;
-                    }
+                    if (!update_abs_err(tgt15[j], tgt_exp[static_cast<size_t>(j)], max_e2e_err)) return false;
                 }
                 ++e2e_checked;
             }
-            if (e2e_checked == 0 || !std::isfinite(max_e2e_err) || max_e2e_err > tol) {
-                std::cerr << "[robotd] FAIL golden MuJoCo E2E parity: checked=" << e2e_checked
-                          << " max_err=" << max_e2e_err << "\n";
+            if (e2e_checked == 0 || max_e2e_err > tol) {
+                std::cerr << "[robotd] FAIL golden MuJoCo E2E parity: checked=" << e2e_checked << " max_err=" << max_e2e_err << "\n";
                 return false;
             }
             std::cout << "[robotd] PASS golden MuJoCo E2E parity (" << e2e_checked
-                      << " cases, ort_chained=" << (vel_e2e_loaded ? 1 : 0)
-                      << ", max_err=" << max_e2e_err << ")\n";
+                      << " cases, ort_chained=" << (vel_e2e_loaded ? 1 : 0) << ", max_err=" << max_e2e_err << ")\n";
         }
 
-        const bool is_v3_schema = (text.find("\"microduck-golden-vectors-v3\"") != std::string::npos);
-
-        // 2b. Multi-tick 330-D Universal DuckMotion v7 ProprioHistory5 E2E parity (mandatory on v3 schema)
-        if (v7_e2e_pos == std::string::npos) {
-            if (is_v3_schema || require_onnx) {
-                std::cerr << "[robotd] FAIL missing mandatory \"v7_history_e2e_cases\" section in golden JSON!\n";
+        // 2b. Multi-tick 330-D Universal DuckMotion v7 ProprioHistory5 E2E parity
+        const auto* v7_arr_v = root.get("v7_history_e2e_cases");
+        if (!v7_arr_v || !v7_arr_v->is_array()) {
+            if (is_v3_plus || require_onnx) {
+                std::cerr << "[robotd] FAIL missing mandatory v7_history_e2e_cases array!\n";
                 return false;
             }
         } else {
             OnnxPolicyRunner v7_runner;
-            bool v7_loaded = false;
-            if (ort_ready_e2e) {
-                v7_loaded = v7_runner.load(resolve_model_path("models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx"), ort_lib_path);
-            }
+            bool v7_loaded = ort_ready && v7_runner.load(resolve_model_path("models/universal_duckmotion/v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx"), ort_lib_path);
             if (require_onnx && !v7_loaded) {
-                std::cerr << "[robotd] FAIL --require-onnx set, but universal_duckmotion_v7_pi_fast.onnx could not be loaded for 330-D E2E parity!\n";
+                std::cerr << "[robotd] FAIL --require-onnx set, but v7_pi_fast ONNX failed to load!\n";
                 return false;
             }
-            const size_t v7_end = (pol_pos != std::string::npos && pol_pos > v7_e2e_pos) ? pol_pos : text.size();
-            size_t vscan = text.find('[', v7_e2e_pos);
             ProprioHistory5 hist5{};
             std::array<float, 15> last_act_v7{};
             std::array<float, 15> prev_tgt_v7 = MOUTH_V1_DEFAULT_QPOS;
             int v7_ticks_checked = 0;
             float max_v7_err = 0.0f;
-            while (vscan != std::string::npos && vscan < v7_end) {
-                const size_t ob = text.find('{', vscan);
-                if (ob == std::string::npos || ob >= v7_end) break;
-                const size_t cb = text.find('}', ob);
-                if (cb == std::string::npos || cb >= v7_end) break;
-                const std::string blk = text.substr(ob, cb - ob + 1);
-                vscan = cb + 1;
-
+            for (const auto& item : v7_arr_v->as_array()) {
                 std::vector<float> gyro, grav, qpos, qvel, cmd75, zoff, obs_exp, act_exp, tgt_exp;
-                if (!parse_float_array_from(blk, "gyro", gyro) || gyro.size() < 3) continue;
-                if (!parse_float_array_from(blk, "grav", grav) || grav.size() < 3) continue;
-                if (!parse_float_array_from(blk, "qpos_15", qpos) || qpos.size() < 15) continue;
-                if (!parse_float_array_from(blk, "qvel_15", qvel) || qvel.size() < 15) continue;
-                if (!parse_float_array_from(blk, "cmd_75", cmd75) || cmd75.size() < 75) continue;
-                if (!parse_float_array_from(blk, "expected_obs_330", obs_exp) || obs_exp.size() < 330) continue;
-                if (!parse_float_array_from(blk, "expected_raw_action_15", act_exp) || act_exp.size() < 15) continue;
-                if (!parse_float_array_from(blk, "expected_target_qpos_15", tgt_exp) || tgt_exp.size() < 15) continue;
+                if (!item.get("gyro") || !item.get("gyro")->extract_float_array(gyro) || gyro.size() < 3) return false;
+                if (!item.get("grav") || !item.get("grav")->extract_float_array(grav) || grav.size() < 3) return false;
+                if (!item.get("qpos_15") || !item.get("qpos_15")->extract_float_array(qpos) || qpos.size() < 15) return false;
+                if (!item.get("qvel_15") || !item.get("qvel_15")->extract_float_array(qvel) || qvel.size() < 15) return false;
+                if (!item.get("cmd_75") || !item.get("cmd_75")->extract_float_array(cmd75) || cmd75.size() < 75) return false;
+                if (!item.get("expected_obs_330") || !item.get("expected_obs_330")->extract_float_array(obs_exp) || obs_exp.size() < 330) return false;
+                if (!item.get("expected_raw_action_15") || !item.get("expected_raw_action_15")->extract_float_array(act_exp) || act_exp.size() < 15) return false;
+                if (!item.get("expected_target_qpos_15") || !item.get("expected_target_qpos_15")->extract_float_array(tgt_exp) || tgt_exp.size() < 15) return false;
 
                 HardwareCalibrationData cal{};
-                if (parse_float_array_from(blk, "joint_zero_offsets_rad", zoff) && zoff.size() >= 15) {
-                    for (int j = 0; j < 15; ++j) cal.joint_zero_offsets_rad[j] = zoff[j];
+                if (item.get("joint_zero_offsets_rad") && item.get("joint_zero_offsets_rad")->extract_float_array(zoff) && zoff.size() >= 15) {
+                    for (int j = 0; j < 15; ++j) cal.joint_zero_offsets_rad[static_cast<size_t>(j)] = zoff[static_cast<size_t>(j)];
                 }
                 float max_slew_f = 0.0f;
-                HardwareCalibrationData::parse_scalar_after_key(blk, "max_slew_rad", max_slew_f);
+                if (const auto* ms = item.get("max_slew_rad"); ms && ms->is_number()) max_slew_f = ms->as_float();
                 if (v7_ticks_checked == 0 && max_slew_f > 0.0f) {
-                    for (int j = 0; j < 15; ++j) prev_tgt_v7[j] = qpos[j];
+                    for (int j = 0; j < 15; ++j) prev_tgt_v7[static_cast<size_t>(j)] = qpos[static_cast<size_t>(j)];
                 }
 
                 hist5.push_tick(gyro.data(), grav.data(), qpos.data(), qvel.data(), last_act_v7.data(), cal);
@@ -875,172 +1093,192 @@ public:
                 }
                 float act15[15];
                 if (v7_loaded) {
-                    v7_runner.infer(obs330, ProprioHistory5::OBS_DIM, act15, 15);
+                    if (!v7_runner.infer(obs330, ProprioHistory5::OBS_DIM, act15, 15)) return false;
                     for (int j = 0; j < 15; ++j) {
-                        if (!update_abs_err(act15[j], act_exp[j], max_v7_err)) return false;
+                        if (!update_abs_err(act15[j], act_exp[static_cast<size_t>(j)], max_v7_err)) return false;
                     }
                 } else {
-                    for (int j = 0; j < 15; ++j) act15[j] = act_exp[j];
+                    for (int j = 0; j < 15; ++j) act15[j] = act_exp[static_cast<size_t>(j)];
                 }
                 float tgt15[15];
-                compute_calibrated_targets_15(act15, prev_tgt_v7.data(), cal, 1.0f, max_slew_f, tgt15);
+                compute_calibrated_targets_15(act15, prev_tgt_v7.data(), cal, 1.0f, max_slew_f, tgt15, nullptr, false);
                 for (int j = 0; j < 15; ++j) {
-                    if (!update_abs_err(tgt15[j], tgt_exp[j], max_v7_err)) return false;
-                    prev_tgt_v7[j] = tgt15[j];
-                    last_act_v7[j] = tgt15[j] - MOUTH_V1_DEFAULT_QPOS[j] - cal.joint_zero_offsets_rad[j];
+                    if (!update_abs_err(tgt15[j], tgt_exp[static_cast<size_t>(j)], max_v7_err)) return false;
+                    prev_tgt_v7[static_cast<size_t>(j)] = tgt15[j];
+                    last_act_v7[static_cast<size_t>(j)] = tgt15[j] - MOUTH_V1_DEFAULT_QPOS[static_cast<size_t>(j)] - cal.joint_zero_offsets_rad[static_cast<size_t>(j)];
                 }
                 ++v7_ticks_checked;
             }
-            if (v7_ticks_checked == 0 || !std::isfinite(max_v7_err) || max_v7_err > tol) {
-                std::cerr << "[robotd] FAIL golden 330-D v7 ProprioHistory5 E2E parity: ticks=" << v7_ticks_checked
-                          << " max_err=" << max_v7_err << "\n";
+            if (v7_ticks_checked == 0 || max_v7_err > tol) {
+                std::cerr << "[robotd] FAIL golden 330-D v7 E2E parity: ticks=" << v7_ticks_checked << " max_err=" << max_v7_err << "\n";
                 return false;
             }
             std::cout << "[robotd] PASS golden 330-D v7 ProprioHistory5 E2E parity (" << v7_ticks_checked
-                      << " sequential ticks, ort_chained=" << (v7_loaded ? 1 : 0)
-                      << ", max_err=" << max_v7_err << ")\n";
+                      << " sequential ticks, ort_chained=" << (v7_loaded ? 1 : 0) << ", max_err=" << max_v7_err << ")\n";
         }
 
-        // 3. Native C++ ONNX Runtime policy inference vectors (with SHA-256 + policy-count enforcement)
-        bool ort_ok = init_ort_runtime(ort_lib_path);
-        if (!ort_ok) {
+        if (!ort_ready) {
             if (require_onnx) {
                 std::cerr << "[robotd] FAIL --require-onnx set, but ONNX Runtime could not be initialized!\n";
                 return false;
             }
-            std::cout << "[robotd] Note: ONNX Runtime library not loaded; pass --ort-lib <path> --require-onnx for full ONNX parity.\n";
             return true;
         }
 
-        if (pol_pos == std::string::npos) {
+        // 3. 1-D ONNX Policy Inference Vectors (accepts canonical JSON array OR object, with SHA-256 + count check)
+        const auto* pol_v = root.get("policies");
+        if (!pol_v || (!pol_v->is_array() && !pol_v->is_object())) {
             if (require_onnx) {
-                std::cerr << "[robotd] FAIL --require-onnx set, but \"policies\" section is missing from golden JSON!\n";
+                std::cerr << "[robotd] FAIL missing policies array/object in golden JSON!\n";
                 return false;
             }
             return true;
         }
-        {
-            size_t pscan = pol_pos;
-            int vecs_checked = 0;
-            int policies_checked = 0;
-            float max_onnx_err = 0.0f;
-            while (true) {
-                const size_t path_k = text.find("\"path\"", pscan);
-                if (path_k == std::string::npos) break;
-                const size_t colon = text.find(':', path_k);
-                if (colon == std::string::npos) break;
-                const size_t q1 = text.find('"', colon + 1);
-                const size_t q2 = (q1 != std::string::npos) ? text.find('"', q1 + 1) : std::string::npos;
-                if (q1 == std::string::npos || q2 == std::string::npos) break;
-                const std::string rel_path = text.substr(q1 + 1, q2 - q1 - 1);
-                const size_t next_path = text.find("\"path\"", q2);
-                const std::string pblk = text.substr(path_k, (next_path == std::string::npos ? text.size() : next_path) - path_k);
-                pscan = (next_path == std::string::npos) ? text.size() : next_path;
+        int policies_checked = 0;
+        int vecs_checked = 0;
+        float max_onnx_err = 0.0f;
 
-                float exp_obs_dim_f = 0.0f, exp_act_dim_f = 0.0f;
-                HardwareCalibrationData::parse_scalar_after_key(pblk, "obs_dim", exp_obs_dim_f);
-                HardwareCalibrationData::parse_scalar_after_key(pblk, "act_dim", exp_act_dim_f);
+        auto verify_1d_policy = [&](const std::string& pname, const json::Value& pval) -> bool {
+            if (!pval.is_object()) return false;
+            const auto* path_v = pval.get("path");
+            if (!path_v || !path_v->is_string()) return false;
+            const std::string rel_path = path_v->as_string();
+            const std::string resolved = resolve_model_path(rel_path);
 
-                // Parse sha256_16 and enforce on-disk ONNX artifact integrity (mandatory on v3 / --require-onnx)
-                std::string exp_sha16;
-                const size_t sha_k = pblk.find("\"sha256_16\"");
-                if (sha_k != std::string::npos) {
-                    const size_t sc = pblk.find(':', sha_k);
-                    const size_t sq1 = (sc != std::string::npos) ? pblk.find('"', sc + 1) : std::string::npos;
-                    const size_t sq2 = (sq1 != std::string::npos) ? pblk.find('"', sq1 + 1) : std::string::npos;
-                    if (sq1 != std::string::npos && sq2 != std::string::npos) {
-                        exp_sha16 = pblk.substr(sq1 + 1, sq2 - sq1 - 1);
-                    }
-                }
-                if ((is_v3_schema || require_onnx) && exp_sha16.size() != 16) {
-                    std::cerr << "[robotd] FAIL missing or invalid mandatory sha256_16 for '" << rel_path << "'\n";
-                    return false;
-                }
-
-                OnnxPolicyRunner r;
-                const std::string resolved = resolve_model_path(rel_path);
-                if (!exp_sha16.empty()) {
-                    const std::string got_sha16 = sha256_file_hex16(resolved);
-                    if (got_sha16 != exp_sha16) {
-                        std::cerr << "[robotd] FAIL SHA256 mismatch on '" << resolved << "' (got="
-                                  << got_sha16 << ", expected=" << exp_sha16 << ")\n";
-                        return false;
-                    }
-                }
-                if (!r.load(resolved, ort_lib_path)) {
-                    std::cerr << "[robotd] FAIL could not load ONNX policy '" << resolved << "'\n";
-                    return false;
-                }
-                if (exp_obs_dim_f > 0.0f && r.obs_dim() != static_cast<size_t>(exp_obs_dim_f)) {
-                    std::cerr << "[robotd] FAIL obs_dim mismatch on " << rel_path << "\n";
-                    return false;
-                }
-                if (exp_act_dim_f > 0.0f && r.act_dim() != static_cast<size_t>(exp_act_dim_f)) {
-                    std::cerr << "[robotd] FAIL act_dim mismatch on " << rel_path << "\n";
-                    return false;
-                }
-                ++policies_checked;
-
-                size_t vpos = 0;
-                int policy_vecs = 0;
-                while (true) {
-                    const size_t ok = pblk.find("\"obs\"", vpos);
-                    if (ok == std::string::npos) break;
-                    const size_t ek = pblk.find("\"expected_action\"", ok);
-                    if (ek == std::string::npos) break;
-                    const size_t rb = pblk.find(']', ek);
-                    if (rb == std::string::npos) break;
-                    const std::string vblk = pblk.substr(ok, rb - ok + 1);
-                    vpos = rb + 1;
-                    std::vector<float> obs, exp;
-                    if (!parse_float_array_from(vblk, "obs", obs) || !parse_float_array_from(vblk, "expected_action", exp)) {
-                        std::cerr << "[robotd] FAIL malformed obs/expected_action vector on " << rel_path << "\n";
-                        return false;
-                    }
-                    if (obs.size() != r.obs_dim() || exp.size() != r.act_dim()) {
-                        std::cerr << "[robotd] FAIL vector dimension mismatch on " << rel_path
-                                  << " (obs=" << obs.size() << "/" << r.obs_dim()
-                                  << ", act=" << exp.size() << "/" << r.act_dim() << ")\n";
-                        return false;
-                    }
-                    for (float v : obs) {
-                        if (!std::isfinite(v)) {
-                            std::cerr << "[robotd] FAIL non-finite obs value on " << rel_path << "\n";
-                            return false;
-                        }
-                    }
-                    std::vector<float> got(exp.size(), 0.0f);
-                    r.infer(obs.data(), obs.size(), got.data(), got.size());
-                    for (size_t j = 0; j < exp.size(); ++j) {
-                        if (!update_abs_err(got[j], exp[j], max_onnx_err)) {
-                            std::cerr << "[robotd] FAIL golden ONNX parity: non-finite action on " << rel_path << "\n";
-                            return false;
-                        }
-                    }
-                    ++policy_vecs;
-                    ++vecs_checked;
-                }
-                if (policy_vecs == 0) {
-                    std::cerr << "[robotd] FAIL policy '" << rel_path << "' has 0 golden vectors!\n";
-                    return false;
-                }
-            }
-            float exp_pol_count_f = 0.0f;
-            const bool has_exp_pol_count = HardwareCalibrationData::parse_scalar_after_key(text, "expected_policy_count", exp_pol_count_f);
-            if ((is_v3_schema || require_onnx) && !has_exp_pol_count) {
-                std::cerr << "[robotd] FAIL missing mandatory \"expected_policy_count\" in golden JSON!\n";
+            const auto* sha_v = pval.get("sha256_16");
+            const std::string exp_sha16 = (sha_v && sha_v->is_string()) ? sha_v->as_string() : "";
+            if ((is_v3_plus || require_onnx) && exp_sha16.size() != 16) {
+                std::cerr << "[robotd] FAIL missing mandatory sha256_16 for '" << pname << "'\n";
                 return false;
             }
-            if (policies_checked == 0 || vecs_checked == 0 || !std::isfinite(max_onnx_err) || max_onnx_err > tol
-                || (has_exp_pol_count && policies_checked != static_cast<int>(exp_pol_count_f))) {
-                std::cerr << "[robotd] FAIL golden ONNX parity: policies=" << policies_checked
-                          << (has_exp_pol_count ? (" (expected " + std::to_string(static_cast<int>(exp_pol_count_f)) + ")") : "")
-                          << " vectors=" << vecs_checked << " max_err=" << max_onnx_err << "\n";
+            if (!exp_sha16.empty()) {
+                const std::string got_sha16 = sha256_file_hex16(resolved);
+                if (got_sha16 != exp_sha16) {
+                    std::cerr << "[robotd] FAIL SHA256 mismatch on '" << resolved << "' (got=" << got_sha16 << ", exp=" << exp_sha16 << ")\n";
+                    return false;
+                }
+            }
+
+            OnnxPolicyRunner r;
+            if (!r.load(resolved, ort_lib_path)) {
+                std::cerr << "[robotd] FAIL could not load ONNX policy '" << resolved << "'\n";
                 return false;
             }
-            std::cout << "[robotd] PASS golden ONNX parity (" << policies_checked << " policies, "
-                      << vecs_checked << " vectors, sha256=OK, max_err=" << max_onnx_err << ")\n";
+            if (const auto* od = pval.get("obs_dim"); od && od->is_number() && r.obs_dim() != static_cast<size_t>(od->as_number())) {
+                std::cerr << "[robotd] FAIL obs_dim mismatch on " << rel_path << "\n";
+                return false;
+            }
+            if (const auto* ad = pval.get("act_dim"); ad && ad->is_number() && r.act_dim() != static_cast<size_t>(ad->as_number())) {
+                std::cerr << "[robotd] FAIL act_dim mismatch on " << rel_path << "\n";
+                return false;
+            }
+            const auto* vecs_v = pval.get("vectors");
+            if (!vecs_v || !vecs_v->is_array() || vecs_v->as_array().empty()) return false;
+            for (const auto& vitem : vecs_v->as_array()) {
+                std::vector<float> obs, exp;
+                if (!vitem.get("obs") || !vitem.get("obs")->extract_float_array(obs)) return false;
+                if (!vitem.get("expected_action") || !vitem.get("expected_action")->extract_float_array(exp)) return false;
+                if (obs.size() != r.obs_dim() || exp.size() != r.act_dim()) return false;
+                std::vector<float> got(exp.size(), 0.0f);
+                if (!r.infer(obs.data(), obs.size(), got.data(), got.size())) return false;
+                for (size_t j = 0; j < exp.size(); ++j) {
+                    if (!update_abs_err(got[j], exp[j], max_onnx_err)) return false;
+                }
+                ++vecs_checked;
+            }
+            ++policies_checked;
+            return true;
+        };
+
+        if (pol_v->is_array()) {
+            for (const auto& pval : pol_v->as_array()) {
+                const auto* nm = pval.get("name");
+                const std::string pname = (nm && nm->is_string()) ? nm->as_string() : "<unnamed>";
+                if (!verify_1d_policy(pname, pval)) return false;
+            }
+        } else {
+            for (const auto& [pname, pval] : pol_v->as_object()) {
+                if (!verify_1d_policy(pname, pval)) return false;
+            }
         }
+
+        // 4. Multi-Input Visuomotor ACT Policies (accepts JSON array OR object)
+        int act_policies_checked = 0;
+        auto verify_act_policy = [&](const std::string& aname, const json::Value& aval) -> bool {
+            if (!aval.is_object()) return false;
+            const auto* path_v = aval.get("path");
+            const auto* sha_v = aval.get("sha256_16");
+            if (!path_v || !path_v->is_string() || !sha_v || !sha_v->is_string()) return false;
+            const std::string resolved = resolve_model_path(path_v->as_string());
+            const std::string got_sha16 = sha256_file_hex16(resolved);
+            if (got_sha16 != sha_v->as_string()) {
+                std::cerr << "[robotd] FAIL ACT SHA256 mismatch on '" << aname << "' (got=" << got_sha16 << ", exp=" << sha_v->as_string() << ")\n";
+                return false;
+            }
+            ActOnnxRunner ar;
+            if (!ar.load(resolved, ort_lib_path)) {
+                std::cerr << "[robotd] FAIL could not load ACT policy '" << resolved << "'\n";
+                return false;
+            }
+            const auto* cases_v = aval.get("cases");
+            if (!cases_v || !cases_v->is_array() || cases_v->as_array().empty()) return false;
+            for (const auto& c : cases_v->as_array()) {
+                const float rgb_fill = c.get("rgb_fill") ? c.get("rgb_fill")->as_float() : 0.25f;
+                const float rgb_grad = c.get("rgb_grad") ? c.get("rgb_grad")->as_float() : 0.0f;
+                std::vector<float> rgb(ar.input_elems(0), rgb_fill);
+                if (rgb_grad != 0.0f) {
+                    for (size_t k = 0; k < rgb.size(); ++k) {
+                        rgb[k] = rgb_fill + rgb_grad * (static_cast<float>(k % 64u) / 63.0f);
+                    }
+                }
+                std::vector<std::vector<float>> ins;
+                ins.push_back(std::move(rgb));
+                if (ar.num_inputs() == 2) {
+                    std::vector<float> prop;
+                    if (!c.get("proprio") || !c.get("proprio")->extract_float_array(prop) || prop.size() != ar.input_elems(1)) {
+                        return false;
+                    }
+                    ins.push_back(std::move(prop));
+                }
+                std::vector<float> exp_flat, got_flat;
+                if (!c.get("expected_output_flat") || !c.get("expected_output_flat")->extract_float_array(exp_flat)) return false;
+                if (!ar.infer_multi(ins, got_flat) || got_flat.size() != exp_flat.size()) return false;
+                for (size_t k = 0; k < exp_flat.size(); ++k) {
+                    if (!update_abs_err(got_flat[k], exp_flat[k], max_onnx_err)) return false;
+                }
+                ++vecs_checked;
+            }
+            ++act_policies_checked;
+            return true;
+        };
+        if (const auto* act_v = root.get("act_policies")) {
+            if (act_v->is_array()) {
+                for (const auto& aval : act_v->as_array()) {
+                    const auto* nm = aval.get("name");
+                    if (!verify_act_policy((nm && nm->is_string()) ? nm->as_string() : "<act>", aval)) return false;
+                }
+            } else if (act_v->is_object()) {
+                for (const auto& [aname, aval] : act_v->as_object()) {
+                    if (!verify_act_policy(aname, aval)) return false;
+                }
+            }
+        }
+
+        const int total_policies = policies_checked + act_policies_checked;
+        const auto* exp_cnt_v = root.get("expected_policy_count");
+        if ((is_v3_plus || require_onnx) && (!exp_cnt_v || !exp_cnt_v->is_number())) {
+            std::cerr << "[robotd] FAIL missing mandatory expected_policy_count!\n";
+            return false;
+        }
+        if (total_policies == 0 || vecs_checked == 0 || max_onnx_err > tol
+            || (exp_cnt_v && exp_cnt_v->is_number() && total_policies != static_cast<int>(exp_cnt_v->as_number()))) {
+            std::cerr << "[robotd] FAIL golden ONNX parity: policies=" << total_policies
+                      << " vectors=" << vecs_checked << " max_err=" << max_onnx_err << "\n";
+            return false;
+        }
+        std::cout << "[robotd] PASS golden ONNX parity (" << total_policies << " policies ["
+                  << policies_checked << " 1D + " << act_policies_checked << " ACT], "
+                  << vecs_checked << " vectors, sha256=OK, max_err=" << max_onnx_err << ")\n";
         return true;
     }
 

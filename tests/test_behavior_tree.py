@@ -107,16 +107,23 @@ def test_failure_expression_branching():
 
     state = {"stability": "HIGH", "roughness": "LOW"}
 
-    # Failure 1: Head Tilt
-    branch.tick(state)
+    # Failure 1: Head Tilt (runs 5 ticks; single-entry latch increments failure count ONCE per entry!)
+    assert branch.tick(state) == SkillStatus.RUNNING
     assert bb.get_failure_count("fetch_ball") == 1
     assert gestures[-1] == "HEAD_TILT"
+    for _ in range(4):
+        st = branch.tick(state)
+    assert st == SkillStatus.SUCCESS
+    assert bb.get_failure_count("fetch_ball") == 1
 
     # Failure 2: Head Tilt
-    branch.tick(state)
+    assert branch.tick(state) == SkillStatus.RUNNING
     assert bb.get_failure_count("fetch_ball") == 2
+    for _ in range(4):
+        st = branch.tick(state)
+    assert st == SkillStatus.SUCCESS
 
     # Failure 3: Head Shake
-    branch.tick(state)
+    assert branch.tick(state) == SkillStatus.RUNNING
     assert bb.get_failure_count("fetch_ball") == 3
     assert gestures[-1] == "HEAD_SHAKE"

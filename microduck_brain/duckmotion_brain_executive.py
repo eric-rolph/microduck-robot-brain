@@ -33,7 +33,7 @@ WORLD_DOWN = np.array([0.0, 0.0, -1.0], dtype=np.float64)
 
 @dataclass
 class ExecutiveConfig:
-    """Tunable parameters for DuckMotion <-> Brain transitions (governed by RSI)."""
+    """Tunable parameters for DuckMotion <-> Brain closed-loop safety and handover transitions."""
 
     walk_brake_ticks: int = 0
     blend_entry_frames: int = 0
@@ -286,10 +286,12 @@ class DuckMotionBrainExecutive:
                 prev_gyro = gyro.copy()
                 leg_vel_norm = float(np.linalg.norm(sim.qvel()[list(leg_idx)]))
                 disturbance = dg_norm / (1.0 + 1.5 * leg_vel_norm)
+                stab_alarm = self.stability_trigger.update(disturbance) == "HIGH"
                 if self.cfg.enable_push_abort and (
                     g[2] > self.cfg.abort_tilt_gz
                     or gyro_norm > self.cfg.abort_gyro_rad_s
                     or disturbance > self.cfg.abort_disturbance_score
+                    or stab_alarm
                 ):
                     aborted = True
                     aborts += 1

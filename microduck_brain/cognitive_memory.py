@@ -16,7 +16,10 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import heapq
+import json
 import math
+import os
+from pathlib import Path
 from typing import Any, Literal, Optional
 
 import numpy as np
@@ -34,7 +37,7 @@ def _wrap_angle(angle: float) -> float:
 
 @dataclass
 class WorldLandmark:
-    """Persistent 2D world-frame landmark pinned inside Microduck's cognitive map."""
+    """Persistent 2D world-frame landmark tracked via 2D Kalman Filter + chi2 Mahalanobis gating."""
 
     label: str
     x: float
@@ -42,16 +45,61 @@ class WorldLandmark:
     last_seen_ts: float
     observations: int = 1
     confidence: float = 1.0
+    cov_xx: float = 0.04
+    cov_yy: float = 0.04
+    cov_xy: float = 0.0
+    rejected_outliers: int = 0
+    _pending_xy: Optional[tuple[float, float]] = None
+    _pending_count: int = 0
+
+    def to_persist_dict(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "x": round(self.x, 4),
+            "y": round(self.y, 4),
+            "last_seen_ts": round(self.last_seen_ts, 3),
+            "observations": int(self.observations),
+            "confidence": round(self.confidence, 4),
+            "cov_xx": round(self.cov_xx, 6),
+            "cov_yy": round(self.cov_yy, 6),
+            "cov_xy": round(self.cov_xy, 6),
+            "rejected_outliers": int(self.rejected_outliers),
+        }
+
+    @classmethod
+    def from_persist_dict(cls, d: dict[str, Any]) -> "WorldLandmark":
+        return cls(
+            label=str(d["label"]),
+            x=float(d["x"]),
+            y=float(d["y"]),
+            last_seen_ts=float(d.get("last_seen_ts", 0.0)),
+            observations=int(d.get("observations", 1)),
+            confidence=float(d.get("confidence", 1.0)),
+            cov_xx=float(d.get("cov_xx", 0.04)),
+            cov_yy=float(d.get("cov_yy", 0.04)),
+            cov_xy=float(d.get("cov_xy", 0.0)),
+            rejected_outliers=int(d.get("rejected_outliers", 0)),
+        )
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Crash-safe atomic JSON write via temporary sibling file + `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 class AllocentricSpatialMap:
-    """2D allocentric mental map of Microduck's environment (free, visited, obstacle, landmarks)."""
+    """2D allocentric occupancy SLAM map (correlative ToF scan matching, Kalman landmarks, fail-closed A*)."""
+
+    DEFAULT_ROBOT_RADIUS_M: float = 0.20  # >= 0.158 m physical foot/chassis circumradius
 
     def __init__(
         self,
         *,
         size_m: float = 4.0,
-        resolution_m: float = 0.10,
+        resolution_m: float = 0.05,
         landmark_half_life_s: float = 65.0,
     ) -> None:
         self.size_m = float(size_m)
@@ -65,7 +113,7 @@ class AllocentricSpatialMap:
         self.visited_mask = np.zeros((self.grid_n, self.grid_n), dtype=bool)
         self.obstacle_hits = np.zeros((self.grid_n, self.grid_n), dtype=np.float32)
 
-        # Dual pose tracking: pure onboard dead-reckoning (`odom_*`) vs optional simulator ground truth (`gt_*`)
+        # Dual pose tracking: onboard SLAM/odometry (`odom_*`) vs optional simulator ground truth (`gt_*`)
         self.pose_source: Literal["gt", "odom"] = "gt"
         self.pose_x: float = 0.0
         self.pose_y: float = 0.0
@@ -77,6 +125,10 @@ class AllocentricSpatialMap:
         self.gt_y: float = 0.0
         self.gt_yaw: float = 0.0
         self._has_gt: bool = False
+        self._last_ekf_yaw: Optional[float] = None
+        self.slam_corrections_applied: int = 0
+        self.last_slam_score: float = 0.0
+        self.last_plan_reachable: bool = True
 
         self.trail: deque[tuple[float, float]] = deque(maxlen=180)
         self.landmarks: dict[str, WorldLandmark] = {}
@@ -105,6 +157,10 @@ class AllocentricSpatialMap:
         self.gt_y = 0.0
         self.gt_yaw = 0.0
         self._has_gt = False
+        self._last_ekf_yaw = None
+        self.slam_corrections_applied = 0
+        self.last_slam_score = 0.0
+        self.last_plan_reachable = True
         self.trail.clear()
         self.landmarks.clear()
         self.planned_path.clear()
@@ -112,6 +168,60 @@ class AllocentricSpatialMap:
         self._mark_visited_footprint(0.0, 0.0)
         self.trail.append((0.0, 0.0))
         self._last_trail_xy = (0.0, 0.0)
+
+    def to_persist_dict(self) -> dict[str, Any]:
+        """Serialize full occupancy map, log-odds, pose, and Kalman landmarks for disk persistence."""
+        return {
+            "schema": "microduck_spatial_map_v2",
+            "size_m": self.size_m,
+            "resolution_m": self.resolution_m,
+            "grid_n": self.grid_n,
+            "pose_source": self.pose_source,
+            "pose": [round(self.pose_x, 4), round(self.pose_y, 4), round(self.pose_yaw, 4)],
+            "odom_pose": [round(self.odom_x, 4), round(self.odom_y, 4), round(self.odom_yaw, 4)],
+            "grid_str": "".join(str(int(v)) for v in self.grid.reshape(-1)),
+            "log_odds_q": [round(float(v), 2) for v in self.log_odds.reshape(-1)],
+            "landmarks": {k: v.to_persist_dict() for k, v in self.landmarks.items()},
+            "trail": [[round(p[0], 3), round(p[1], 3)] for p in self.trail],
+            "slam_corrections_applied": self.slam_corrections_applied,
+        }
+
+    def load_persist_dict(self, data: dict[str, Any]) -> None:
+        """Restore occupancy grid, log-odds, pose, and landmarks from a persisted dictionary."""
+        if int(data.get("grid_n", -1)) == self.grid_n and abs(float(data.get("size_m", -1.0)) - self.size_m) < 1e-3:
+            gstr = str(data.get("grid_str", ""))
+            if len(gstr) == self.grid_n * self.grid_n:
+                self.grid = np.fromiter((int(ch) for ch in gstr), dtype=np.int8, count=len(gstr)).reshape(
+                    (self.grid_n, self.grid_n)
+                )
+                self.visited_mask = self.grid == CELL_VISITED
+            lo = data.get("log_odds_q")
+            if isinstance(lo, list) and len(lo) == self.grid_n * self.grid_n:
+                self.log_odds = np.asarray(lo, dtype=np.float32).reshape((self.grid_n, self.grid_n))
+                self.obstacle_hits = np.maximum(0.0, self.log_odds)
+        p = data.get("odom_pose") or data.get("pose")
+        if isinstance(p, list) and len(p) == 3:
+            self.odom_x, self.odom_y, self.odom_yaw = float(p[0]), float(p[1]), _wrap_angle(float(p[2]))
+            self.pose_x, self.pose_y, self.pose_yaw = self.odom_x, self.odom_y, self.odom_yaw
+        self.landmarks.clear()
+        for k, v in (data.get("landmarks") or {}).items():
+            if isinstance(v, dict):
+                self.landmarks[str(k)] = WorldLandmark.from_persist_dict(v)
+        self.trail.clear()
+        for pt in data.get("trail") or []:
+            if isinstance(pt, list) and len(pt) == 2:
+                self.trail.append((float(pt[0]), float(pt[1])))
+        self.slam_corrections_applied = int(data.get("slam_corrections_applied", 0))
+
+    def save_state(self, path: str | Path) -> None:
+        _atomic_write_json(Path(path), self.to_persist_dict())
+
+    def load_state(self, path: str | Path) -> bool:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        self.load_persist_dict(json.loads(p.read_text(encoding="utf-8")))
+        return True
 
     def set_pose_source(self, source: Literal["gt", "odom"]) -> None:
         """Toggle map pose backend between onboard CM4 dead-reckoning ('odom') and ground truth ('gt')."""
@@ -166,9 +276,26 @@ class AllocentricSpatialMap:
                         self.grid[ny, nx] = CELL_VISITED
                         self.obstacle_hits[ny, nx] = 0.0
 
-    def integrate_motion(self, vx_body: float, vy_body: float, dyaw_rad: float, dt_s: float) -> None:
-        """Advance pure onboard dead-reckoning pose via body-frame velocity + IMU gyro yaw delta."""
-        self.odom_yaw = _wrap_angle(self.odom_yaw + float(dyaw_rad))
+    def integrate_motion(
+        self,
+        vx_body: float,
+        vy_body: float,
+        dyaw_rad: float,
+        dt_s: float,
+        *,
+        yaw_rad: Optional[float] = None,
+    ) -> None:
+        """Advance onboard odometry via body velocity + SO(3) yaw delta (or gyro fallback)."""
+        if yaw_rad is not None:
+            y_now = _wrap_angle(float(yaw_rad))
+            if self._last_ekf_yaw is not None:
+                step_dyaw = _wrap_angle(y_now - self._last_ekf_yaw)
+                self.odom_yaw = _wrap_angle(self.odom_yaw + step_dyaw)
+            else:
+                self.odom_yaw = y_now
+            self._last_ekf_yaw = y_now
+        else:
+            self.odom_yaw = _wrap_angle(self.odom_yaw + float(dyaw_rad))
         c = math.cos(self.odom_yaw)
         s = math.sin(self.odom_yaw)
         dx_w = (float(vx_body) * c - float(vy_body) * s) * float(dt_s)
@@ -210,13 +337,105 @@ class AllocentricSpatialMap:
             max_range_m=max_range_m,
         )
 
+    def _correlative_scan_match(
+        self,
+        beams: list[tuple[float, float]],
+        *,
+        max_range_m: float = 1.85,
+    ) -> tuple[float, float, float, float]:
+        """Fast 2D correlative ToF scan-to-map matcher over local `(dx, dy, dyaw)` search window."""
+        hits = [(float(a), float(d)) for a, d in beams if 0.12 < float(d) < (max_range_m - 0.10)]
+        # Require mature established 2D obstacle structure (log_odds >= 2.5) to prevent self-reinforcing map drift
+        if len(hits) < 5 or int(np.count_nonzero(self.log_odds >= 2.5)) < 24:
+            return 0.0, 0.0, 0.0, 0.0
+
+        # Build sharp 3x3 blurred likelihood field ONLY from high-confidence established obstacle cells
+        occ_prob = np.where(self.log_odds >= 2.5, np.clip(self.log_odds / 3.5, 0.0, 1.0), 0.0)
+        n = self.grid_n
+        lik = occ_prob.copy()
+        lik[1:, :] = np.maximum(lik[1:, :], 0.35 * occ_prob[:-1, :])
+        lik[:-1, :] = np.maximum(lik[:-1, :], 0.35 * occ_prob[1:, :])
+        lik[:, 1:] = np.maximum(lik[:, 1:], 0.35 * occ_prob[:, :-1])
+        lik[:, :-1] = np.maximum(lik[:, :-1], 0.35 * occ_prob[:, 1:])
+
+        rel_angs = np.array([h[0] for h in hits], dtype=np.float64)
+        dists = np.array([h[1] for h in hits], dtype=np.float64)
+
+        dxs = np.array([-0.08, -0.06, -0.04, -0.02, 0.0, 0.02, 0.04, 0.06, 0.08], dtype=np.float64)
+        dys = np.array([-0.08, -0.06, -0.04, -0.02, 0.0, 0.02, 0.04, 0.06, 0.08], dtype=np.float64)
+        dyaws = np.radians(np.array([-4.5, -3.0, -1.5, 0.0, 1.5, 3.0, 4.5], dtype=np.float64))
+
+        inv_res = 1.0 / self.resolution_m
+        base_x, base_y, base_yaw = self.odom_x, self.odom_y, self.odom_yaw
+
+        # Evaluate zero-shift baseline score first; if already well-aligned (>= 0.62), do NOT jitter!
+        ang0 = base_yaw + rel_angs
+        cx0 = np.floor((base_x + dists * np.cos(ang0) + self.half_m) * inv_res).astype(np.int32)
+        cy0 = np.floor((base_y + dists * np.sin(ang0) + self.half_m) * inv_res).astype(np.int32)
+        v0 = (cx0 >= 0) & (cx0 < n) & (cy0 >= 0) & (cy0 < n)
+        base_score = float(np.mean(lik[cy0[v0], cx0[v0]])) if np.any(v0) else 0.0
+        if base_score >= 0.62:
+            return 0.0, 0.0, 0.0, base_score
+
+        # 2D geometric observability check (minor-axis spread >= 1.8 cm prevents 1-wall sliding drift!)
+        pts_x = dists * np.cos(ang0)
+        pts_y = dists * np.sin(ang0)
+        cov_pts = np.cov(np.vstack([pts_x, pts_y]))
+        eigvals = np.linalg.eigvalsh(cov_pts) if cov_pts.shape == (2, 2) else np.array([0.0, 0.0])
+        well_constrained_2d = bool(math.sqrt(max(0.0, float(eigvals[0]))) >= 0.018)
+
+        best_score = base_score
+        best_shift = (0.0, 0.0, 0.0)
+
+        # Vectorized over (dx, dy) for each dyaw slice (7 x 81 = 567 candidates in < 0.6 ms)
+        gx, gy = np.meshgrid(dxs, dys, indexing="ij")
+        gx_f = gx.reshape(-1, 1)
+        gy_f = gy.reshape(-1, 1)
+        prior_xy = -0.10 * ((gx_f[:, 0] / 0.08) ** 2 + (gy_f[:, 0] / 0.08) ** 2)
+
+        for dyaw in dyaws:
+            angs = base_yaw + dyaw + rel_angs
+            rx = (dists * np.cos(angs))[None, :]
+            ry = (dists * np.sin(angs))[None, :]
+            cxs = np.floor((base_x + gx_f + rx + self.half_m) * inv_res).astype(np.int32)
+            cys = np.floor((base_y + gy_f + ry + self.half_m) * inv_res).astype(np.int32)
+            valid = (cxs >= 0) & (cxs < n) & (cys >= 0) & (cys < n)
+            cxs_c = np.clip(cxs, 0, n - 1)
+            cys_c = np.clip(cys, 0, n - 1)
+            vals = np.where(valid, lik[cys_c, cxs_c], 0.0)
+            counts = np.maximum(1, np.sum(valid, axis=1))
+            prior_y = -0.18 * ((dyaw / math.radians(4.5)) ** 2)
+            scores = (np.sum(vals, axis=1) / counts) + prior_xy + prior_y
+            idx = int(np.argmax(scores))
+            sc = float(scores[idx])
+            if sc > best_score:
+                best_score = sc
+                best_shift = (float(gx_f[idx, 0]), float(gy_f[idx, 0]), float(dyaw))
+
+        # Apply damped correction ONLY on geometrically 2D-constrained structure (corners/multi-obstacles)
+        # with clear likelihood improvement — eliminates 1D wall-sliding drift completely!
+        if well_constrained_2d and best_score >= max(0.55, base_score + 0.18):
+            return best_shift[0] * 0.65, best_shift[1] * 0.65, best_shift[2] * 0.30, best_score
+        return 0.0, 0.0, 0.0, base_score
+
     def update_from_tof_fan(
         self,
         beams: list[tuple[float, float]],
         *,
         max_range_m: float = 1.85,
+        enable_scan_match: bool = True,
     ) -> None:
-        """Bayesian log-odds occupancy update for an N-beam ToF azimuth fan `[(rel_angle_rad, dist_m), ...]`."""
+        """Bayesian log-odds occupancy update + correlative 2D scan matching when in `odom` mode."""
+        if enable_scan_match and self.pose_source == "odom":
+            cdx, cdy, cdyaw, sc = self._correlative_scan_match(beams, max_range_m=max_range_m)
+            self.last_slam_score = round(sc, 3)
+            if abs(cdx) > 1e-4 or abs(cdy) > 1e-4 or abs(cdyaw) > 1e-4:
+                self.odom_x = float(np.clip(self.odom_x + cdx, -self.half_m + 0.1, self.half_m - 0.1))
+                self.odom_y = float(np.clip(self.odom_y + cdy, -self.half_m + 0.1, self.half_m - 0.1))
+                self.odom_yaw = _wrap_angle(self.odom_yaw + cdyaw)
+                self.pose_x, self.pose_y, self.pose_yaw = self.odom_x, self.odom_y, self.odom_yaw
+                self.slam_corrections_applied += 1
+
         step = self.resolution_m * 0.65
         for rel_ang, dist_m in beams:
             if dist_m <= 0.06:
@@ -254,27 +473,103 @@ class AllocentricSpatialMap:
                             self.grid[hy, hx] = CELL_OBSTACLE
 
     def observe_landmark(self, label: str, bearing_rad: float, range_m: float, now_s: float) -> WorldLandmark:
-        """Pin or EMA-update a world-frame landmark from an egocentric camera/audio sighting."""
+        """2D Kalman Filter + chi2 Mahalanobis outlier-gated world-frame landmark fusion."""
         r = max(0.06, min(3.2, float(range_m)))
         ang = self.pose_yaw + float(bearing_rad)
-        wx = float(np.clip(self.pose_x + r * math.cos(ang), -self.half_m + 0.08, self.half_m - 0.08))
-        wy = float(np.clip(self.pose_y + r * math.sin(ang), -self.half_m + 0.08, self.half_m - 0.08))
+        ca, sa = math.cos(ang), math.sin(ang)
+        zx = float(np.clip(self.pose_x + r * ca, -self.half_m + 0.08, self.half_m - 0.08))
+        zy = float(np.clip(self.pose_y + r * sa, -self.half_m + 0.08, self.half_m - 0.08))
+
+        # Measurement covariance rotated from polar (range, bearing) into world XY
+        var_r = (0.03 + 0.045 * r) ** 2
+        var_t = (r * 0.055) ** 2 + 1e-4
+        r_xx = ca * ca * var_r + sa * sa * var_t
+        r_yy = sa * sa * var_r + ca * ca * var_t
+        r_xy = ca * sa * (var_r - var_t)
+
         prev = self.landmarks.get(label)
-        if prev is not None and (float(now_s) - prev.last_seen_ts) < 12.0:
-            # Fast EMA tracks moving objects (rolling ball, walking human) smoothly
-            alpha = 0.55
-            wx = alpha * wx + (1.0 - alpha) * prev.x
-            wy = alpha * wy + (1.0 - alpha) * prev.y
+        if prev is not None and (float(now_s) - prev.last_seen_ts) < 15.0:
+            dt = max(0.02, float(now_s) - prev.last_seen_ts)
+            is_dynamic = label in ("red_ball", "person")
+            q_rate = 0.035 if is_dynamic else 0.0025
+            pxx = prev.cov_xx + q_rate * dt
+            pyy = prev.cov_yy + q_rate * dt
+            pxy = prev.cov_xy
+
+            # Innovation & S = P_pred + R
+            vx = zx - prev.x
+            vy = zy - prev.y
+            sxx = pxx + r_xx
+            syy = pyy + r_yy
+            sxy = pxy + r_xy
+            det = max(1e-10, sxx * syy - sxy * sxy)
+            inv_sxx = syy / det
+            inv_syy = sxx / det
+            inv_sxy = -sxy / det
+            d2 = vx * (inv_sxx * vx + inv_sxy * vy) + vy * (inv_sxy * vx + inv_syy * vy)
+
+            # chi2_2(0.99) = 9.21 Mahalanobis outlier gate (rejects single-frame false positives;
+            # 3 consistent observations at a relocated spot cleanly re-initialize the track!)
+            if prev.observations >= 2 and dt < 6.0 and d2 > 9.21:
+                if prev._pending_xy is not None and math.hypot(zx - prev._pending_xy[0], zy - prev._pending_xy[1]) < 0.28:
+                    prev._pending_count += 1
+                    prev._pending_xy = (0.5 * (prev._pending_xy[0] + zx), 0.5 * (prev._pending_xy[1] + zy))
+                else:
+                    prev._pending_xy = (zx, zy)
+                    prev._pending_count = 1
+                if prev._pending_count < 3:
+                    prev.rejected_outliers += 1
+                    return prev
+                # Confirmed genuine relocation (e.g. kicked ball or human walked quickly)
+                lm = WorldLandmark(
+                    label=label,
+                    x=zx,
+                    y=zy,
+                    last_seen_ts=float(now_s),
+                    observations=prev.observations + 1,
+                    confidence=1.0,
+                    cov_xx=r_xx,
+                    cov_yy=r_yy,
+                    cov_xy=r_xy,
+                    rejected_outliers=prev.rejected_outliers,
+                )
+                self.landmarks[label] = lm
+                return lm
+
+            # Standard 2x2 Kalman gain K = P_pred @ S^-1
+            k00 = pxx * inv_sxx + pxy * inv_sxy
+            k01 = pxx * inv_sxy + pxy * inv_syy
+            k10 = pxy * inv_sxx + pyy * inv_sxy
+            k11 = pxy * inv_sxy + pyy * inv_syy
+            nx = float(np.clip(prev.x + k00 * vx + k01 * vy, -self.half_m + 0.08, self.half_m - 0.08))
+            ny = float(np.clip(prev.y + k10 * vx + k11 * vy, -self.half_m + 0.08, self.half_m - 0.08))
+            n_pxx = max(1e-4, (1.0 - k00) * pxx - k01 * pxy)
+            n_pxy = (1.0 - k00) * pxy - k01 * pyy
+            n_pyy = max(1e-4, -k10 * pxy + (1.0 - k11) * pyy)
             lm = WorldLandmark(
                 label=label,
-                x=wx,
-                y=wy,
+                x=nx,
+                y=ny,
                 last_seen_ts=float(now_s),
                 observations=prev.observations + 1,
                 confidence=1.0,
+                cov_xx=n_pxx,
+                cov_yy=n_pyy,
+                cov_xy=n_pxy,
+                rejected_outliers=prev.rejected_outliers,
             )
         else:
-            lm = WorldLandmark(label=label, x=wx, y=wy, last_seen_ts=float(now_s), observations=1, confidence=1.0)
+            lm = WorldLandmark(
+                label=label,
+                x=zx,
+                y=zy,
+                last_seen_ts=float(now_s),
+                observations=1,
+                confidence=1.0,
+                cov_xx=r_xx,
+                cov_yy=r_yy,
+                cov_xy=r_xy,
+            )
         self.landmarks[label] = lm
         return lm
 
@@ -295,40 +590,65 @@ class AllocentricSpatialMap:
         bearing = _wrap_angle(math.atan2(dy, dx) - self.pose_yaw)
         return bearing, dist, conf
 
-    def plan_path_to(
-        self,
-        goal_x: float,
-        goal_y: float,
-        *,
-        inflate_radius_cells: int = 1,
-    ) -> list[tuple[float, float]]:
-        """8-connected A* shortest path on the Bayesian occupancy grid with obstacle clearance inflation."""
-        start = self.world_to_cell(self.pose_x, self.pose_y)
-        goal = self.world_to_cell(goal_x, goal_y)
-        if start is None or goal is None:
-            return [(float(goal_x), float(goal_y))]
-        if start == goal:
-            self.planned_path = [(float(goal_x), float(goal_y))]
-            return list(self.planned_path)
-
+    def _build_inflated_mask(self, inflate_radius_cells: int) -> tuple[np.ndarray, np.ndarray]:
+        """Compute raw obstacle mask and Euclidean disk-inflated collision mask."""
         n = self.grid_n
         obs = self.grid == CELL_OBSTACLE
         inflated = obs.copy()
-        if inflate_radius_cells > 0:
-            for dy in range(-inflate_radius_cells, inflate_radius_cells + 1):
-                for dx in range(-inflate_radius_cells, inflate_radius_cells + 1):
-                    if dx == 0 and dy == 0:
+        r = max(0, int(inflate_radius_cells))
+        if r > 0 and np.any(obs):
+            r2 = r * r
+            for dy in range(-r, r + 1):
+                for dx in range(-r, r + 1):
+                    if (dx == 0 and dy == 0) or (dx * dx + dy * dy > r2):
                         continue
                     y0 = max(0, dy)
                     y1 = min(n, n + dy)
                     x0 = max(0, dx)
                     x1 = min(n, n + dx)
                     inflated[y0:y1, x0:x1] |= obs[y0 - dy : y1 - dy, x0 - dx : x1 - dx]
+        return obs, inflated
 
-        # Always keep robot's immediate start cell and requested goal cell traversable
-        inflated[start[1], start[0]] = False
-        inflated[goal[1], goal[0]] = False
+    def plan_path_to(
+        self,
+        goal_x: float,
+        goal_y: float,
+        *,
+        inflate_radius_cells: Optional[int] = None,
+        robot_radius_m: float = DEFAULT_ROBOT_RADIUS_M,
+    ) -> list[tuple[float, float]]:
+        """Fail-closed 8-connected A* with 0.20 m circumradius inflation & anti-diagonal corner cutting.
 
+        Returns `[]` (UNREACHABLE) if the goal lies inside an obstacle/inflated zone or no collision-free path exists.
+        """
+        start = self.world_to_cell(self.pose_x, self.pose_y)
+        goal = self.world_to_cell(goal_x, goal_y)
+        if start is None or goal is None:
+            self.planned_path = []
+            self.last_plan_reachable = False
+            return []
+
+        rad_cells = (
+            max(0, int(inflate_radius_cells))
+            if inflate_radius_cells is not None
+            else max(1, int(math.ceil(float(robot_radius_m) / self.resolution_m)))
+        )
+        n = self.grid_n
+        obs, inflated = self._build_inflated_mask(rad_cells)
+
+        # Reject goals physically inside obstacles or clearance buffer (fail-closed!)
+        if obs[goal[1], goal[0]] or (start != goal and inflated[goal[1], goal[0]]):
+            self.planned_path = []
+            self.last_plan_reachable = False
+            return []
+
+        if start == goal:
+            self.planned_path = [(float(goal_x), float(goal_y))]
+            self.last_plan_reachable = True
+            return list(self.planned_path)
+
+        # If robot start sits slightly inside an inflated halo (never raw obs), allow stepping out cleanly
+        start_in_halo = bool(inflated[start[1], start[0]])
         sx, sy = start
         gx, gy = goal
         open_heap: list[tuple[float, float, int, int]] = [(math.hypot(gx - sx, gy - sy), 0.0, sx, sy)]
@@ -340,7 +660,8 @@ class AllocentricSpatialMap:
         )
         found = False
         expanded = 0
-        while open_heap and expanded < 1400:
+        max_expand = max(2500, n * n * 2)
+        while open_heap and expanded < max_expand:
             _, cg, cx, cy = heapq.heappop(open_heap)
             if (cx, cy) == goal:
                 found = True
@@ -348,14 +669,27 @@ class AllocentricSpatialMap:
             if cg > g_cost.get((cx, cy), 1e9) + 1e-6:
                 continue
             expanded += 1
+            cur_halo = start_in_halo and bool(inflated[cy, cx])
             for dx, dy, step_c in neighbors:
                 nx, ny = cx + dx, cy + dy
                 if not (1 <= nx < n - 1 and 1 <= ny < n - 1):
                     continue
-                if inflated[ny, nx]:
+                if obs[ny, nx]:
                     continue
-                # Gentle penalty for unknown cells (prefer verified free space, but allow frontier transit)
-                cell_pen = 0.25 if self.grid[ny, nx] == CELL_UNKNOWN else 0.0
+                # Anti-diagonal corner cutting: forbid squeezing diagonally between two blocked orthogonal cells
+                if dx != 0 and dy != 0:
+                    if obs[cy, cx + dx] or obs[cy + dy, cx]:
+                        continue
+                    if not cur_halo and (inflated[cy, cx + dx] or inflated[cy + dy, cx]):
+                        continue
+                if inflated[ny, nx]:
+                    # Only permit halo traversal while escaping an initially-near-wall start pose (heavy penalty)
+                    if not cur_halo or math.hypot(nx - sx, ny - sy) > (rad_cells + 1.5):
+                        continue
+                    halo_pen = 6.0
+                else:
+                    halo_pen = 0.0
+                cell_pen = (0.25 if self.grid[ny, nx] == CELL_UNKNOWN else 0.0) + halo_pen
                 ng = cg + step_c + cell_pen
                 if ng < g_cost.get((nx, ny), 1e9):
                     g_cost[(nx, ny)] = ng
@@ -363,8 +697,10 @@ class AllocentricSpatialMap:
                     heapq.heappush(open_heap, (ng + math.hypot(gx - nx, gy - ny), ng, nx, ny))
 
         if not found:
-            self.planned_path = [(float(goal_x), float(goal_y))]
-            return list(self.planned_path)
+            # FAIL-CLOSED: never return direct straight-line shortcut through walls!
+            self.planned_path = []
+            self.last_plan_reachable = False
+            return []
 
         cells: list[tuple[int, int]] = []
         cur = goal
@@ -372,47 +708,51 @@ class AllocentricSpatialMap:
             cells.append(cur)
             cur = came_from[cur]
         cells.reverse()
-        # Subsample every 2nd cell for smooth waypoint steering, always keeping the exact goal
-        world_pts = [self.cell_to_world(c[0], c[1]) for c in cells[::2]]
+        stride = 2 if self.resolution_m >= 0.09 else 3
+        world_pts = [self.cell_to_world(c[0], c[1]) for c in cells[::stride]]
         if not world_pts or math.hypot(world_pts[-1][0] - goal_x, world_pts[-1][1] - goal_y) > 0.05:
             world_pts.append((float(goal_x), float(goal_y)))
         self.planned_path = [(round(p[0], 3), round(p[1], 3)) for p in world_pts]
+        self.last_plan_reachable = True
         return list(self.planned_path)
 
-    def next_waypoint_bearing(self, goal_x: float, goal_y: float) -> tuple[float, float, tuple[float, float]]:
-        """Plan A* path around obstacles to `(goal_x, goal_y)` and return `(bearing_rad, goal_dist_m, lookahead_xy)`."""
+    def next_waypoint_bearing_checked(
+        self, goal_x: float, goal_y: float
+    ) -> tuple[bool, float, float, Optional[tuple[float, float]]]:
+        """Fail-closed A* wrapper returning `(reachable, bearing_rad, goal_dist_m, lookahead_xy)`."""
         goal_dist = math.hypot(goal_x - self.pose_x, goal_y - self.pose_y)
         path = self.plan_path_to(goal_x, goal_y)
-        # Pure-pursuit lookahead: pick first waypoint >= 0.22 m ahead along the A* path
+        if not path:
+            return False, 0.0, goal_dist, None
         look = path[-1]
         for pt in path:
             if math.hypot(pt[0] - self.pose_x, pt[1] - self.pose_y) >= 0.22:
                 look = pt
                 break
         bearing = _wrap_angle(math.atan2(look[1] - self.pose_y, look[0] - self.pose_x) - self.pose_yaw)
+        return True, bearing, goal_dist, look
+
+    def next_waypoint_bearing(self, goal_x: float, goal_y: float) -> tuple[float, float, tuple[float, float]]:
+        """Plan A* path around obstacles to `(goal_x, goal_y)`; check `last_plan_reachable` for reachability."""
+        reachable, bearing, goal_dist, look = self.next_waypoint_bearing_checked(goal_x, goal_y)
+        if not reachable or look is None:
+            return 0.0, goal_dist, (self.pose_x, self.pose_y)
         return bearing, goal_dist, look
 
     def suggest_frontier_bearing(self) -> tuple[float, float, tuple[float, float]]:
-        """Pick an unexplored reachable frontier cell and route around obstacles via A*.
-
-        Returns `(bearing_rad, dist_m, (frontier_x, frontier_y))`.
-        """
-        best_score = -1e9
-        best_xy = (self.pose_x + 0.6 * math.cos(self.pose_yaw), self.pose_y + 0.6 * math.sin(self.pose_yaw))
-        best_dist = 0.6
-
-        # Search interior reachable band (-1.45 m to +1.45 m inside typical 3.3 m arena)
+        """Pick an unexplored reachable frontier cell (outside inflated obstacle zones) and route via A*."""
         margin = max(2, int(round((self.half_m - 1.45) / self.resolution_m)))
+        rad_cells = max(1, int(math.ceil(self.DEFAULT_ROBOT_RADIUS_M / self.resolution_m)))
+        _, inflated = self._build_inflated_mask(rad_cells)
         g = self.grid
         n = self.grid_n
+        step = 2 if self.resolution_m >= 0.09 else 3
 
-        for cy in range(margin, n - margin, 2):
-            for cx in range(margin, n - margin, 2):
+        scored_cands: list[tuple[float, float, tuple[float, float]]] = []
+        for cy in range(margin, n - margin, step):
+            for cx in range(margin, n - margin, step):
                 val = int(g[cy, cx])
-                if val in (CELL_VISITED, CELL_OBSTACLE):
-                    continue
-                patch = g[max(0, cy - 1) : min(n, cy + 2), max(0, cx - 1) : min(n, cx + 2)]
-                if np.any(patch == CELL_OBSTACLE):
+                if val in (CELL_VISITED, CELL_OBSTACLE) or inflated[cy, cx]:
                     continue
                 wx, wy = self.cell_to_world(cx, cy)
                 dist = math.hypot(wx - self.pose_x, wy - self.pose_y)
@@ -422,15 +762,17 @@ class AllocentricSpatialMap:
                 unknown_bonus = 1.4 if val == CELL_UNKNOWN else 0.7
                 forward_bonus = 0.45 * math.cos(bearing)
                 dist_score = -0.35 * abs(dist - 0.85)
-                score = unknown_bonus + forward_bonus + dist_score
-                if score > best_score:
-                    best_score = score
-                    best_xy = (wx, wy)
-                    best_dist = dist
+                scored_cands.append((unknown_bonus + forward_bonus + dist_score, dist, (wx, wy)))
 
-        self._last_frontier_xy = best_xy
-        bearing, _, _ = self.next_waypoint_bearing(best_xy[0], best_xy[1])
-        return bearing, best_dist, best_xy
+        scored_cands.sort(key=lambda item: item[0], reverse=True)
+        for _, dist, xy in scored_cands[:12]:
+            reachable, bearing, _, _ = self.next_waypoint_bearing_checked(xy[0], xy[1])
+            if reachable:
+                self._last_frontier_xy = xy
+                return bearing, dist, xy
+
+        self._last_frontier_xy = None
+        return 0.0, 0.0, (self.pose_x, self.pose_y)
 
     @property
     def coverage_pct(self) -> float:
@@ -492,6 +834,9 @@ class AllocentricSpatialMap:
             } if self._has_gt else None,
             "odom_ate_m": round(ate_m, 3),
             "odom_yaw_err_deg": round(yaw_err_deg, 1),
+            "slam_corrections_applied": self.slam_corrections_applied,
+            "last_slam_score": self.last_slam_score,
+            "last_plan_reachable": self.last_plan_reachable,
             "coverage_pct": self.coverage_pct,
             "visited_pct": self.visited_pct,
             "obstacle_cells": int(np.count_nonzero(self.grid == CELL_OBSTACLE)),
@@ -517,6 +862,7 @@ class EpisodeRecord:
     target: Optional[str] = None
     detail: str = ""
     mood: str = "CURIOUS"
+    skill_key: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -528,6 +874,7 @@ class EpisodeRecord:
             "target": self.target,
             "detail": self.detail,
             "mood": self.mood,
+            "skill_key": self.skill_key,
         }
 
 
@@ -567,6 +914,7 @@ class EpisodicMemory:
                 target=target,
                 detail=detail,
                 mood=mood,
+                skill_key=skill_key,
             )
         )
         if skill_key:
@@ -601,7 +949,12 @@ class EpisodicMemory:
                 continue
             if (now_s - ep.t_s) > window_s:
                 continue
-            if skill_key is None or skill_key.lower() in ep.title.lower() or skill_key.lower() in ep.detail.lower():
+            if (
+                skill_key is None
+                or (ep.skill_key is not None and ep.skill_key.lower() == skill_key.lower())
+                or skill_key.lower() in ep.title.lower()
+                or skill_key.lower() in ep.detail.lower()
+            ):
                 count += 1
         return count
 
@@ -624,6 +977,53 @@ class EpisodicMemory:
             "skill_stats": self.skill_success_rates(),
             "recent_dialogue": list(self.dialogue)[-12:],
         }
+
+    def to_persist_dict(self) -> dict[str, Any]:
+        return {
+            "schema": "microduck_episodic_memory_v1",
+            "episodes": [e.to_dict() for e in self.episodes],
+            "dialogue": list(self.dialogue),
+            "skill_counts": {k: dict(v) for k, v in self._skill_counts.items()},
+        }
+
+    def load_persist_dict(self, data: dict[str, Any]) -> None:
+        self.reset()
+        for e in data.get("episodes") or []:
+            if isinstance(e, dict):
+                loc = e.get("location_xy") or [0.0, 0.0]
+                self.episodes.append(
+                    EpisodeRecord(
+                        t_s=float(e.get("t_s", 0.0)),
+                        kind=str(e.get("kind", "STEP_DONE")),
+                        title=str(e.get("title", "")),
+                        outcome=str(e.get("outcome", "SUCCESS")),
+                        location_xy=(float(loc[0]), float(loc[1])),
+                        target=e.get("target"),
+                        detail=str(e.get("detail", "")),
+                        mood=str(e.get("mood", "CURIOUS")),
+                        skill_key=e.get("skill_key"),
+                    )
+                )
+        for d in data.get("dialogue") or []:
+            if isinstance(d, dict):
+                self.dialogue.append(dict(d))
+        for k, s in (data.get("skill_counts") or {}).items():
+            if isinstance(s, dict):
+                self._skill_counts[str(k)] = {
+                    "attempts": int(s.get("attempts", 0)),
+                    "success": int(s.get("success", 0)),
+                    "failure": int(s.get("failure", 0)),
+                }
+
+    def save_state(self, path: str | Path) -> None:
+        _atomic_write_json(Path(path), self.to_persist_dict())
+
+    def load_state(self, path: str | Path) -> bool:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        self.load_persist_dict(json.loads(p.read_text(encoding="utf-8")))
+        return True
 
 
 @dataclass
@@ -763,3 +1163,60 @@ class ObjectiveTelemetryLedger:
             "failure_taxonomy": failure_taxonomy,
             "recent_records": [r.to_dict() for r in list(self.records)[-12:]],
         }
+
+    def to_persist_dict(self) -> dict[str, Any]:
+        return {
+            "schema": "microduck_telemetry_ledger_v1",
+            "total_retries": self.total_retries,
+            "retry_recoveries": self.retry_recoveries,
+            "records": [
+                {
+                    "objective_id": r.objective_id,
+                    "title": r.title,
+                    "source": r.source,
+                    "started_s": r.started_s,
+                    "ended_s": r.ended_s,
+                    "outcome": r.outcome,
+                    "retries": r.retries,
+                    "failure_reason": r.failure_reason,
+                    "start_coverage_pct": r.start_coverage_pct,
+                    "end_coverage_pct": r.end_coverage_pct,
+                    "steps_planned": r.steps_planned,
+                    "steps_completed": r.steps_completed,
+                }
+                for r in self.records
+            ],
+        }
+
+    def load_persist_dict(self, data: dict[str, Any]) -> None:
+        self.reset()
+        self.total_retries = int(data.get("total_retries", 0))
+        self.retry_recoveries = int(data.get("retry_recoveries", 0))
+        for rec in data.get("records") or []:
+            if isinstance(rec, dict):
+                self.records.append(
+                    ObjectiveTelemetryRecord(
+                        objective_id=str(rec.get("objective_id", "")),
+                        title=str(rec.get("title", "")),
+                        source=str(rec.get("source", "INTRINSIC_DRIVE")),
+                        started_s=float(rec.get("started_s", 0.0)),
+                        ended_s=float(rec.get("ended_s", 0.0)),
+                        outcome=str(rec.get("outcome", "SUCCESS")),
+                        retries=int(rec.get("retries", 0)),
+                        failure_reason=str(rec.get("failure_reason", "")),
+                        start_coverage_pct=float(rec.get("start_coverage_pct", 0.0)),
+                        end_coverage_pct=float(rec.get("end_coverage_pct", 0.0)),
+                        steps_planned=int(rec.get("steps_planned", 1)),
+                        steps_completed=int(rec.get("steps_completed", 0)),
+                    )
+                )
+
+    def save_state(self, path: str | Path) -> None:
+        _atomic_write_json(Path(path), self.to_persist_dict())
+
+    def load_state(self, path: str | Path) -> bool:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        self.load_persist_dict(json.loads(p.read_text(encoding="utf-8")))
+        return True

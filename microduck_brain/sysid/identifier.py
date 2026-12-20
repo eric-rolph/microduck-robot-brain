@@ -89,15 +89,24 @@ def identify_transport_latency_ticks(
     if step_tick is None:
         step_tick = int(np.argmax(np.abs(dc))) + 1
 
+    pre_dm = np.diff(m[max(0, step_tick - 6) : step_tick]) if step_tick > 2 else np.array([0.0])
+    pre_dm_std = float(np.std(pre_dm)) if len(pre_dm) > 1 else 0.002
     pre_baseline = float(np.median(m[max(0, step_tick - 6) : step_tick])) if step_tick > 1 else float(m[0])
     pre_std = float(np.std(m[max(0, step_tick - 6) : step_tick])) if step_tick > 2 else 0.002
-    thresh = max(0.008, 3.8 * pre_std)
+    step_sign = 1.0 if (step_tick < len(c) and c[step_tick] >= c[max(0, step_tick - 1)]) else -1.0
+    # Single-tick directional velocity jump is drift-invariant under slow pre-step settling
+    # and cleanly pinpoints the exact first tick the delayed servo step engages through backlash.
+    dm_thresh = max(0.010, 4.0 * pre_dm_std)
+    thresh = max(0.012, 3.8 * pre_std)
     onset_lag = None
     for lag in range(0, max_lag_ticks + 2):
         idx = step_tick + lag
-        if idx < len(m) and abs(float(m[idx]) - pre_baseline) > thresh:
-            onset_lag = lag
-            break
+        if idx < len(m):
+            vel_jump = step_sign * (float(m[idx]) - float(m[idx - 1])) if idx > 0 else 0.0
+            disp_jump = step_sign * (float(m[idx]) - pre_baseline)
+            if vel_jump > dm_thresh or disp_jump > thresh:
+                onset_lag = lag
+                break
 
     est_ticks = int(onset_lag) if onset_lag is not None else 1
     return {
@@ -277,6 +286,63 @@ class SystemIdentifier:
                 best_kp = float(cand)
         return best_kp
 
+    def _fit_kp_and_backlash_dynamic(
+        self,
+        variant: Any,
+        j_idx: int,
+        cmd_seq: list[np.ndarray],
+        meas_seq: np.ndarray,
+        *,
+        init_kp_scale: float,
+        latency_ticks: int,
+        v_oc: float,
+        r_int: float,
+        seed: int,
+    ) -> tuple[float, float]:
+        """Jointly identify `(kp_scale, backlash_deg)` from dynamic bidirectional reversal sweeps.
+
+        With an output-side magnetic encoder (matching Pollen `BacklashEncoderBamActuator`),
+        serial gear free-play is unobservable at static dwell once the rotor winds into the tooth
+        face, but creates a distinct rotor-inertia traversal lag on every torque reversal.
+        """
+        best_err = float("inf")
+        best_kp = float(init_kp_scale)
+        best_bl = 0.0
+
+        def eval_cand(kp_c: float, bl_c: float) -> float:
+            dr = DomainRandomizationConfig(
+                kp_scale=float(kp_c),
+                backlash_deg=float(bl_c),
+                latency_ticks=latency_ticks,
+                battery_v_oc=v_oc,
+                battery_r_int=r_int,
+                sensor_noise_scale=0.0,
+            )
+            sim = MicroduckPlant(robot_variant=variant, dr_config=dr, seed=seed)
+            sim.reset(seed=seed)
+            preds = np.array([sim.step(qc).qpos[j_idx] for qc in cmd_seq], dtype=np.float64)
+            sim.close()
+            return float(np.mean(np.square(preds - meas_seq)))
+
+        # Coarse backlash scan at initial step-identified kp_scale
+        for bl_c in np.linspace(0.0, 2.8, 8):
+            err = eval_cand(init_kp_scale, float(bl_c))
+            if err < best_err:
+                best_err = err
+                best_bl = float(bl_c)
+
+        # Joint local refinement around (init_kp_scale, best_bl)
+        kp_grid = np.linspace(max(0.55, init_kp_scale - 0.12), min(1.35, init_kp_scale + 0.12), 5)
+        bl_grid = np.linspace(max(0.0, best_bl - 0.5), min(3.2, best_bl + 0.5), 5)
+        for kp_c in kp_grid:
+            for bl_c in bl_grid:
+                err = eval_cand(float(kp_c), float(bl_c))
+                if err < best_err:
+                    best_err = err
+                    best_kp = float(kp_c)
+                    best_bl = float(bl_c)
+        return best_kp, round(best_bl, 3)
+
     def run_on_plant(self, unknown_plant: MicroduckPlant, *, seed: int = 42) -> SysIdReport:
         """Identify IMU bias, battery (V_oc, R_int), latency, kp_scale, and backlash from live 50 Hz physics."""
         n_dof = unknown_plant.n_dof
@@ -318,17 +384,17 @@ class SystemIdentifier:
         # Phase 2: Step excitation on head_yaw for exact transport latency, kp_scale, and loaded battery regression
         q_stand = q0.copy()
         if n_dof >= 15:
-            q_stand[4] += 0.035
-            q_stand[14] -= 0.035
+            q_stand[4] += 0.060
+            q_stand[14] -= 0.060
         unknown_plant.reset(seed=seed + 1)
         cmd_step_full: list[np.ndarray] = []
         cmd_step, meas_step = [], []
-        step_k = 12
-        for k in range(45):
+        step_k = 18
+        for k in range(52):
             q_cmd = q_stand.copy()
-            step_val = 0.55 if (step_k <= k < 30) else (-0.25 if (30 <= k < 42) else 0.0)
+            step_val = 0.55 if (step_k <= k < 36) else (-0.25 if (36 <= k < 48) else 0.0)
             q_cmd[j_idx] = q_stand[j_idx] + step_val
-            if 12 <= k < 38:
+            if step_k <= k < 44:
                 q_cmd[5] = q_stand[5] + 0.35 * math.sin(0.5 * k)
                 q_cmd[6] = q_stand[6] + 0.35 * math.cos(0.5 * k)
             s = unknown_plant.step(q_cmd)
@@ -351,45 +417,30 @@ class SystemIdentifier:
             seed=seed + 1,
         )
 
-        # Phase 3: Quasi-static bidirectional approach-and-dwell sweep for gear backlash deadband ID
+        # Phase 3: Dynamic bidirectional multi-reversal sweep for output-side encoder gear backlash + kp_scale ID
         unknown_plant.reset(seed=seed + 2)
-        cmd_tri, meas_tri = [], []
-        hold_up, hold_dn = [], []
-        schedule: list[tuple[float, str]] = []
-        for _ in range(2):
-            for v in np.linspace(0.0, -0.24, 15):
-                schedule.append((float(v), ""))
-            for v in np.linspace(-0.24, 0.0, 20):
-                schedule.append((float(v), ""))
-            for h in range(18):
-                schedule.append((0.0, "up" if h >= 10 else ""))
-            for v in np.linspace(0.0, 0.24, 15):
-                schedule.append((float(v), ""))
-            for v in np.linspace(0.24, 0.0, 20):
-                schedule.append((float(v), ""))
-            for h in range(18):
-                schedule.append((0.0, "dn" if h >= 10 else ""))
-
-        for k, (val, tag) in enumerate(schedule):
+        cmd_rev_full: list[np.ndarray] = []
+        meas_rev: list[float] = []
+        for k in range(100):
+            t = k * CONTROL_DT_S
             q_cmd = q_stand.copy()
-            q_cmd[j_idx] = q_stand[j_idx] + val
+            q_cmd[j_idx] = q_stand[j_idx] + 0.22 * math.sin(2.0 * math.pi * 0.9 * t) + 0.09 * math.sin(2.0 * math.pi * 2.3 * t)
             s = unknown_plant.step(q_cmd)
-            cmd_tri.append(q_cmd[j_idx])
-            meas_tri.append(s.qpos[j_idx])
-            if tag == "up":
-                hold_up.append(k)
-            elif tag == "dn":
-                hold_dn.append(k)
+            cmd_rev_full.append(q_cmd)
+            meas_rev.append(s.qpos[j_idx])
 
-        bl_res = identify_backlash_deadband_deg(
-            np.asarray(cmd_tri),
-            np.asarray(meas_tri),
+        est_kp_scale, est_bl_deg = self._fit_kp_and_backlash_dynamic(
+            unknown_plant.robot_variant,
+            j_idx,
+            cmd_rev_full,
+            np.asarray(meas_rev, dtype=np.float64),
+            init_kp_scale=est_kp_scale,
             latency_ticks=lat_res["latency_ticks"],
-            hold_indices_up=hold_up,
-            hold_indices_dn=hold_dn,
-            identified_kp_scale=est_kp_scale,
-            identified_v_oc=batt_res["v_oc"],
+            v_oc=batt_res["v_oc"],
+            r_int=batt_res["r_int_ohm"],
+            seed=seed + 2,
         )
+        bl_res = {"backlash_deg": est_bl_deg, "hysteresis_rad": round(math.radians(est_bl_deg), 5)}
 
         # Phase 4: Held-out multi-sine validation comparing identified simulator vs unknown plant
         val_cmds = []

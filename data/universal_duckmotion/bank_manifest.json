@@ -4,14 +4,14 @@
   "total_feasible": 478,
   "total_rejected": 9,
   "train": {
-    "npz_path": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\data\\universal_duckmotion\\universal_mocap_train.npz",
+    "npz_path": "data\\universal_duckmotion\\universal_mocap_train.npz",
     "bytes": 21676591,
     "num_clips": 438,
     "total_frames": 157975,
     "total_duration_min": 52.66
   },
   "held_out_zero_shot": {
-    "npz_path": "C:\\Users\\ericr\\Documents\\antigravity\\radiant-davinci\\data\\universal_duckmotion\\universal_mocap_held_out.npz",
+    "npz_path": "data\\universal_duckmotion\\universal_mocap_held_out.npz",
     "bytes": 2038327,
     "num_clips": 40,
     "total_frames": 14796,

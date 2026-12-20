@@ -110,13 +110,13 @@ class CapturePointBalanceController:
     def __init__(
         self,
         *,
-        kp_pitch: float = 1.10,
-        kd_pitch: float = 0.18,
+        kp_pitch: float = 1.35,
+        kd_pitch: float = 0.22,
         kp_roll: float = 0.70,
-        kd_roll: float = 0.14,
-        k_icp_x: float = 0.65,
+        kd_roll: float = 0.16,
+        k_icp_x: float = 0.55,
         k_icp_y: float = 0.55,
-        ankle_pitch_trim_rad: float = 0.035,
+        ankle_pitch_trim_rad: float = 0.060,
         com_height_m: float = 0.145,
     ) -> None:
         self.kp_pitch = float(kp_pitch)

@@ -822,7 +822,7 @@ def render_full_demo():
     subprocess.run(ffmpeg_cmd, check=True)
     print(f"Final 1080P Demo Video created: {FINAL_VIDEO_PATH} ({FINAL_VIDEO_PATH.stat().st_size / 1e6:.2f} MB)")
 
-    brain_dir = Path(r"C:\Users\ericr\.gemini\antigravity\brain\c229d8cc-c2ed-4298-a1e2-b37f2ddd81a0")
+    brain_dir = Path(os.environ.get("MICRODUCK_MEDIA_DIR", str(Path(__file__).resolve().parents[1] / "output")))
     if brain_dir.exists():
         target_art = brain_dir / "microduck_brain_demo_1080p.mp4"
         shutil.copy2(FINAL_VIDEO_PATH, target_art)

@@ -34,14 +34,14 @@ const FILMS = {
     metric: "4-Tier Duck Brain · Unscripted Contact",
     src: "media/microduck_red_ball_physics_web.mp4",
     poster: "media/poster_red_ball_physics.png",
-    desc: "End-to-end 4-tier Duck Brain rollout in MuJoCo combining approach locomotion, deep bow, forward somersaults back to standing, and an unscripted ball kick through a 6-block wooden tower.",
+    desc: "Four-tier Duck Brain rollout in MuJoCo combining approach locomotion, deep bow, forward somersaults back to standing, and an unscripted ball kick through a 6-block wooden tower.",
   },
   arena: {
     title: "Pollen Microduck Arena Benchmarks",
     metric: "5 / 5 Official Events · 0 Falls",
     src: "media/microduck_pollen_arena_web.mp4",
     poster: "media/poster_pollen_arena.png",
-    desc: "Runs across all five official pollen-robotics/microduck-arena events plus pixel-only Vision Soccer: sprint-2m (4.19 s), roller-sprint-2m (3.31 s), sock-heist-6m (6.66 m / 0 red-light penalties), hill-climb-1m5 (4.69 s), tug-of-war (5/5 pit knockouts), and 75% goals from raw 64x64 RGB pixels.",
+    desc: "Runs across all five official pollen-robotics/microduck-arena events plus Hierarchical Visual-DR Soccer v5: sprint-2m (4.19 s vs 4.89 s ref), roller-sprint-2m (3.04 s vs 3.13 s ref), sock-heist-6m (10.11 s vs 16.98 s ref, -40.5%), hill-climb-1m5 (4.69 s vs 5.87 s ref), tug-of-war (+143.85 cm, 5/5 pit knockouts), and closed-loop 4-D RGB Soccer v5.",
   },
 };
 
@@ -54,13 +54,14 @@ from microduck_brain.universal_duckmotion_player import (
 )
 
 repo = "SilentMrE/microduck-universal-duckmotion"
+# Primary (motion_audit PASS, 8c468dc0f65e4a6e) or hardware-slew companion (v7_r39_slew_safe.onnx)
 onnx_path = hf_hub_download(repo, "v7_pi_fast/universal_duckmotion_v7_pi_fast.onnx")
 bank_path = hf_hub_download(repo, "v7_pi_fast/universal_mocap_5k_held_out_v7_filtered.npz")
 
-player = UniversalDuckMotionPlayer(onnx_path)  # 819 KiB, 330-D -> 15-D, 86.5 kHz C++20 / 66.1 kHz Python
+player = UniversalDuckMotionPlayer(onnx_path)  # 819 KiB, 330-D -> 15-D (desktop Zen 5: 11.6 us C++20)
 bank = MotionBankIndex(bank_path)
 
-player.start(bank.get_clip(0))  # Raw .npz/.bvh clips are also auto-filtered on load!
+player.start(bank.get_clip(0))  # Raw .npz/.bvh clips are auto-filtered on load
 done, target_q15, raw_action = player.step(
     gyro=np.zeros(3, dtype=np.float32),
     grav=np.array([0.0, 0.0, -1.0], dtype=np.float32),
@@ -78,7 +79,7 @@ microduck-video2duck --preset dance --output-dir runs/dance_report
 microduck-video2duck path/to/motion.bvh --output-dir runs/bvh_eval
 microduck-video2duck path/to/dance.mp4 --output-dir runs/video_eval`,
 
-  sandbox: `# Start the 50 Hz Microduck Interactive Studio (4 arenas + Research Lab + AI Human)
+  sandbox: `# Start the 50 Hz Microduck Interactive Studio (6 arenas + Research Lab + AI Human)
 microduck-sandbox --port 8767
 # or: python scripts/run_live_sandbox.py --port 8767
 
@@ -91,28 +92,31 @@ microduck-sandbox --port 8767
 # Run the full local test suite
 python -m pytest -p no:xonsh tests/ -q`,
 
-  cm4: `# Factory Pollen RK3566 deployment (Windows PowerShell native OpenSSH):
-.\\scripts\\deploy_to_rk3566.ps1 -Target duck@microduck.local
-# Linux / macOS RK3566 or Raspberry Pi CM4/CM5:
+  cm4: `# 1. Deploy SHA256-verified runtime & C++20 robotd to RK3566 (or CM4/CM5)
 ./scripts/deploy_to_rk3566.sh duck@microduck.local
-./scripts/deploy_to_cm4.sh duck@microduck.local
 
-# Calibrate 15-DOF joint zero trims and IMU bias on level ground
-microduck-calibrate --live --output config/hardware_calibration.json
-microduck-calibrate --verify config/hardware_calibration.json
+# 2. Day-1 bench-hung System ID (XL330 step, backlash, bus jitter, 2S LiPo sag, IMU bias)
+python3 scripts/day1_hardware_sysid.py --live --endpoint /run/robotd.sock \\
+  --joint head_pitch --write-calibration config/hardware_calibration.json
 
-# Run hardware pre-flight checks and interactive control on the robot
-python3 scripts/check_physical_duck.py --target rk3566
-python3 scripts/run_physical_microduck.py --target rk3566 --interactive --dashboard`,
+# 3. Staged 5-gate physical bring-up (Stage 0 bench hang -> Stage 4 tethered mat walk)
+python3 scripts/day1_bringup_cli.py --endpoint /run/robotd.sock --stage 0
+python3 scripts/day1_bringup_cli.py --endpoint /run/robotd.sock --stage 1
+python3 scripts/day1_bringup_cli.py --endpoint /run/robotd.sock --stage 2 --vx 0.08
+
+# 4. Day-1 real-camera capture, auto-label QC sheet, YOLO11n fine-tune & RKNN re-export
+python3 scripts/day1_real_camera_finetune.py --camera-index 0 --target-frames 300 --stop-after-review`,
 };
 
 const state = {
   v3Rows: [],
   v3Summary: null,
-  v4Summary: null,
   v5Summary: null,
   v7Summary: null,
-  daggerSummary: null,
+  v7Panel: null,
+  v7Compare: null,
+  soccerOod: null,
+  tugSummary: null,
   mode: "v7_audit",
   source: "all",
   sort: "rmse_asc",
@@ -186,73 +190,176 @@ function setupCodeTabs() {
   renderCode("python");
 }
 
+function _pct(x, digits = 1) {
+  return x == null || !Number.isFinite(Number(x)) ? "n/a" : `${(Number(x) * 100).toFixed(digits)}%`;
+}
+
+function _num(x, digits = 2, suffix = "") {
+  return x == null || !Number.isFinite(Number(x)) ? "n/a" : `${Number(x).toFixed(digits)}${suffix}`;
+}
+
+function renderHeroFacts() {
+  const cmp = state.v7Compare?.candidates || {};
+  const r16 = cmp.v7_r16_unified;
+  const r39 = cmp.v7_r39_direct_anneal;
+  const pb = state.v7Panel;
+  const full = pb?.full_78_clip_bank || null;
+
+  const elPol = document.getElementById("hero-fact-policy");
+  const elHoLbl = document.getElementById("hero-fact-heldout-label");
+  const elHo = document.getElementById("hero-fact-heldout");
+  const elAud = document.getElementById("hero-fact-audit");
+
+  if (elPol) {
+    const kib = r16?.size_kib ? `${Math.round(r16.size_kib)} KiB` : "819 KiB";
+    const cMs = pb?.cpu_latency_student?.p50_ms;
+    const hz = cMs ? `${Math.round(1000 / cMs / 1000)} kHz Zen 5 CPU` : "11.6 us Zen 5 C++20";
+    elPol.textContent = `${kib} (${r16?.sha256_16 || "8c468dc0f65e4a6e"}) · ${hz}`;
+  }
+  if (elHo && full) {
+    const nClips = full.overall?.unique_clips ?? 51;
+    const nRuns = full.overall?.rollouts ?? 153;
+    const surv = full.overall?.survival_rate;
+    const sndr = full.locomotion?.signed_net_disp_ratio_clustered?.mean;
+    if (elHoLbl) elHoLbl.textContent = `${nClips}-Clip Held-Out (${nRuns} runs, Sim)`;
+    elHo.textContent = `${_pct(surv, 1)} Surv · ${_num(sndr, 3)} Signed NDR`;
+  }
+  if (elAud && r16) {
+    const a16 = r16.immutable_motion_audit;
+    const s39 = r39?.stress_suite_slew024?.stress_1a_2deg_40ms?.overall?.survival_rate;
+    elAud.textContent = `r16 Audit ${a16?.honest_gate_passed ? "PASS" : "FAIL"} (${_num(a16?.locomotion?.mean_swing_phase_f1, 3)} F1) · r39 Slew Stress ${_pct(s39, 1)}`;
+  }
+}
+
+function renderStressMatrix() {
+  const tbody = document.getElementById("stress-matrix-tbody");
+  const sub = document.getElementById("stress-matrix-subtitle");
+  if (!tbody) return;
+  const cmp = state.v7Compare?.candidates || {};
+  const pb = state.v7Panel;
+
+  if (sub && pb?.cpu_latency_student) {
+    const c = pb.cpu_latency_student;
+    sub.textContent = `Desktop 1-thread CPU: p50=${_num(c.p50_ms, 4, " ms")} (${Math.round(c.mean_hz || 0).toLocaleString()} Hz, ${c.os || "x86_64"} ORT ${c.ort_version || ""}; RK3566 unmeasured)`;
+  }
+
+  const rowsHtml = [];
+  const pushRow = (label, suiteObj) => {
+    if (!suiteObj || !suiteObj.overall || !suiteObj.locomotion || !suiteObj.expressive) return;
+    const ov = suiteObj.overall;
+    const lo = suiteObj.locomotion;
+    const ex = suiteObj.expressive;
+    const ndr = _num(lo.net_disp_ratio_clustered?.mean, 3);
+    const sndr = _num(lo.signed_net_disp_ratio_clustered?.mean, 3);
+    const swH = _num(lo.swing_f1_height_nonempty_clustered?.mean, 3);
+    const swG = _num(lo.swing_f1_grf_nonempty_clustered?.mean, 3);
+    const rmseL = _num(lo.mean_all_rmse_deg, 2, "°");
+    const rmseE = _num(ex.mean_all_rmse_deg, 2, "°");
+    const slew95 = _num(ov.p95_max_abs_action_delta, 3);
+    const cot = _num(lo.mean_mech_cot, 2);
+    rowsHtml.push(`
+      <tr>
+        <td><code>${escapeHtml(label)}</code></td>
+        <td class="num">${escapeHtml(ov.rollouts ?? "—")}</td>
+        <td class="num">${escapeHtml(_pct(ov.survival_rate, 1))} / ${escapeHtml(_pct(lo.survival_rate, 1))}</td>
+        <td class="num">${escapeHtml(ndr)} / ${escapeHtml(sndr)}</td>
+        <td class="num">${escapeHtml(swH)} / ${escapeHtml(swG)}</td>
+        <td class="num">${escapeHtml(rmseL)} / ${escapeHtml(rmseE)}</td>
+        <td class="num">${escapeHtml(slew95)} / ${escapeHtml(cot)}</td>
+      </tr>`);
+  };
+
+  if (pb?.full_78_clip_bank) {
+    const nC = pb.full_78_clip_bank.overall?.unique_clips ?? 51;
+    pushRow(`v7_r16 · Full ${nC}-Clip Held-Out (unclamped)`, pb.full_78_clip_bank);
+  }
+  const stressSpecs = [
+    ["v7_r16_unified", "v7_r16 (audit PASS)"],
+    ["v7_r39_direct_anneal", "v7_r39 (slew-safe, RIP=True)"],
+  ];
+  const modeSpecs = [
+    ["nominal_unclamped", "nominal (unclamped)"],
+    ["nominal_slew_024", "nominal (slew 0.24)"],
+    ["slope_pm5deg", "slope ±5° (slew 0.24)"],
+    ["slope_8p_6r", "slope ±8°/±6° (slew 0.24)"],
+    ["stress_1a_2deg_40ms", "1A+2°+40ms (slew 0.24)"],
+    ["stress_lag_60ms", "60ms lag (slew 0.24)"],
+  ];
+  for (const [ckey, clbl] of stressSpecs) {
+    const sm = cmp[ckey]?.stress_suite_slew024;
+    if (!sm) continue;
+    for (const [mkey, mlbl] of modeSpecs) {
+      if (sm[mkey]) pushRow(`${clbl} · ${mlbl}`, sm[mkey]);
+    }
+  }
+
+  if (!rowsHtml.length) {
+    tbody.innerHTML = `<tr><td colspan="7">Stress-matrix JSON not yet generated; run <code>python scripts/compare_v7_candidates.py</code>.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = rowsHtml.join("");
+}
+
 function renderModelCards() {
   const host = document.getElementById("model-comparison");
-  const v3 = state.v3Summary?.bam_eval_held_out_zero_shot;
-  const v4Pi = state.v4Summary?.pi_fast_student_256_256_128;
-  const v5 = state.v5Summary?.unseen_amplitude_audit;
-  const v7 = state.v7Summary;
-  const v7L = v7?.locomotion;
-  const v7O = v7?.overall;
-  const dag = state.daggerSummary;
-  const dagCl = dag?.closed_loop_pixel_only_eval;
-
-  const pyUs = v7
-    ? (v7.python_ort_mean_us ?? (v7.python_1thread_ms != null ? v7.python_1thread_ms * 1000 : 15.1))
-    : 15.1;
-  const pyHz = v7 ? (v7.python_ort_hz ?? v7.python_1thread_hz ?? 66076) : 66076;
-  const v7Pb = v7?.panel_benchmark;
-  const cpuDual = v7 && v7.cpp20_mean_us != null
-    ? `${v7.cpp20_mean_us.toFixed(2)} us (${(v7.cpp20_hz / 1000).toFixed(1)} kHz) / ${pyUs.toFixed(1)} us (${(pyHz / 1000).toFixed(1)} kHz)`
-    : "11.56 us (86.5 kHz) / 15.1 us (66.1 kHz)";
+  const cmp = state.v7Compare?.candidates || {};
+  const r16 = cmp.v7_r16_unified;
+  const r39 = cmp.v7_r39_direct_anneal;
+  const a16 = r16?.immutable_motion_audit;
+  const a39 = r39?.immutable_motion_audit;
+  const s16 = r16?.stress_suite_slew024;
+  const s39 = r39?.stress_suite_slew024;
+  const ood = state.soccerOod;
+  const nomSoc = ood?.nominal;
+  const abSoc = ood?.causal_ablations;
 
   const cards = [
     {
-      name: "v7_pi_fast (330-D · Recommended)",
-      size: v7 ? `${Math.round(v7.onnx_bytes / 1024)} KiB` : "819 KiB",
-      desc: "5-tick history-conditioned 320-224-128 student trained with a 345-D Markov critic and full all-body mass/CoM/friction/slope DR. Passes the immutable 72-rollout honest audit gate in 50 Hz BAM M6 MuJoCo (physical hardware transfer pending unit delivery).",
+      name: "v7_r16_unified (Primary · Audit PASS)",
+      size: r16 ? `${Math.round(r16.size_kib)} KiB` : "819 KiB",
+      desc: "5-tick history (330-D -> 15-D) primary checkpoint (SHA 8c468dc0f65e4a6e). Passes immutable motion_audit.py locomotion displacement/swing gates; collapses under 0.24 rad/tick slew clamp due to high action chatter (p95=1.85 rad/tick).",
       featured: true,
       metrics: [
-        ["78-Clip Held-Out (234)", v7Pb ? `${(v7Pb.full_78_overall_surv * 100).toFixed(0)}% surv · ${(v7Pb.full_78_loco_ndr.mean * 100).toFixed(1)}% NDR` : "100% surv · 90.3% NDR"],
-        ["Honest Audit / Swing F1", v7L ? `${v7.honest_gate_passed ? "PASS" : "FAIL"} · ${v7L.mean_swing_phase_f1.toFixed(3)} audit · ${v7Pb.full_78_loco_swH_18mm.mean.toFixed(3)} 78-clip` : "PASS · 0.622 audit · 0.578 78-clip"],
-        ["Full DR Flat / Sloped", v7Pb ? `${(v7Pb.stress_full_dr_flat_overall_surv * 100).toFixed(1)}% / ${(v7Pb.stress_full_dr_sloped_overall_surv * 100).toFixed(1)}%` : "98.6% / 91.7%"],
-        ["C++20 / Python CPU", cpuDual],
+        ["Immutable Audit", a16 ? `PASS · RIP=${a16.running_in_place_detected} · ${_num(a16.locomotion.mean_swing_phase_f1, 3)} swF1` : "PASS"],
+        ["Loco / Expr RMSE", a16 ? `${_num(a16.locomotion.mean_joint_rmse_deg, 2, "°")} / ${_num(a16.expressive.mean_joint_rmse_deg, 2, "°")}` : "21.41° / 8.21°"],
+        ["NDR / Signed NDR", s16 ? `${_num(a16?.locomotion?.mean_net_disp_ratio, 3)} / ${_num(s16.nominal_unclamped.locomotion.signed_net_disp_ratio_clustered?.mean, 3)}` : "1.098 / 0.815"],
+        ["Slew 0.24 / ±5° Slope", s16 ? `${_pct(s16.nominal_slew_024.locomotion.survival_rate, 1)} / ${_pct(s16.slope_pm5deg.locomotion.survival_rate, 1)} loco` : "37.8% / 11.1% loco"],
       ],
     },
     {
-      name: "DAgger + ACT Soccer v4 (RGB)",
-      size: dag?.export ? `${dag.export.onnx_mib.toFixed(2)} MiB` : "3.44 MiB",
-      desc: "Closed-loop pixel-only 16:9 Eye Cam -> 64x64 RGB + 36-D proprioception Action-Chunking Transformer with 8-step temporal ensembling on the physical Soccer Pitch arena.",
+      name: "v7_r39_slew_safe (Hardware-Slew Companion)",
+      size: r39 ? `${Math.round(r39.size_kib)} KiB` : "821 KiB",
+      desc: "Experimental hardware-slew companion (SHA 705309450aa55637). Zero collapse at 0.24 rad/tick slew and 0.00% torque violations across slopes/lag, but fails immutable motion_audit.py (RIP=True, low foot lift).",
       featured: false,
       metrics: [
-        ["Pixel-Only Survival", dagCl ? `${(dagCl.survival_rate * 100).toFixed(0)}% (${dagCl.episodes} seeds)` : "100% (20 seeds)"],
-        ["Contact / Goal Rate", dagCl ? `${(dagCl.ball_contact_rate * 100).toFixed(0)}% / ${(dagCl.goal_rate * 100).toFixed(0)}%` : "100% / 75%"],
-        ["Vision Steer / Blind", dag?.causal_vision_ablations ? `${(dag.causal_vision_ablations.lateral_duck_y_separation_m * 100).toFixed(0)} cm sep · ${(dag.causal_vision_ablations.blind_zero_rgb.goal_rate * 100).toFixed(0)}% blind` : "32 cm sep · 0% blind"],
-        ["1-Thread CPU", "0.41 ms (2,461 Hz)"],
+        ["Immutable Audit", a39 ? `FAIL (RIP=${a39.running_in_place_detected}) · ${_num(a39.locomotion.mean_swing_phase_f1, 3)} swF1` : "FAIL (RIP=True)"],
+        ["Loco / Expr RMSE", a39 ? `${_num(a39.locomotion.mean_joint_rmse_deg, 2, "°")} / ${_num(a39.expressive.mean_joint_rmse_deg, 2, "°")}` : "17.07° / 9.90°"],
+        ["Slew 0.24 / ±5° Slope", s39 ? `${_pct(s39.nominal_slew_024.overall.survival_rate, 1)} / ${_pct(s39.slope_pm5deg.overall.survival_rate, 1)} all` : "98.6% / 84.7%"],
+        ["1A+2°+40ms / 60ms Lag", s39 ? `${_pct(s39.stress_1a_2deg_40ms.overall.survival_rate, 1)} / ${_pct(s39.stress_lag_60ms.overall.survival_rate, 1)}` : "90.3% / 83.3%"],
       ],
     },
     {
-      name: "v4_pi_fast (Stateless 124-D)",
-      size: v4Pi ? `${Math.round(v4Pi.cpu_latency_1thread.onnx_bytes / 1024)} KiB` : "521 KiB",
-      desc: "Earlier stateless 256-256-128 student. Low in-place joint RMSE on expressive clips, but exhibits running-in-place (11.1% net disp, 0.000 swing F1) on locomotion.",
+      name: "HierarchicalActSoccerV5 (4-D Visual Cmd)",
+      size: ood?.onnx_mib != null ? `${ood.onnx_mib.toFixed(2)} MiB` : "1.64 MiB",
+      desc: "4-D high-level visual command policy ([vx, vy, vyaw, kick_prob], SHA aa22491647ac4d66) over frozen velocity_mouth_v1 + ball_kick_left_mouth_v1 (not end-to-end 15-DOF balance). Conservative local MuJoCo 3.13 numbers shown.",
       featured: false,
       metrics: [
-        ["72-Rollout Net Disp", "11.1% (RIP detected)"],
-        ["Loco Swing F1", "0.000 (0.23x lift)"],
-        ["1-Thread CPU", v4Pi ? `${v4Pi.cpu_latency_1thread.p50_ms.toFixed(3)} ms (${Math.round(v4Pi.cpu_latency_1thread.max_hz_single_thread).toLocaleString()} Hz)` : "0.023 ms"],
-        ["Clean RMSE", v4Pi ? `${v4Pi.zero_shot_85_clean_backlash.mean_rmse_deg.toFixed(2)} deg` : "5.74 deg"],
+        ["Nominal / 9-Mode OOD", nomSoc ? `${_pct(nomSoc.goal_line_rate, 1)} / ${_pct(ood.ood_mean_goal_line_rate, 1)} goal` : "83.3% / 70.0%"],
+        ["Dark / Bright OOD", ood?.ood_suite ? `${_pct(ood.ood_suite["lighting_dark_0.45x"]?.goal_line_rate, 0)} / ${_pct(ood.ood_suite["lighting_bright_1.55x"]?.goal_line_rate, 0)}` : "40% / 40%"],
+        ["Blind / Lateral Sep", abSoc ? `${_pct(abSoc.blind_zero?.goal_line_rate, 0)} blind · ${_num((abSoc.lateral_duck_y_separation_m || 0) * 100, 1, " cm")}` : "0% blind · 40.7 cm"],
+        ["Zen 5 1-Thread CPU", ood?.cpu_latency_1thread ? `${ood.cpu_latency_1thread.p50_ms.toFixed(3)} ms (ORT ${ood.cpu_latency_1thread.ort_version})` : "0.294 ms"],
       ],
     },
     {
-      name: "v5_expressive / v3_5k Legacy",
-      size: state.v5Summary ? `${(state.v5Summary.onnx_bytes / (1024 * 1024)).toFixed(2)} MiB` : "5.03 MiB",
-      desc: "Legacy stateless 15-DOF expressive (v5, 126-D) and 14-DOF (v3_5k, 120-D) baselines kept for reproducible comparison and 14-DOF hardware compatibility.",
+      name: "RK3566 YOLO11n + INT8 .rknn (Synthetic)",
+      size: "2.70 / 3.72 MiB",
+      desc: "6-class head-camera detector (SHA 7ba4fea51d218349 ONNX / 1ec5e5c129707eaf RKNN). Trained & calibrated 100% on synthetic MuJoCo renders; Day-1 real-camera fine-tuning required on hardware arrival.",
       featured: false,
       metrics: [
-        ["v5 72-Rollout Net Disp", "6.9% (RIP detected)"],
-        ["v5 Beak Error", v5 ? `${v5.mean_mouth_err_deg.toFixed(2)} deg` : "3.12 deg"],
-        ["v3 14-DOF Unseen", v3 ? `${v3.completed}/${v3.evaluated} (${(v3.pass_rate * 100).toFixed(1)}%)` : "84/85 (98.8%)"],
-        ["v3 14-DOF RMSE", v3 ? `${v3.mean_rmse_deg.toFixed(2)} deg` : "4.57 deg"],
+        ["6-Class ONNX INT8", "0.935 mAP50 · 0.771 mAP50-95 (400 frames)"],
+        ["RKNN Sim Scope", "3/6 classes on 64-frame slice (fixed for Day-1)"],
+        ["Desktop Zen 5 CPU", "5.45 ms INT8 (RK3566 NPU unmeasured)"],
+        ["Pollen Tug-of-War", state.tugSummary?.best_score ? `+${state.tugSummary.best_score.rating_cm} cm (${state.tugSummary.best_score.pit_wins}/5 pit)` : "+143.9 cm (5/5)"],
       ],
     },
   ];
@@ -515,26 +622,32 @@ function escapeHtml(str) {
 
 async function initBenchmarks() {
   try {
-    const [rowsRes, v3Res, v4Res, v5Res, v7Res, dagRes] = await Promise.all([
+    const [rowsRes, v3Res, v5Res, v7Res, v7PbRes, v7CmpRes, oodRes, tugRes] = await Promise.all([
       fetch("data/v3_5k_held_out_rows.json"),
       fetch("data/v3_5k_summary.json"),
-      fetch("data/v4_mouth_v1_summary.json"),
       fetch("data/v5_expressive_summary.json"),
       fetch("data/v7_pi_fast_summary.json"),
-      fetch("data/dagger_act_soccer_v4_summary.json").catch(() => ({ ok: false })),
+      fetch("data/v7_panel_benchmark.json").catch(() => ({ ok: false })),
+      fetch("data/v7_side_by_side_comparison.json").catch(() => ({ ok: false })),
+      fetch("data/visuomotor_ood_eval_v5.json").catch(() => ({ ok: false })),
+      fetch("data/tug_of_war_summary.json").catch(() => ({ ok: false })),
     ]);
 
     if (rowsRes.ok) state.v3Rows = await rowsRes.json();
     if (v3Res.ok) state.v3Summary = await v3Res.json();
-    if (v4Res.ok) state.v4Summary = await v4Res.json();
     if (v5Res.ok) state.v5Summary = await v5Res.json();
     if (v7Res.ok) state.v7Summary = await v7Res.json();
-    if (dagRes.ok) state.daggerSummary = await dagRes.json();
+    if (v7PbRes.ok) state.v7Panel = await v7PbRes.json();
+    if (v7CmpRes.ok) state.v7Compare = await v7CmpRes.json();
+    if (oodRes.ok) state.soccerOod = await oodRes.json();
+    if (tugRes.ok) state.tugSummary = await tugRes.json();
   } catch (err) {
     console.error("Failed loading benchmark JSON:", err);
   }
 
+  renderHeroFacts();
   renderModelCards();
+  renderStressMatrix();
   renderExplorer();
 
   if (typeof ResizeObserver !== "undefined") {

@@ -1,0 +1,59 @@
+Microduck Universal DuckMotion & Autonomous Brain
+Copyright 2026 Eric Rolph
+
+Licensed under the Apache License, Version 2.0 (the "License") for original
+source code, with component-specific upstream licenses and non-commercial
+restrictions documented below.
+
+================================================================================
+COMPONENT LICENSE & ATTRIBUTION MATRIX
+================================================================================
+
+1. Original Software & Source Code (Apache-2.0)
+   Paths: microduck_brain/, duckmotion_factory/, cpp_robotd/, scripts/, tests/,
+          hf_space_showcase/ (code and layout)
+   License: Apache License 2.0 (see LICENSE)
+
+2. Pollen Robotics Microduck Assets, BAM M6 Parameters & Baseline Skills
+   Source: https://github.com/pollen-robotics/microduck_rl
+           https://github.com/pollen-robotics/open_duck_mini
+   Paths:  microduck_brain/sim/mjcf/, models/microduck_mouth_v1/
+   License: Apache-2.0 (Pollen Robotics SAS)
+
+3. Bandai-Namco Research Motion Dataset (Retargeted Clips & Trained Weights)
+   Source: Bandai Namco Research Inc. (Bandai-Namco-Research-Motiondataset)
+   License: CC BY-NC 4.0 (Non-Commercial Research Only)
+   Impact:  All Universal DuckMotion trained weights (models/universal_duckmotion/*)
+            and bundled retargeted motion banks derived from Bandai-Namco clips
+            are distributed strictly for NON-COMMERCIAL RESEARCH USE ONLY under
+            CC BY-NC 4.0.
+
+4. Ubisoft LAFAN1 Motion Capture Dataset (NOT Redistributed)
+   Source: Ubisoft La Forge (https://github.com/ubisoft/ubisoft-laforge-animation-dataset)
+   License: CC BY-NC-ND 4.0 (Attribution-NonCommercial-NoDerivatives 4.0)
+   Compliance: Because CC BY-NC-ND 4.0 prohibits redistribution of derivative
+               retargeted files, LAFAN1 clips are stripped from all public
+               redistributed `.npz` bundles in this repository and on Hugging Face.
+               Researchers who accept Ubisoft's license terms may download the
+               original LAFAN1 BVH archive directly and retarget it locally via:
+                   python scripts/fetch_and_retarget_lafan1.py
+
+5. Unitree G1 / Exptech Motion Dataset Clips
+   Source: exptech / Unitree G1 open motion clips
+   License: Research / upstream repository terms (Non-Commercial Research)
+
+6. Ultralytics YOLO11n Vision Detector Training Dependency
+   Source: https://github.com/ultralytics/ultralytics
+   License: AGPL-3.0 (or Ultralytics Enterprise License)
+   Impact:  The multi-class 320x320 head-camera detector (`models/rk3566_detector_v2/`)
+            was trained using Ultralytics YOLO11n. Use in non-AGPL commercial
+            products requires either an Ultralytics commercial license or
+            retraining with an Apache-2.0/MIT detector backbone.
+
+7. Third-Party Runtime Libraries
+   - MuJoCo (Apache-2.0, Google DeepMind)
+   - ONNX Runtime (MIT, Microsoft)
+   - PyTorch (BSD-3-Clause)
+   - Supervision / Trackers (MIT, Roboflow)
+   - Three.js / ONNX Runtime Web (MIT)
+   - Rockchip RKNN Toolkit2 / RKNN-Toolkit-Lite2 (Rockchip SDK License)

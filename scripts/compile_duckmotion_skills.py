@@ -57,7 +57,7 @@ from microduck_brain.duckmotion_onnx_compiler import (  # noqa: E402
 )
 
 DEFAULT_DUCKMOTION_REPO = Path(
-    os.environ.get("MICRODUCK_DUCKMOTION_REPO", r"D:\Codex_Archive\2026-09-04\files-pasted-by-the-user-use")
+    os.environ.get("MICRODUCK_DUCKMOTION_REPO", str(Path(__file__).resolve().parents[1]))
 )
 
 

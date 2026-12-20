@@ -100,11 +100,15 @@ def run_checks(
             else:
                 print(f"PASS ({battery_volts:.2f}V)")
         else:
-            print("WARN (battery telemetry not reported in initial frame)")
+            print("FAIL (battery telemetry missing — refusing to pass preflight without bus voltage)")
+            all_passed = False
 
-        # 3. Safety status
-        print("[3/5] Inspecting safety flags...", end=" ", flush=True)
+        # 3. Safety & servo thermal status
+        print("[3/5] Inspecting safety flags & servo temperatures...", end=" ", flush=True)
         safety = telemetry.get("safety", {}) if telemetry else {}
+        joints = telemetry.get("joints", {}) if telemetry else {}
+        temps = joints.get("temperature_c") or telemetry.get("servo_temps_c") or []
+        max_temp = max((float(t) for t in temps), default=0.0) if temps else 0.0
         is_fallen = safety.get("fallen", False)
         is_limp = safety.get("limp", False)
         gravity = safety.get("gravity", [0.0, 0.0, -1.0])
@@ -113,11 +117,18 @@ def run_checks(
             print("FAIL")
             print("  Robot reports fallen state. Place robot upright on a flat surface.")
             all_passed = False
+        elif max_temp >= 55.0:
+            print("FAIL")
+            print(f"  CRITICAL: Servo temperature {max_temp:.1f}C >= 55.0C pre-flight ceiling. Allow cooldown.")
+            all_passed = False
+        elif is_limp and run_actuation:
+            print("FAIL")
+            print("  Servos are in limp mode (gains disabled) while actuation smoke check was requested.")
+            all_passed = False
         elif is_limp:
-            print("WARN")
-            print("  Servos are in limp mode (gains disabled).")
+            print("PASS (limp/safe torque-off bench state)")
         else:
-            print(f"PASS (upright, gravity: {gravity})")
+            print(f"PASS (upright, max_temp={max_temp:.1f}C, gravity: {gravity})")
 
         # 4. ToF sensor check
         print("[4/5] Connecting to tofd...", end=" ", flush=True)
