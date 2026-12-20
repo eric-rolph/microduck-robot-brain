@@ -241,12 +241,6 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
-#ifndef _WIN32
-    if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
-        std::cerr << "[robotd] Warning: mlockall failed (requires CAP_IPC_LOCK or root)\n";
-    }
-#endif
-
     if (!verify_golden_path.empty()) {
         return microduck::OnnxPolicyRunner::verify_golden_json(verify_golden_path, require_onnx, ort_lib_path) ? 0 : 1;
     }
@@ -537,6 +531,11 @@ int main(int argc, char** argv) {
     });
 
 #ifndef _WIN32
+    // Lock all mapped ONNX weights, SHM buffers, and RT stacks AFTER dlopen() + session warmup
+    // so finite container/systemd RLIMIT_MEMLOCK never blocks initial libonnxruntime.so mmap().
+    if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
+        std::cerr << "[robotd] Warning: mlockall failed (requires CAP_IPC_LOCK or root)\n";
+    }
     configure_linux_rt_thread(3, 80);
     sd_notify_raw("READY=1");
 #endif
