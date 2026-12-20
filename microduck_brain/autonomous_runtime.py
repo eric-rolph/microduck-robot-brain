@@ -709,7 +709,9 @@ class AutonomousMicroduckRuntime:
                     step_outcome = "FAILURE"
                     outcome_detail = f"still_tilted_gz_{gz:.2f}"
         elif step.kind == "DUCKMOTION_MOOD" and self._dm_player is not None and self._dm_clips:
-            if self.world.obstacle_close or self.world.forward_clearance_m < 0.36:
+            mood_target = (step.target or "bow").lower()
+            is_locomotive_mood = mood_target in ("proud_strut",)
+            if is_locomotive_mood and (self.world.obstacle_close or self.world.forward_clearance_m < 0.36):
                 act, tgt = _safe_vel(0.0, 0.0, 0.0)
                 step_done = True
             else:

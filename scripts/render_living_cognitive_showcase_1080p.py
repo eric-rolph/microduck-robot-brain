@@ -441,9 +441,14 @@ def simulate_living_cognitive_showcase(*, use_real_asr: bool = True) -> dict[str
     ) -> tuple[str, float]:
         nonlocal whisper_parsed_count
         wp = wav_dir / f"human_{tag}.wav"
-        _synthesize_expressive_human_voice(plain_text, ssml_inner, wp, ipa_phonemes=ipa_phonemes)
-        dur = _wav_duration_s(wp)
-        heard = verbal.transcribe_wav(wp) if use_real_asr else plain_text
+        if use_real_asr:
+            _synthesize_expressive_human_voice(plain_text, ssml_inner, wp, ipa_phonemes=ipa_phonemes)
+            dur = _wav_duration_s(wp)
+            heard = verbal.transcribe_wav(wp)
+        else:
+            # Deterministic cross-OS speech cadence when running headless physics tests without TTS/ASR
+            dur = max(0.6, min(4.0, 0.055 * max(1, len(plain_text))))
+            heard = plain_text
         if heard.strip():
             whisper_parsed_count += 1
         human_wav_events.append({"t0": t_s, "t1": t_s + dur + 0.14, "path": str(wp), "text": heard})

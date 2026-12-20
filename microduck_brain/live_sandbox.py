@@ -723,12 +723,9 @@ def _encode_rgb_frames_to_mp4(frames: list[np.ndarray], out_path: Path, *, fps: 
         "-movflags", "+faststart",
         str(out_path),
     ]
+    raw_bytes = b"".join(np.ascontiguousarray(fr, dtype=np.uint8).tobytes() for fr in frames)
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    assert proc.stdin is not None
-    for fr in frames:
-        proc.stdin.write(np.ascontiguousarray(fr, dtype=np.uint8).tobytes())
-    proc.stdin.close()
-    _, err = proc.communicate(timeout=60)
+    _, err = proc.communicate(input=raw_bytes, timeout=60)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {err.decode('utf-8', errors='ignore')[:300]}")
     return out_path
