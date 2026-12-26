@@ -54,12 +54,40 @@ DEFAULT_HELD_OUT_V7_FILTERED_BANK: Path = (
 )
 
 
-def prepare_clip_for_v7(clip: MotionClipTrajectory, *, max_lin_vel_mps: float = 0.52) -> MotionClipTrajectory:
+def prepare_clip_for_v7(
+    clip: MotionClipTrajectory,
+    *,
+    max_lin_vel_mps: float = 0.52,
+    use_spacetime_bspline: bool = False,
+) -> MotionClipTrajectory:
     """Apply grounding, debounced contact extraction, endpoint-pinned XY smoothing, and Froude scaling on-load.
 
     Ensures raw unfiltered `.npz` banks and zero-shot `.bvh` retargets match the exact smooth,
     teleport-free, grounded reference distribution that `v7_pi_fast` (330-D) was trained on.
+    When ``use_spacetime_bspline=True``, runs the joint MuJoCo spacetime cubic B-spline
+    displacement pass instead of root-only Gaussian smoothing (preserving pinned stance feet
+    and hard ``<= 0.22 rad/tick`` slew bounds).
     """
+    if use_spacetime_bspline and clip.num_frames >= 2:
+        from duckmotion_factory.spacetime_retarget_optimizer import (
+            SpacetimeBSplineConfig,
+            optimize_clip_spacetime_bspline,
+        )
+
+        st_res = optimize_clip_spacetime_bspline(
+            clip.qpos,
+            config=SpacetimeBSplineConfig(max_lin_vel_mps=float(max_lin_vel_mps)),
+        )
+        return MotionClipTrajectory(
+            clip_id=clip.clip_id,
+            category=clip.category,
+            qpos=st_res.qpos,
+            qvel_j=st_res.qvel_j,
+            grav_ref=st_res.grav_ref,
+            foot_z_ref=st_res.foot_z_ref,
+            root_vel_local=st_res.root_vel_local,
+            foot_contact_ref=st_res.foot_contact_ref,
+        )
     n = clip.num_frames
     if n < 25:
         fc = (
@@ -488,7 +516,16 @@ class UniversalDuckMotionPlayer:
         })
         if not r["ok"]:
             raise RuntimeError(f"Failed to retarget {p}: {r.get('error')}")
-        raw_clip = MotionClipTrajectory(
+        stance_arr = r.get("stance")
+        fc_ref = (
+            np.asarray(stance_arr, dtype=np.float32)
+            if stance_arr is not None
+            else (np.asarray(r["foot_z_ref"], dtype=np.float32) < 0.018).astype(np.float32)
+        )
+        # `retarget_dance` already ran the spacetime cubic B-spline pass (pinned stance feet,
+        # grounded foot_z_ref, CoM/ZMP containment, and <= 0.22 rad/tick slew bounds). Return
+        # directly without running root-only Gaussian smoothing, which would re-introduce skating.
+        return MotionClipTrajectory(
             clip_id=r["clip_id"],
             category=r["category"],
             qpos=r["qpos"],
@@ -496,5 +533,5 @@ class UniversalDuckMotionPlayer:
             grav_ref=r["grav_ref"],
             foot_z_ref=r["foot_z_ref"],
             root_vel_local=r["root_vel_local"],
+            foot_contact_ref=fc_ref,
         )
-        return prepare_clip_for_v7(raw_clip)

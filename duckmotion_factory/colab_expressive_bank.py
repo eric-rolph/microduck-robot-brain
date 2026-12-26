@@ -34,7 +34,8 @@ import mujoco
 import numpy as np
 
 os.environ["PYTHONUNBUFFERED"] = "1"
-for p in (Path("/content"), Path(__file__).resolve().parent):
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for p in (Path("/content"), Path(__file__).resolve().parent, _REPO_ROOT):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
@@ -44,13 +45,22 @@ from colab_5k_ingest import (  # noqa: E402
     find_stand_robot_xml,
     parse_bvh_fast,
 )
-from dance_retarget import (  # noqa: E402
-    CONTROL_DT_S,
-    DEFAULT_POSE,
-    JOINT_NAMES,
-    RetargetSettings,
-    retarget_dance,
-)
+try:
+    from dance_retarget import (  # noqa: E402
+        CONTROL_DT_S,
+        DEFAULT_POSE,
+        JOINT_NAMES,
+        RetargetSettings,
+        retarget_dance,
+    )
+except ImportError:
+    from duckmotion_factory.dance_retarget import (  # noqa: E402
+        CONTROL_DT_S,
+        DEFAULT_POSE,
+        JOINT_NAMES,
+        RetargetSettings,
+        retarget_dance,
+    )
 
 EXPRESSIVE_SETTINGS = RetargetSettings(
     schema="microduck-v5-expressive",

@@ -27,16 +27,27 @@ DUCKMOTION_SRC = Path(os.environ.get("MICRODUCK_DUCKMOTION_REPO", str(Path(__fil
 ARENA_ROOT = ROOT / "external" / "pollen" / "microduck-arena"
 ROBOT_XML = ROOT / "microduck_brain" / "sim" / "mjcf" / "microduck_walk.xml"
 
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(DUCKMOTION_SRC) not in sys.path:
     sys.path.insert(0, str(DUCKMOTION_SRC))
 
-from microduck_duckmotion.dance_retarget import (  # noqa: E402
-    CONTROL_DT_S,
-    DEFAULT_POSE,
-    JOINT_NAMES,
-    RetargetSettings,
-    retarget_dance,
-)
+try:
+    from microduck_duckmotion.dance_retarget import (  # noqa: E402
+        CONTROL_DT_S,
+        DEFAULT_POSE,
+        JOINT_NAMES,
+        RetargetSettings,
+        retarget_dance,
+    )
+except ImportError:
+    from duckmotion_factory.dance_retarget import (  # noqa: E402
+        CONTROL_DT_S,
+        DEFAULT_POSE,
+        JOINT_NAMES,
+        RetargetSettings,
+        retarget_dance,
+    )
 
 # Bandai-Namco canonical basis: source +Y up, +Z forward -> canonical +Z up, +X forward
 Y_UP_TO_Z_UP = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)

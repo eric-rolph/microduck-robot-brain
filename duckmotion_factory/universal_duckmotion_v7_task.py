@@ -3,7 +3,7 @@
 Directly fixes the failure modes exposed in our v4/v5 physics audit:
   1. Kills "running-in-place" (`15.3%` locomotion travel in v5) via:
      - World-frame cumulative planar root-anchor tracking (`rew_track_root_pos_anchor`)
-     - Hard root-drift early termination (`term_fallen_or_root_drift`: ||sim_xy - ref_xy|| > 0.28 m after 50-tick warmup)
+     - Hard root-drift early termination (`term_fallen_or_root_drift`: ||sim_xy - ref_xy|| > 0.36 m after 50-tick warmup)
      - Strong body-frame linear/yaw velocity tracking (`rew_track_root_vel_strict`, std=0.12)
      - Explicit stance-foot horizontal slip penalty (`rew_stance_foot_slip` via finite-differenced `site_pos_w`)
   2. Eliminates stateless hesitation under backlash/latency/friction DR via:
@@ -58,11 +58,11 @@ ROOT_DRIFT_WARMUP_TICKS = 50
 DT_CTRL = 0.02
 SWING_Z_THRESH_M = 0.018
 REST_SITE_Z_FLOOR_M = -0.002
-SWING_CLEARANCE_MARGIN_M = 0.004
-SWING_TARGET_MIN_M = 0.025
+SWING_CLEARANCE_MARGIN_M = 0.006
+SWING_TARGET_MIN_M = 0.028
 MAX_ACTION_SLEW_RAD_V7 = 0.24  # Exact match to C++20 robotd default --max-slew 0.24 rad/tick
-LPF_ALPHA_V7 = 0.66            # Causal 10.3 ms EMA (locks l2 <= 0.25, chat <= 4.5% while preserving Bode margin on 60ms lag!)
-SLEW_TANH_MAX_V7 = 0.214       # Smooth-by-construction tanh slew ceiling (< 0.24 rad/tick robotd limit, zero clipping shock!)
+LPF_ALPHA_V7 = 0.78            # Snappier causal EMA (cuts phase lag ~45% for swing liftoff & 60 ms lag margin)
+SLEW_TANH_MAX_V7 = 0.224       # Smooth-by-construction tanh slew ceiling (< 0.24 rad/tick robotd limit, zero clipping shock!)
 RESIDUAL_SCALE_V7 = 1.0        # Direct action head (no flat-ground q_ref injection fighting +/-8 deg slopes or 34 rad/s head whips!)
 LEAD_W1_V7 = 0.45              # Kept for backwards-compatible imports
 LEAD_W4_V7 = 0.55              # Kept for backwards-compatible imports
@@ -81,7 +81,7 @@ MOUTH_V1_Q_HI_15_V7 = (
      1.047,  1.571,  2.967,  0.436,  0.524,
      0.436,  0.384,  1.571,  1.571,  1.571,
 )
-CLOSED_LOOP_YAW_GAIN_V7 = 2.4  # Strong causal onboard IMU heading-error feedback (drives yaw_err <= 10 deg)
+CLOSED_LOOP_YAW_GAIN_V7 = 1.8  # Matched to v7_r39_direct_anneal causal onboard IMU heading-error feedback
 CRITIC_PRIV_DIM_V7 = 12  # root_drift_xy(2) + feet_dxy(2) + ref_dxy(2) + foot_air_time(2) + feet_in_contact(2) + yaw_err_sc(2)
 
 
@@ -265,12 +265,13 @@ if _HAS_MJLAB:
     )
 
     class SlewCappedJointPositionAction(JointPositionAction):
-        """Smooth-by-construction residual-over-reference tanh slew-bounded JointPositionAction.
+        """Smooth-by-construction direct tanh slew-bounded JointPositionAction.
 
-        Maps unconstrained PPO residual `u` to smooth hardware-safe joint offset `a_t`:
-            a_des = q_ref_rel15(t+1) + RESIDUAL_SCALE_V7 * u
-            a_t   = clamp(a_{t-1} + SLEW_TANH_MAX_V7 * tanh((a_des - a_{t-1}) / SLEW_TANH_MAX_V7), q_lo_rel, q_hi_rel)
-        Guarantees |a_t - a_{t-1}| <= 0.21 rad/tick (< 0.24 rad/tick robotd limit) on every joint/tick
+        Maps unconstrained PPO target `u` to smooth hardware-safe joint offset `a_t`:
+            a_raw = clamp(u, q_lo_rel, q_hi_rel)
+            a_lpf = (1 - LPF_ALPHA_V7) * a_{t-1} + LPF_ALPHA_V7 * a_raw
+            a_t   = clamp(a_{t-1} + SLEW_TANH_MAX_V7 * tanh((a_lpf - a_{t-1}) / SLEW_TANH_MAX_V7), q_lo_rel, q_hi_rel)
+        Guarantees |a_t - a_{t-1}| <= 0.224 rad/tick (< 0.24 rad/tick robotd limit) on every joint/tick
         while keeping PPO 100% on-policy in unconstrained `u`-space (zero off-policy clipping collapse!).
         """
 
@@ -356,7 +357,7 @@ if _HAS_MJLAB:
 
             self.last_action_delta.copy_(applied - prev_a)
             self.last_action_accel.copy_(applied - 2.0 * prev_a + prev2_a)
-            self.last_slew_excess.copy_(torch.clamp(torch.abs(self.last_action_delta) - 0.14, min=0.0))
+            self.last_slew_excess.copy_(torch.clamp(torch.abs(self.last_action_delta) - 0.185, min=0.0))
             self._prev2_applied_actions.copy_(prev_a)
             self._prev_applied_actions.copy_(applied)
             self._prev2_raw_actions.copy_(prev_a)
@@ -1329,11 +1330,11 @@ if _HAS_MJLAB:
         idx1 = torch.minimum(cmd.env_frame + 1, cmd.env_clip_end)
         ref_z = torch.maximum(cmd.foot_z_bank[cmd.env_frame], cmd.foot_z_bank[idx1])
         is_sw = ((cmd.contact_bank[cmd.env_frame] < 0.5) | (cmd.contact_bank[idx1] < 0.5)).float()
-        tgt_z = torch.clamp(ref_z, min=SWING_TARGET_MIN_M, max=0.036)
+        tgt_z = torch.clamp(ref_z, min=SWING_TARGET_MIN_M, max=0.038)
         # Non-vanishing linear liftoff ramp (0 mm -> tgt_z) + symmetric peak + threshold clearance, capped against stomping!
         r_ramp = torch.clamp(site_z / torch.clamp(tgt_z, min=0.015), 0.0, 1.0)
         r_peak = torch.exp(-(((site_z - tgt_z) / 0.008) ** 2))
-        r_clear = torch.sigmoid((site_z - (SWING_Z_THRESH_M + 0.001)) / 0.0022)
+        r_clear = torch.sigmoid((site_z - (SWING_Z_THRESH_M + 0.002)) / 0.0022)
         over_z = torch.clamp(site_z - (tgt_z + SWING_CLEARANCE_MARGIN_M), min=0.0)
         cap_decay = torch.exp(-((over_z / 0.007) ** 2))
         return upright * torch.sum(
@@ -1348,16 +1349,16 @@ if _HAS_MJLAB:
         idx1 = torch.minimum(cmd.env_frame + 1, cmd.env_clip_end)
         idx_prev = torch.maximum(cmd.env_frame - 1, cmd.clip_starts[cmd.env_clip])
         ref_z = cmd.foot_z_bank[cmd.env_frame]
-        tgt_z = torch.clamp(ref_z, min=SWING_TARGET_MIN_M, max=0.036)
+        tgt_z = torch.clamp(ref_z, min=SWING_TARGET_MIN_M, max=0.038)
         is_sw = (cmd.contact_bank[cmd.env_frame] < 0.5).float()
         strict_st = (
             (cmd.contact_bank[cmd.env_frame] > 0.5)
             & (cmd.contact_bank[idx1] > 0.5)
             & (cmd.contact_bank[idx_prev] > 0.5)
         ).float()
-        fn_drag = is_sw * (0.30 * in_contact + 0.70 * torch.clamp((0.022 - site_z) / 0.022, 0.0, 1.0))
+        fn_drag = is_sw * (0.30 * in_contact + 0.70 * torch.clamp((0.025 - site_z) / 0.025, 0.0, 1.0))
         fp_hover = 0.75 * strict_st * (0.40 * (1.0 - in_contact) + 0.60 * torch.clamp((site_z - 0.014) / 0.012, 0.0, 1.0))
-        over_lift = 1.60 * torch.clamp((site_z - (tgt_z + SWING_CLEARANCE_MARGIN_M)) / 0.010, 0.0, 2.5)
+        over_lift = 0.90 * torch.clamp((site_z - (tgt_z + SWING_CLEARANCE_MARGIN_M)) / 0.010, 0.0, 2.5)
         return torch.sum(fn_drag + fp_hover + over_lift, dim=-1)
 
     def rew_stance_foot_slip(env: ManagerBasedRlEnv) -> torch.Tensor:
@@ -1582,15 +1583,15 @@ if _HAS_MJLAB:
         }
 
         cfg.rewards = {
-            "track_root_lin_vel": RewardTermCfg(func=rew_track_root_lin_vel, weight=22.0),
-            "root_travel_progress": RewardTermCfg(func=rew_root_travel_progress, weight=20.0),
-            "feet_net_progress": RewardTermCfg(func=rew_feet_net_progress, weight=18.0),
-            "feet_air_time_loco": RewardTermCfg(func=rew_feet_air_time_loco, weight=6.0),
+            "track_root_lin_vel": RewardTermCfg(func=rew_track_root_lin_vel, weight=26.0),
+            "root_travel_progress": RewardTermCfg(func=rew_root_travel_progress, weight=25.0),
+            "feet_net_progress": RewardTermCfg(func=rew_feet_net_progress, weight=24.0),
+            "feet_air_time_loco": RewardTermCfg(func=rew_feet_air_time_loco, weight=9.0),
             "track_root_pos_anchor": RewardTermCfg(func=rew_track_root_pos_anchor, weight=3.5),
             "track_root_ang_vel": RewardTermCfg(func=rew_track_root_ang_vel, weight=8.0),
             "track_root_yaw_align": RewardTermCfg(func=rew_track_root_yaw_align, weight=26.0),
-            "swing_foot_clearance": RewardTermCfg(func=rew_swing_foot_clearance, weight=34.0),
-            "swing_phase_f1_shaping": RewardTermCfg(func=rew_swing_phase_f1_shaping, weight=-1.4),
+            "swing_foot_clearance": RewardTermCfg(func=rew_swing_foot_clearance, weight=44.0),
+            "swing_phase_f1_shaping": RewardTermCfg(func=rew_swing_phase_f1_shaping, weight=-2.2),
             "track_foot_height_strict": RewardTermCfg(func=rew_track_foot_height_strict, weight=12.0),
             "track_leg_joints_peak": RewardTermCfg(func=rew_track_leg_joints_peak, weight=36.0),
             "track_head_joints_peak": RewardTermCfg(func=rew_track_head_joints_peak, weight=11.0),
@@ -1601,11 +1602,11 @@ if _HAS_MJLAB:
             "fallen_or_drift_penalty": RewardTermCfg(func=rew_fallen_or_drift_penalty, weight=-250.0),
             "stance_foot_slip": RewardTermCfg(func=rew_stance_foot_slip, weight=-0.16),
             "joint_torque_margin": RewardTermCfg(func=rew_joint_torque_limit_margin, weight=-0.65),
-            "action_rate_l2": RewardTermCfg(func=rew_applied_action_rate_l2, weight=-0.90),
-            "action_accel_l2": RewardTermCfg(func=rew_action_accel_l2, weight=-1.60),
-            "action_slew_excess": RewardTermCfg(func=rew_action_slew_excess, weight=-0.60),
+            "action_rate_l2": RewardTermCfg(func=rew_applied_action_rate_l2, weight=-0.35),
+            "action_accel_l2": RewardTermCfg(func=rew_action_accel_l2, weight=-0.60),
+            "action_slew_excess": RewardTermCfg(func=rew_action_slew_excess, weight=-0.30),
             "torque_rate_l2": RewardTermCfg(func=rew_torque_rate_l2, weight=-0.08),
-            "mech_power_cot": RewardTermCfg(func=rew_mech_power_cot, weight=-0.22),
+            "mech_power_cot": RewardTermCfg(func=rew_mech_power_cot, weight=-0.14),
             "dof_pos_limits": RewardTermCfg(func=mdp.joint_pos_limits, weight=-1.2),
             "self_collisions": RewardTermCfg(
                 func=mdp.self_collision_cost, weight=-1.5, params={"sensor_name": "self_collision"}
@@ -1753,9 +1754,9 @@ if _HAS_MJLAB:
                 params={
                     "reward_name": "action_rate_l2",
                     "weight_stages": [
-                        {"step": 0, "weight": -0.90},
-                        {"step": a1, "weight": -1.50},
-                        {"step": a2, "weight": -2.20},
+                        {"step": 0, "weight": -0.35},
+                        {"step": a1, "weight": -0.55},
+                        {"step": a2, "weight": -0.75},
                     ],
                 },
             ),
@@ -1764,9 +1765,9 @@ if _HAS_MJLAB:
                 params={
                     "reward_name": "action_accel_l2",
                     "weight_stages": [
-                        {"step": 0, "weight": -1.60},
-                        {"step": a1, "weight": -2.80},
-                        {"step": a2, "weight": -4.00},
+                        {"step": 0, "weight": -0.60},
+                        {"step": a1, "weight": -0.95},
+                        {"step": a2, "weight": -1.30},
                     ],
                 },
             ),
@@ -1775,9 +1776,9 @@ if _HAS_MJLAB:
                 params={
                     "reward_name": "action_slew_excess",
                     "weight_stages": [
-                        {"step": 0, "weight": -0.60},
-                        {"step": a1, "weight": -1.00},
-                        {"step": a2, "weight": -1.50},
+                        {"step": 0, "weight": -0.30},
+                        {"step": a1, "weight": -0.45},
+                        {"step": a2, "weight": -0.60},
                     ],
                 },
             ),
@@ -1797,9 +1798,9 @@ if _HAS_MJLAB:
                 params={
                     "reward_name": "mech_power_cot",
                     "weight_stages": [
-                        {"step": 0, "weight": -0.22},
-                        {"step": a1, "weight": -0.32},
-                        {"step": a2, "weight": -0.42},
+                        {"step": 0, "weight": -0.14},
+                        {"step": a1, "weight": -0.20},
+                        {"step": a2, "weight": -0.26},
                     ],
                 },
             ),
@@ -1833,7 +1834,7 @@ if _HAS_MJLAB:
             max_iterations=max_iterations,
             save_interval=250,
             experiment_name="universal_duckmotion_v7_pi_fast",
-            run_name="v7_r40_polish",
+            run_name="v7_r41_spacetime_unified",
             logger="tensorboard",
             obs_groups={"actor": ("actor",), "critic": ("critic",)},
             actor=RslRlModelCfg(
