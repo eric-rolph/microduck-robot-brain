@@ -10,7 +10,7 @@ COMPONENT LICENSE & ATTRIBUTION MATRIX
 ================================================================================
 
 1. Original Software & Source Code (Apache-2.0)
-   Paths: microduck_brain/, duckmotion_factory/, cpp_robotd/, scripts/, tests/,
+   Paths: microduck_brain/, duckmotion_factory/, include/, src/, scripts/, tests/,
           hf_space_showcase/ (code and layout)
    License: Apache License 2.0 (see LICENSE)
 

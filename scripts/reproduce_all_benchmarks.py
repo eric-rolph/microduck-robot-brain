@@ -54,11 +54,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Reproduce all Microduck quantitative benchmarks from clean checkout.")
     ap.add_argument("--quick", action="store_true", help="Run fast smoke subsets (useful for CI dry runs).")
     ap.add_argument("--skip-cpp", action="store_true", help="Skip C++20 robotd golden-vector check.")
+    ap.add_argument("--allow-skip", action="store_true", help="Allow skipped optional checks without failing all_passed.")
     ap.add_argument("--out", default=str(ROOT / "output" / "reproduce_all_manifest.json"))
     args = ap.parse_args()
 
     py = sys.executable
     steps: list[dict[str, Any]] = []
+    skipped_steps: list[str] = []
 
     # 1. Core Python unit & parity test suite
     steps.append(_run_step("pytest", [py, "-m", "pytest", "-p", "no:xonsh", "tests/", "-q"]))
@@ -81,6 +83,17 @@ def main() -> int:
             "--out-json", str(ROOT / "output" / "repro_v7_panel_benchmark.json"),
         ]
         steps.append(_run_step("v7_panel_benchmark", panel_cmd))
+        r16_onnx = ROOT / "models" / "universal_duckmotion" / "v7_pi_fast" / "universal_duckmotion_v7_pi_fast.onnx"
+        r39_onnx = ROOT / "models" / "universal_duckmotion" / "v7_pi_fast" / "universal_duckmotion_v7_r39_slew_safe.onnx"
+        if r16_onnx.is_file() and r39_onnx.is_file() and (ROOT / "scripts" / "compare_v7_candidates.py").is_file():
+            steps.append(_run_step("v7_pareto_stress_comparison", [
+                py, str(ROOT / "scripts" / "compare_v7_candidates.py"),
+                "--candidate", f"v7_r16={r16_onnx}",
+                "--candidate", f"v7_r39={r39_onnx}",
+                "--out-json", str(ROOT / "output" / "repro_v7_side_by_side.json"),
+            ]))
+    else:
+        skipped_steps.append("v7_panel_benchmark")
 
     # 4. Studio cognitive, A* navigation, 60 s odom SLAM, & Sim2Real research-grade verification
     steps.append(_run_step("studio_research_grade", [py, str(ROOT / "scripts" / "eval_studio_research_grade.py")]))
@@ -96,20 +109,28 @@ def main() -> int:
             "--out-json", str(ROOT / "output" / "repro_visuomotor_v5_ood.json"),
         ]
         steps.append(_run_step("visuomotor_v5_ood", ood_cmd))
+    else:
+        skipped_steps.append("visuomotor_v5_ood")
 
     # 6. C++20 robotd golden-vector parity check (if binary exists)
     if not args.skip_cpp:
+        found_cpp = False
         for cand in (
             ROOT / "output" / "robotd_verify.exe",
             ROOT / "build" / "robotd",
             ROOT / "build" / "Release" / "robotd.exe",
         ):
             if cand.is_file():
+                found_cpp = True
                 steps.append(_run_step(
                     "cpp20_golden_vectors",
                     [str(cand), "--verify-golden", str(ROOT / "tests" / "golden_vectors" / "microduck_golden_vectors.json"), "--require-onnx"],
                 ))
                 break
+        if not found_cpp:
+            skipped_steps.append("cpp20_golden_vectors")
+    else:
+        skipped_steps.append("cpp20_golden_vectors")
 
     git_sha = ""
     try:
@@ -117,16 +138,20 @@ def main() -> int:
     except Exception:
         pass
 
+    all_passed = all(s["passed"] for s in steps) and (args.allow_skip or not skipped_steps)
     manifest = {
         "generated_utc": datetime.now(timezone.utc).isoformat(),
         "git_sha": git_sha,
         "platform": platform.platform(),
         "python_version": platform.python_version(),
         "quick_mode": bool(args.quick),
-        "all_passed": all(s["passed"] for s in steps),
+        "allow_skip": bool(args.allow_skip),
+        "skipped_steps": skipped_steps,
+        "all_passed": all_passed,
         "artifact_sha256": {
             "motion_audit_py": _sha256_file(ROOT / "microduck_brain" / "benchmark" / "motion_audit.py"),
             "v7_student_onnx": _sha256_file(ROOT / "models" / "universal_duckmotion" / "v7_pi_fast" / "universal_duckmotion_v7_pi_fast.onnx"),
+            "v7_r39_slew_safe_onnx": _sha256_file(ROOT / "models" / "universal_duckmotion" / "v7_pi_fast" / "universal_duckmotion_v7_r39_slew_safe.onnx"),
             "v7_held_out_bank": _sha256_file(ROOT / "models" / "universal_duckmotion" / "v7_pi_fast" / "universal_mocap_5k_held_out_v7_filtered.npz"),
             "soccer_v5_onnx": _sha256_file(v5_onnx),
             "detector_v2_int8_onnx": _sha256_file(ROOT / "models" / "rk3566_detector_v2" / "head_camera_detector_v2_320_int8.onnx"),

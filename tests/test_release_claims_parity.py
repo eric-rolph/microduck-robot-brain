@@ -166,3 +166,25 @@ def test_v7_audit_and_panel_json_present_and_valid() -> None:
         assert "41,099" not in txt and "41099" not in txt, f"Stale 41,099 Hz claim in {doc_rel}"
         assert "dagger_act_soccer_v4" not in txt, f"Stale Soccer v4 reference in {doc_rel}"
         assert "Soccer v4" not in txt, f"Stale Soccer v4 reference in {doc_rel}"
+
+
+def test_zero_broken_local_imports_across_repo_scripts() -> None:
+    import ast
+
+    broken: list[str] = []
+    scripts_dir = ROOT / "scripts"
+    for folder in ("microduck_brain", "duckmotion_factory", "scripts"):
+        for p in sorted((ROOT / folder).rglob("*.py")):
+            tree = ast.parse(p.read_text(encoding="utf-8", errors="ignore"), filename=str(p))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                    mod = node.module
+                    top = mod.split(".")[0]
+                    if top in ("microduck_brain", "duckmotion_factory", "scripts"):
+                        mod_p = ROOT / Path(*mod.split("."))
+                        if not (mod_p.with_suffix(".py").is_file() or (mod_p / "__init__.py").is_file()):
+                            broken.append(f"{p.relative_to(ROOT)} -> {mod}")
+                    elif folder == "scripts" and mod.startswith("render_"):
+                        if not (scripts_dir / f"{mod}.py").is_file():
+                            broken.append(f"{p.relative_to(ROOT)} -> {mod} (bare)")
+    assert not broken, "Broken local imports found:\n" + "\n".join(broken)
