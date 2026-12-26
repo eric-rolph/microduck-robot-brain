@@ -73,6 +73,7 @@ public:
     bool corrupt_next_crc{false};
     bool drop_next_reply{false};
     int32_t last_goal_ticks[MICRODUCK_NUM_DOFS]{};
+    uint8_t last_goal_ids[MICRODUCK_NUM_DOFS]{};
     uint8_t torque_state{1};
     uint16_t p_gain{200};
     uint16_t goal_current_ma{1000};
@@ -80,6 +81,10 @@ public:
     uint16_t sim_voltage_dv{74}; // 7.4 V
     int16_t sim_current_ma{220};
     uint8_t sim_err_flags{0};
+    uint8_t sim_return_delay[MICRODUCK_NUM_DOFS]{};
+    uint8_t sim_shutdown[MICRODUCK_NUM_DOFS]{};
+    int32_t sim_homing_offset[MICRODUCK_NUM_DOFS]{};
+    uint8_t sim_imu_block[microduck::dxl2::IMU_BLOCK_LEN]{};
     std::array<float, MICRODUCK_NUM_DOFS> sim_q = microduck::MOUTH_V1_DEFAULT_QPOS;
 
     bool is_open() const noexcept override { return open_state; }
@@ -103,6 +108,31 @@ public:
         if (inst == microduck::dxl2::INST_PING) {
             uint8_t params[3] = {0xB2, 0x04, 0x04}; // XL330 model + V4 firmware
             push_status(id, sim_err_flags, params, 3);
+        } else if (inst == microduck::dxl2::INST_READ) {
+            const uint16_t addr = static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+            size_t slot = 0;
+            for (size_t i = 0; i < MICRODUCK_NUM_DOFS; ++i) {
+                if (microduck::dxl2::DEFAULT_SERVO_IDS[i] == id) { slot = i; break; }
+            }
+            uint8_t val = 0u;
+            if (addr == microduck::dxl2::ADDR_RETURN_DELAY_TIME) {
+                val = sim_return_delay[slot];
+                push_status(id, sim_err_flags, &val, 1);
+            } else if (addr == microduck::dxl2::ADDR_SHUTDOWN) {
+                val = sim_shutdown[slot];
+                push_status(id, sim_err_flags, &val, 1);
+            } else if (addr == microduck::dxl2::ADDR_HOMING_OFFSET) {
+                const int32_t ho = sim_homing_offset[slot];
+                uint8_t hbytes[4] = {
+                    static_cast<uint8_t>(ho & 0xFF),
+                    static_cast<uint8_t>((ho >> 8) & 0xFF),
+                    static_cast<uint8_t>((ho >> 16) & 0xFF),
+                    static_cast<uint8_t>((ho >> 24) & 0xFF)
+                };
+                push_status(id, sim_err_flags, hbytes, 4);
+            } else {
+                push_status(id, sim_err_flags, &val, 1);
+            }
         } else if (inst == microduck::dxl2::INST_WRITE) {
             const uint16_t addr = static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
             if (addr == microduck::dxl2::ADDR_TORQUE_ENABLE) {
@@ -111,10 +141,59 @@ public:
                 p_gain = static_cast<uint16_t>(p[2]) | (static_cast<uint16_t>(p[3]) << 8);
             } else if (addr == microduck::dxl2::ADDR_GOAL_CURRENT) {
                 goal_current_ma = static_cast<uint16_t>(p[2]) | (static_cast<uint16_t>(p[3]) << 8);
+            } else if (addr == microduck::dxl2::ADDR_RETURN_DELAY_TIME) {
+                for (size_t i = 0; i < MICRODUCK_NUM_DOFS; ++i) {
+                    if (microduck::dxl2::DEFAULT_SERVO_IDS[i] == id) sim_return_delay[i] = p[2];
+                }
+            } else if (addr == microduck::dxl2::ADDR_SHUTDOWN) {
+                for (size_t i = 0; i < MICRODUCK_NUM_DOFS; ++i) {
+                    if (microduck::dxl2::DEFAULT_SERVO_IDS[i] == id) sim_shutdown[i] = p[2];
+                }
+            } else if (addr == microduck::dxl2::ADDR_HOMING_OFFSET) {
+                const int32_t ho = static_cast<int32_t>(
+                    static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[3]) << 8)
+                    | (static_cast<uint32_t>(p[4]) << 16) | (static_cast<uint32_t>(p[5]) << 24)
+                );
+                for (size_t i = 0; i < MICRODUCK_NUM_DOFS; ++i) {
+                    if (microduck::dxl2::DEFAULT_SERVO_IDS[i] == id) sim_homing_offset[i] = ho;
+                }
             }
+        } else if (inst == microduck::dxl2::INST_FAST_SYNC_READ) {
+            // Single chained Protocol 2.0 Fast Sync Read response for [IMU 200, 15 XL330s]
+            const size_t n_dev = 1u + MICRODUCK_NUM_DOFS;
+            const size_t seg_sz = 1u + 1u + microduck::dxl2::FAST_READ_LEN + 2u; // err + id + 12 B + crc2 = 16 B
+            std::vector<uint8_t> pkt(8u + n_dev * seg_sz, 0u);
+            pkt[0] = 0xFFu; pkt[1] = 0xFFu; pkt[2] = 0xFDu; pkt[3] = 0x00u;
+            pkt[4] = microduck::dxl2::BROADCAST_ID;
+            const uint16_t l = static_cast<uint16_t>(1u + n_dev * seg_sz);
+            pkt[5] = static_cast<uint8_t>(l & 0xFFu);
+            pkt[6] = static_cast<uint8_t>((l >> 8) & 0xFFu);
+            pkt[7] = microduck::dxl2::INST_STATUS;
+            // Device 0: IMU ID 200
+            pkt[8] = 0u;
+            pkt[9] = microduck::dxl2::IMU_DXL_ID;
+            std::memcpy(pkt.data() + 10, sim_imu_block, microduck::dxl2::IMU_BLOCK_LEN);
+            for (size_t i = 0; i < MICRODUCK_NUM_DOFS; ++i) {
+                const size_t off = 8u + (i + 1u) * seg_sz;
+                pkt[off] = sim_err_flags;
+                pkt[off + 1u] = p[5u + i];
+                uint8_t* blk = pkt.data() + off + 2u;
+                blk[2] = static_cast<uint8_t>(sim_current_ma & 0xFF);
+                blk[3] = static_cast<uint8_t>((sim_current_ma >> 8) & 0xFF);
+                const int32_t ticks = microduck::dxl2::rad_to_xl330_ticks(sim_q[i]);
+                blk[8] = static_cast<uint8_t>(ticks & 0xFF);
+                blk[9] = static_cast<uint8_t>((ticks >> 8) & 0xFF);
+                blk[10] = static_cast<uint8_t>((ticks >> 16) & 0xFF);
+                blk[11] = static_cast<uint8_t>((ticks >> 24) & 0xFF);
+            }
+            const uint16_t crc = microduck::dxl2::crc16_update(pkt.data(), pkt.size() - 2u);
+            pkt[pkt.size() - 2u] = static_cast<uint8_t>(crc & 0xFFu);
+            pkt[pkt.size() - 1u] = static_cast<uint8_t>((crc >> 8) & 0xFFu);
+            for (uint8_t b : pkt) rx_q_.push_back(b);
         } else if (inst == microduck::dxl2::INST_SYNC_WRITE) {
             for (size_t i = 0; i < MICRODUCK_NUM_DOFS; ++i) {
                 const size_t off = 4u + i * 5u;
+                last_goal_ids[i] = p[off];
                 last_goal_ticks[i] = static_cast<int32_t>(
                     static_cast<uint32_t>(p[off + 1])
                     | (static_cast<uint32_t>(p[off + 2]) << 8)
@@ -123,20 +202,29 @@ public:
                 );
             }
         } else if (inst == microduck::dxl2::INST_SYNC_READ) {
+            const uint16_t r_len = static_cast<uint16_t>(p[2]) | (static_cast<uint16_t>(p[3]) << 8);
             for (size_t i = 0; i < MICRODUCK_NUM_DOFS; ++i) {
                 const uint8_t sid = p[4u + i];
-                uint8_t blk[microduck::dxl2::TELEM_BLOCK_LEN]{};
-                blk[0] = static_cast<uint8_t>(sim_current_ma & 0xFF);
-                blk[1] = static_cast<uint8_t>((sim_current_ma >> 8) & 0xFF);
-                const int32_t ticks = microduck::dxl2::rad_to_xl330_ticks(sim_q[i]);
-                blk[6] = static_cast<uint8_t>(ticks & 0xFF);
-                blk[7] = static_cast<uint8_t>((ticks >> 8) & 0xFF);
-                blk[8] = static_cast<uint8_t>((ticks >> 16) & 0xFF);
-                blk[9] = static_cast<uint8_t>((ticks >> 24) & 0xFF);
-                blk[18] = static_cast<uint8_t>(sim_voltage_dv & 0xFFu);
-                blk[19] = static_cast<uint8_t>((sim_voltage_dv >> 8) & 0xFFu);
-                blk[20] = sim_temp_c;
-                push_status(sid, sim_err_flags, blk, sizeof(blk));
+                if (r_len == microduck::dxl2::SLOW_READ_LEN) {
+                    uint8_t sblk[microduck::dxl2::SLOW_READ_LEN]{};
+                    sblk[0] = static_cast<uint8_t>(sim_voltage_dv & 0xFFu);
+                    sblk[1] = static_cast<uint8_t>((sim_voltage_dv >> 8) & 0xFFu);
+                    sblk[2] = sim_temp_c;
+                    push_status(sid, sim_err_flags, sblk, sizeof(sblk));
+                } else {
+                    uint8_t blk[microduck::dxl2::TELEM_BLOCK_LEN]{};
+                    blk[0] = static_cast<uint8_t>(sim_current_ma & 0xFF);
+                    blk[1] = static_cast<uint8_t>((sim_current_ma >> 8) & 0xFF);
+                    const int32_t ticks = microduck::dxl2::rad_to_xl330_ticks(sim_q[i]);
+                    blk[6] = static_cast<uint8_t>(ticks & 0xFF);
+                    blk[7] = static_cast<uint8_t>((ticks >> 8) & 0xFF);
+                    blk[8] = static_cast<uint8_t>((ticks >> 16) & 0xFF);
+                    blk[9] = static_cast<uint8_t>((ticks >> 24) & 0xFF);
+                    blk[18] = static_cast<uint8_t>(sim_voltage_dv & 0xFFu);
+                    blk[19] = static_cast<uint8_t>((sim_voltage_dv >> 8) & 0xFFu);
+                    blk[20] = sim_temp_c;
+                    push_status(sid, sim_err_flags, blk, sizeof(blk));
+                }
             }
         }
         return true;
@@ -390,6 +478,24 @@ void test_three_tier_safety_and_rearm() {
 }
 
 void test_dynamixel_protocol2_loopback() {
+    // Guard against scrambled servo IDs: must match Pollen duck-ipc-proto::JOINT_IDS verbatim
+    // [left_leg: 20..24, neck/head/mouth: 30..34, right_leg: 10..14] (factory ID 1 & IMU ID 200 absent).
+    static constexpr std::array<uint8_t, MICRODUCK_NUM_DOFS> EXPECTED_POLLEN_IDS = {
+        20, 21, 22, 23, 24,
+        30, 31, 32, 33, 34,
+        10, 11, 12, 13, 14
+    };
+    CHECK(microduck::dxl2::DEFAULT_SERVO_IDS == EXPECTED_POLLEN_IDS,
+          "DEFAULT_SERVO_IDS must match Pollen duck-ipc-proto::JOINT_IDS");
+    for (uint8_t sid : microduck::dxl2::DEFAULT_SERVO_IDS) {
+        CHECK(sid != 1u && sid != 200u, "Servo IDs must exclude factory ID 1 and imu_to_dxl ID 200");
+    }
+
+    // Path A: PollenSocketBridgeTransport must fail closed and target /run/robotd.sock
+    microduck::PollenSocketBridgeTransport ps_stub;
+    CHECK(ps_stub.sock_path() == "/run/robotd.sock", "PollenSocketBridgeTransport default socket must be /run/robotd.sock");
+    CHECK(!ps_stub.open() && !ps_stub.is_connected(), "PollenSocketBridgeTransport must refuse raw joint streaming under Path A");
+
     auto stream = std::make_shared<MockDxlLoopbackStream>();
     auto imu = std::make_shared<microduck::MockImuSource>();
     microduck::DynamixelTransport dxl("/dev/null", 1000000, stream, imu);
@@ -405,6 +511,7 @@ void test_dynamixel_protocol2_loopback() {
     std::array<float, MICRODUCK_NUM_DOFS> cmd_q = microduck::MOUTH_V1_DEFAULT_QPOS;
     cmd_q[9] = 0.25f;
     CHECK(dxl.write_targets(cmd_q), "SYNC_WRITE failed");
+    CHECK(stream->last_goal_ids[9] == 34u, "Index 9 (mouth) must address Dynamixel ID 34");
     CHECK(std::abs(stream->last_goal_ticks[9] - microduck::dxl2::rad_to_xl330_ticks(0.25f)) <= 1, "Goal ticks mismatch");
 
     microduck::HalSensorFrame sf{};
@@ -509,6 +616,99 @@ void test_strict_json_and_preflight() {
     CHECK(!shm->is_abi_valid(), "Corrupted SHM ABI version must fail validation");
 }
 
+void test_imu_to_dxl_sflp_and_stale_tracker() {
+    // IEEE 754 binary16 parity with Pollen duck-control/src/imu.rs
+    CHECK(microduck::dxl2::half_to_float(0x0000u) == 0.0f, "half(0x0000) must be 0");
+    CHECK(microduck::dxl2::half_to_float(0x3C00u) == 1.0f, "half(0x3C00) must be 1");
+    CHECK(microduck::dxl2::half_to_float(0xBC00u) == -1.0f, "half(0xBC00) must be -1");
+    CHECK(std::fabs(microduck::dxl2::half_to_float(0x3800u) - 0.5f) < 1e-6f, "half(0x3800) must be 0.5");
+
+    microduck::dxl2::ImuToDxlSflpDecoder dec(microduck::dxl2::ImuToDxlSflpDecoder::BETA_MOUNT);
+    uint8_t zero_blk[microduck::dxl2::IMU_BLOCK_LEN]{};
+    std::array<float, 3> gyro{}, grav{};
+    std::array<float, 4> quat{};
+    dec.decode(zero_blk, gyro, grav, quat);
+    CHECK(!dec.ready(), "All-zero block must not count as live SFLP sample");
+    CHECK(std::fabs(grav[2] + 1.0f) < 1e-5f, "Default BETA_MOUNT upright gravity must be [0,0,-1]");
+
+    uint8_t live_blk[microduck::dxl2::IMU_BLOCK_LEN]{};
+    live_blk[6] = 0x00u; live_blk[7] = 0x30u; // x = 0.125 in binary16
+    for (int i = 0; i < 24; ++i) dec.decode(live_blk, gyro, grav, quat);
+    CHECK(!dec.ready(), "ready() must stay false until 25th live SFLP sample");
+    dec.decode(live_blk, gyro, grav, quat);
+    CHECK(dec.ready(), "ready() must flip true at 25th live SFLP sample");
+    const float gnorm = std::sqrt(grav[0] * grav[0] + grav[1] * grav[1] + grav[2] * grav[2]);
+    CHECK(std::fabs(gnorm - 1.0f) < 1e-4f, "Steady-state gravity must be unit length");
+
+    // Zero block must hold last good quaternion
+    const auto held_q = quat;
+    dec.decode(zero_blk, gyro, grav, quat);
+    CHECK(std::fabs(quat[1] - held_q[1]) < 1e-6f, "Zero block must hold last good quaternion");
+
+    // StaleImuTracker flags at STALE_RUN_WARN = 25 consecutive identical repeats
+    microduck::dxl2::StaleImuTracker tracker;
+    CHECK(tracker.observe(live_blk) == 0u, "First block must report run=0");
+    uint64_t run = 0u;
+    for (int i = 0; i < 25; ++i) run = tracker.observe(live_blk);
+    CHECK(run == 25u && tracker.total() == 25u, "25 identical repeats must hit STALE_RUN_WARN=25");
+}
+
+void test_fast_sync_read_0x8a_and_eeprom_check() {
+    auto stream = std::make_shared<MockDxlLoopbackStream>();
+    for (size_t i = 0; i < MICRODUCK_NUM_DOFS; ++i) {
+        stream->sim_return_delay[i] = 250u; // factory default bug!
+        stream->sim_shutdown[i] = 0u;
+    }
+    stream->sim_return_delay[0] = 250u;
+    stream->sim_imu_block[6] = 0x00u; stream->sim_imu_block[7] = 0x30u; // live x=0.125
+    stream->sim_voltage_dv = 76u;
+    stream->sim_temp_c = 38u;
+
+    microduck::DynamixelTransport dxl("/dev/null", 1000000, stream, nullptr);
+    CHECK(dxl.open(), "Fast Sync Read loopback must open");
+
+    // EEPROM audit must disable torque first and repair all 30 mismatched registers + 2 knee homing_offsets (-512)
+    size_t fixed = 0u;
+    CHECK(dxl.verify_and_fix_eeprom(fixed, true), "verify_and_fix_eeprom failed");
+    CHECK(fixed == MICRODUCK_NUM_DOFS * 2u + 2u, "Expected 32 EEPROM register repairs (return_delay + shutdown + 2 knee homing_offsets)");
+    CHECK(stream->torque_state == 0u, "verify_and_fix_eeprom must disable torque before EEPROM writes");
+    for (size_t i = 0; i < MICRODUCK_NUM_DOFS; ++i) {
+        CHECK(stream->sim_return_delay[i] == 0u && stream->sim_shutdown[i] == 52u, "EEPROM repair values wrong");
+        const uint8_t sid = microduck::dxl2::DEFAULT_SERVO_IDS[i];
+        CHECK(stream->sim_homing_offset[i] == microduck::dxl2::expected_homing_offset(sid), "Knee homing_offset mismatch");
+    }
+    CHECK(dxl.verify_and_fix_eeprom(fixed, true) && fixed == 0u, "Second EEPROM pass must report 0 fixes");
+
+    // Byte stuffing / unstuffing round-trip (Protocol 2.0 FF FF FD -> FF FF FD FD)
+    const uint8_t raw_seq[6] = {0x01u, 0xFFu, 0xFFu, 0xFDu, 0x02u, 0x03u};
+    uint8_t stuffed[16]{}, unstuffed[16]{};
+    const size_t sn = microduck::dxl2::stuff_bytes(raw_seq, sizeof(raw_seq), stuffed, sizeof(stuffed));
+    CHECK(sn == 7u && stuffed[4] == 0xFDu, "Byte stuffing must insert 0xFD after FF FF FD");
+    const size_t un = microduck::dxl2::unstuff_bytes(stuffed, sn, unstuffed, sizeof(unstuffed));
+    CHECK(un == sizeof(raw_seq) && std::memcmp(raw_seq, unstuffed, sizeof(raw_seq)) == 0, "Unstuff round-trip mismatch");
+
+    // Missing/zero voltage must fail closed (never fabricate 7.4V!)
+    stream->sim_voltage_dv = 0u;
+    microduck::HalSensorFrame bad_v_sf{};
+    CHECK(!dxl.read_sensors(bad_v_sf) && !bad_v_sf.valid, "0.0 V telemetry must fail closed instead of fabricating 7.4 V");
+    stream->sim_voltage_dv = 76u;
+
+    // Single 16-device Fast Sync Read (0x8A) + slow sensors (addr 144, len 3)
+    microduck::dxl2::ImuToDxlSflpDecoder dec(microduck::dxl2::ImuToDxlSflpDecoder::BETA_MOUNT);
+    microduck::dxl2::StaleImuTracker stale;
+    microduck::HalSensorFrame sf{};
+    bool stale_fault = false;
+    CHECK(dxl.read_fast_sync_16dev(sf, dec, stale, stale_fault) && sf.valid, "Fast Sync Read 0x8A failed");
+    CHECK(!stale_fault, "First IMU sample must not trigger stale fault");
+    CHECK(std::fabs(sf.servo_current_ma[0] - 220.0f) < 0.5f, "Fast Sync current mismatch");
+    CHECK(dxl.read_slow_sensors(sf), "read_slow_sensors failed");
+    CHECK(std::fabs(sf.battery_volts - 7.6f) < 0.05f && std::fabs(sf.servo_temp_c[0] - 38.0f) < 0.5f, "Slow sensor mismatch");
+    for (int i = 0; i < 25; ++i) {
+        CHECK(dxl.read_fast_sync_16dev(sf, dec, stale, stale_fault), "Repeated Fast Sync Read failed");
+    }
+    CHECK(stale_fault, "25 repeated identical IMU blocks must assert imu_stale_fault");
+}
+
 } // namespace
 
 int main() {
@@ -516,6 +716,8 @@ int main() {
     test_hard_joint_limits_and_slew();
     test_three_tier_safety_and_rearm();
     test_dynamixel_protocol2_loopback();
+    test_imu_to_dxl_sflp_and_stale_tracker();
+    test_fast_sync_read_0x8a_and_eeprom_check();
     test_flight_recorder_and_cosine_blend();
     test_strict_json_and_preflight();
     if (g_failures == 0) {

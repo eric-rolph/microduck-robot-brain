@@ -78,15 +78,114 @@ class PollenRobotdContract:
             "params": dict(params or {}),
         }
 
+    @staticmethod
+    def _is_finite_num(val: Any) -> bool:
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and bool(np.isfinite(val))
+
     @classmethod
-    def validate_status_payload(cls, payload: dict[str, Any]) -> tuple[bool, list[str]]:
-        """Verify an incoming Pollen `robot.state` / `robot.health` payload satisfies safety and 15/14-DOF invariants."""
+    def validate_health_payload(
+        cls,
+        payload: dict[str, Any],
+        *,
+        require_battery: bool = False,
+    ) -> tuple[bool, list[str]]:
+        """Verify an official Pollen `robot.health` (`HealthResult`) payload.
+
+        Note: `safety` lives on `robot.state`, NOT `robot.health`, and `battery` is optional
+        during initial daemon boot before the first servo bus read completes.
+        """
         errors: list[str] = []
         if not isinstance(payload, dict):
             return False, ["payload must be a JSON object"]
+        if "healthy" in payload and not isinstance(payload["healthy"], bool):
+            errors.append("healthy must be a boolean")
+        if "degraded" in payload and not isinstance(payload["degraded"], bool):
+            errors.append("degraded must be a boolean")
+
+        bat_obj = payload.get("battery")
+        bv: Any = None
+        if isinstance(bat_obj, dict):
+            bv = bat_obj.get("volts", bat_obj.get("voltage"))
+            if "percent" in bat_obj and bat_obj["percent"] is not None:
+                pct = bat_obj["percent"]
+                if not cls._is_finite_num(pct) or pct < 0.0 or pct > 100.0:
+                    errors.append(f"battery.percent out of [0, 100]: {pct!r}")
+        elif "battery_volts" in payload:
+            bv = payload.get("battery_volts")
+
+        if bv is None:
+            if require_battery:
+                errors.append("missing or non-finite battery_volts")
+        elif not cls._is_finite_num(bv):
+            errors.append("missing or non-finite battery_volts")
+        elif bv < 4.5 or bv > 12.6:
+            errors.append(f"battery_volts out of plausible 2S/3S LiPo range: {bv}")
+
+        motors = payload.get("motors")
+        if motors is not None:
+            if not isinstance(motors, dict):
+                errors.append("motors must be a JSON object")
+            else:
+                max_c = motors.get("max_c")
+                if not cls._is_finite_num(max_c) or max_c < -20.0 or max_c > 150.0:
+                    errors.append(f"motors.max_c out of plausible range: {max_c!r}")
+
+        bus = payload.get("bus")
+        if bus is not None and not isinstance(bus, dict):
+            errors.append("bus must be a JSON object")
+        return len(errors) == 0, errors
+
+    @classmethod
+    def validate_state_payload(cls, payload: dict[str, Any]) -> tuple[bool, list[str]]:
+        """Verify an official Pollen `robot.state` (`RobotState`) frame."""
+        errors: list[str] = []
+        if not isinstance(payload, dict):
+            return False, ["payload must be a JSON object"]
+
+        safety = payload.get("safety")
+        if not isinstance(safety, dict) or not isinstance(safety.get("fallen"), bool) or not isinstance(safety.get("limp"), bool):
+            errors.append("missing safety.{fallen,limp} boolean flags")
+        elif "gravity" in safety and safety["gravity"] is not None:
+            grav = safety["gravity"]
+            if not isinstance(grav, list) or len(grav) != 3 or not all(cls._is_finite_num(v) for v in grav):
+                errors.append("safety.gravity must be a 3-element finite number list")
+
+        joints = payload.get("joints")
+        if isinstance(joints, list):
+            if len(joints) not in (14, 15):
+                errors.append(f"joints must have length 14 or 15, got {len(joints)}")
+            elif not all(cls._is_finite_num(v) for v in joints):
+                errors.append("joints contains non-finite or boolean values")
+        elif isinstance(joints, dict):
+            pos = joints.get("position")
+            if pos is not None:
+                if not isinstance(pos, list) or len(pos) not in (14, 15) or not all(cls._is_finite_num(v) for v in pos):
+                    errors.append("joints.position must be a 14/15-element finite number list")
+        elif joints is not None:
+            errors.append(f"joints must be a list or legacy dict, got {type(joints).__name__}")
+
+        for vec_key in ("velocities", "targets", "currents_ma"):
+            vec = payload.get(vec_key)
+            if vec is not None and len(vec) != 0:
+                if not isinstance(vec, list) or len(vec) not in (14, 15):
+                    errors.append(f"{vec_key} must have length 14 or 15, got {type(vec).__name__}")
+                elif not all(cls._is_finite_num(v) for v in vec):
+                    errors.append(f"{vec_key} contains non-finite or boolean values")
+
+        return len(errors) == 0, errors
+
+    @classmethod
+    def validate_status_payload(cls, payload: dict[str, Any]) -> tuple[bool, list[str]]:
+        """Verify either a real Pollen `HealthResult` (`healthy` without `safety`) or legacy combined dict."""
+        if not isinstance(payload, dict):
+            return False, ["payload must be a JSON object"]
+        if "healthy" in payload and "safety" not in payload:
+            return cls.validate_health_payload(payload, require_battery=False)
+
+        errors: list[str] = []
         bat_obj = payload.get("battery")
         bv = bat_obj.get("volts") if isinstance(bat_obj, dict) else payload.get("battery_volts")
-        if bv is None or isinstance(bv, bool) or not isinstance(bv, (int, float)) or not np.isfinite(bv):
+        if bv is None or not cls._is_finite_num(bv):
             errors.append("missing or non-finite battery_volts")
         elif bv < 4.5 or bv > 12.6:
             errors.append(f"battery_volts out of plausible 2S/3S LiPo range: {bv}")
@@ -96,10 +195,12 @@ class PollenRobotdContract:
             errors.append("missing safety.{fallen,limp} flags")
 
         joints = payload.get("joint_positions")
+        if joints is None and isinstance(payload.get("joints"), list):
+            joints = payload.get("joints")
         if joints is not None:
             if not isinstance(joints, list) or len(joints) not in (14, 15):
                 errors.append(f"joint_positions must have length 14 or 15, got {type(joints).__name__}")
-            elif not all(isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in joints):
+            elif not all(cls._is_finite_num(v) for v in joints):
                 errors.append("joint_positions contains non-finite or boolean values")
         return len(errors) == 0, errors
 
@@ -173,9 +274,13 @@ class PollenJsonRpcClient:
         return self._call("robot.health")
 
     def status(self) -> dict[str, Any]:
-        """Query official Pollen `robot.health` and validate battery/safety fields when present."""
+        """Query official Pollen `robot.health` and validate HealthResult or legacy status fields."""
         res = self._call("robot.health")
-        if any(k in res for k in ("battery_volts", "battery", "safety", "joint_positions")):
+        if "healthy" in res and "safety" not in res:
+            ok, errs = PollenRobotdContract.validate_health_payload(res, require_battery=False)
+            if not ok:
+                raise ValueError(f"Invalid robot.health payload from {self.endpoint}: {errs}")
+        elif any(k in res for k in ("battery_volts", "battery", "safety", "joint_positions", "joints")):
             ok, errs = PollenRobotdContract.validate_status_payload(res)
             if not ok:
                 raise ValueError(f"Invalid robot.health payload from {self.endpoint}: {errs}")
@@ -190,14 +295,21 @@ class PollenJsonRpcClient:
         return self.move(vx, vy, wz)
 
     def do(self, skill: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        return self._call("robot.do", {"skill": str(skill), **(params or {})})
+        if params:
+            raise ValueError(f"Pollen robot.do (DoParams) only accepts 'skill'; unexpected extra params: {sorted(params)}")
+        return self._call("robot.do", {"skill": str(skill)})
 
     def stop(self) -> dict[str, Any]:
         return self._call("robot.stop")
 
-    def play_sound(self, sound: str) -> dict[str, Any]:
-        """Play sound tag from Pollen soundbank via official `robot.sound`."""
-        return self._call("robot.sound", {"sound": str(sound)})
+    def play_sound(self, sound: str, *, hold: bool | None = None) -> dict[str, Any]:
+        """Play SoundTag from official Pollen soundbank via `robot.sound` (`{'tag': ...}`)."""
+        from .pollen_bridge import normalize_pollen_sound_tag
+
+        payload: dict[str, Any] = {"tag": normalize_pollen_sound_tag(sound)}
+        if hold is not None:
+            payload["hold"] = bool(hold)
+        return self._call("robot.sound", payload)
 
 
 def generate_rknn_conversion_script(

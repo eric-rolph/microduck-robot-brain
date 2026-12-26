@@ -821,7 +821,7 @@ class AutonomousMicroduckRuntime:
         tofd_client: Optional[Any] = None,
     ) -> dict[str, Any]:
         """Run the 50 Hz autonomous life loop live on a physical Pollen Microduck via real JSON-RPCs."""
-        from .pollen_bridge import PollenRobotdClient, PollenTofClient
+        from .pollen_bridge import PollenRobotdClient, PollenTofClient, parse_pollen_robot_state
 
         robotd = robotd_client if robotd_client is not None else PollenRobotdClient(robotd_endpoint)
         tofd = tofd_client if tofd_client is not None else PollenTofClient(tofd_endpoint)
@@ -829,6 +829,10 @@ class AutonomousMicroduckRuntime:
             raise ConnectionError(f"Could not connect to Pollen robotd at {robotd_endpoint}")
         if hasattr(robotd, "hello"):
             robotd.hello("duckbrain")
+        if hasattr(robotd, "get_health") and hasattr(self.world, "update_from_health"):
+            h_resp = robotd.get_health()
+            if isinstance(h_resp, dict) and isinstance(h_resp.get("result"), dict):
+                self.world.update_from_health(h_resp["result"])
         if hasattr(robotd, "subscribe_state"):
             robotd.subscribe_state(lambda st: self.world.update_from_robot_state(st), hz=50)
         tofd.connect()  # Optional: gracefully degrades if ToF daemon not present
@@ -856,6 +860,10 @@ class AutonomousMicroduckRuntime:
                     break
 
                 rstate = getattr(robotd, "last_state", None) or {}
+                if ticks_run > 0 and ticks_run % 50 == 0 and hasattr(robotd, "get_health") and hasattr(self.world, "update_from_health"):
+                    h_resp = robotd.get_health()
+                    if isinstance(h_resp, dict) and isinstance(h_resp.get("result"), dict):
+                        self.world.update_from_health(h_resp["result"])
                 if rstate:
                     self.world.update_from_robot_state(rstate)
                 tof_frame = getattr(tofd, "last_tof_frame", None) or {}
@@ -890,10 +898,8 @@ class AutonomousMicroduckRuntime:
                         else:
                             self.world.update_person_sighting(False, now_s=elapsed)
 
-                joints = rstate.get("joints", {}) if isinstance(rstate.get("joints"), dict) else {}
-                raw_qpos = joints.get("absolute_position")
-                if raw_qpos is None:
-                    raw_qpos = joints.get("position")
+                parsed_state = parse_pollen_robot_state(rstate)
+                raw_qpos = parsed_state["joint_positions"]
                 if raw_qpos is not None:
                     qpos_arr = np.asarray(raw_qpos, dtype=np.float64).reshape(-1)
                     if qpos_arr.size == 14:
@@ -906,7 +912,7 @@ class AutonomousMicroduckRuntime:
                 else:
                     qpos = self.default_q.copy()
 
-                raw_qvel = joints.get("velocity")
+                raw_qvel = parsed_state["joint_velocities"]
                 if raw_qvel is not None:
                     qvel_arr = np.asarray(raw_qvel, dtype=np.float64).reshape(-1)
                     if qvel_arr.size == 14:
@@ -919,12 +925,8 @@ class AutonomousMicroduckRuntime:
                 else:
                     qvel = np.zeros(15, dtype=np.float64)
 
-                imu = rstate.get("imu", {}) if isinstance(rstate.get("imu"), dict) else {}
-                safety = rstate.get("safety", {}) if isinstance(rstate.get("safety"), dict) else {}
-                raw_gyro = imu.get("gyro") if imu.get("gyro") is not None else safety.get("gyro")
-                raw_grav = safety.get("gravity") if safety.get("gravity") is not None else imu.get("gravity")
-                gyro = np.asarray(raw_gyro if raw_gyro is not None else [0.0, 0.0, 0.0], dtype=np.float64)[:3]
-                grav = np.asarray(raw_grav if raw_grav is not None else [0.0, 0.0, -1.0], dtype=np.float64)[:3]
+                gyro = np.asarray(parsed_state["gyro"], dtype=np.float64)[:3]
+                grav = np.asarray(parsed_state["gravity"], dtype=np.float64)[:3]
 
                 res = self.step_tick(RobotObservation(qpos_15=qpos, qvel_15=qvel, gyro_3=gyro, grav_3=grav, now_s=elapsed))
                 ticks_run += 1

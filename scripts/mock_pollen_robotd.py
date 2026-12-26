@@ -34,6 +34,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from microduck_brain.controllers.baselines import OnnxPolicyController
+from microduck_brain.pollen_bridge import POLLEN_IPC_API_VERSION, POLLEN_SOUND_TAGS
 from microduck_brain.production_suite import MOUTH_V1_SUITE_PATHS
 from microduck_brain.sim.plant import (
     DEFAULT_Q_MOUTH_V1,
@@ -41,6 +42,28 @@ from microduck_brain.sim.plant import (
     DomainRandomizationConfig,
     MicroduckPlant,
 )
+
+_BUILTIN_SKILLS: tuple[str, ...] = ("sit_toggle", "ground_pick")
+_CONFIGURED_SKILLS: tuple[str, ...] = ("bow", "somersault", "roulade", "ball_kick_left", "kick_left", "spin")
+
+
+def _validate_params(
+    params: Any,
+    *,
+    required: tuple[str, ...] = (),
+    optional: tuple[str, ...] = (),
+) -> Optional[str]:
+    """Mirror Rust `#[serde(deny_unknown_fields)]` strictness for Pollen JSON-RPC params."""
+    if not isinstance(params, dict):
+        return f"params must be a JSON object, got {type(params).__name__}"
+    allowed = set(required) | set(optional)
+    unknown = sorted(set(params.keys()) - allowed)
+    if unknown:
+        return f"unknown field(s): {unknown}"
+    missing = [k for k in required if k not in params]
+    if missing:
+        return f"missing required field(s): {missing}"
+    return None
 
 
 class MockPollenHardwareServer:
@@ -89,6 +112,12 @@ class MockPollenHardwareServer:
         self._head_offsets = np.zeros(4, dtype=np.float64)
         self._mouth_open = 0.0
         self._client_name = "unknown"
+        self._start_mono = time.monotonic()
+        self._last_target_q = DEFAULT_Q_MOUTH_V1.copy()
+        self._tof_seq = 0
+        self._configured_skills = set(_CONFIGURED_SKILLS)
+        self._builtin_skills = set(_BUILTIN_SKILLS)
+        self._known_skills = self._configured_skills | self._builtin_skills
         self.received_methods: list[str] = []
         self.played_sounds: list[str] = []
         self.triggered_skills: list[str] = []
@@ -107,7 +136,8 @@ class MockPollenHardwareServer:
     def tofd_endpoint(self) -> str:
         return f"{self.host}:{self.tofd_port}"
 
-    def _build_state_payload(self) -> dict[str, Any]:
+    def _build_health_payload(self) -> dict[str, Any]:
+        """Return real Pollen `HealthResult` (NO `safety` field; battery + motor thermal live here)."""
         with self._lock:
             gt = self.plant.get_ground_truth_base_state()
             volts = (
@@ -115,40 +145,58 @@ class MockPollenHardwareServer:
                 if self.battery_v_override is not None
                 else float(self.sensor.battery_v)
             )
+            pct = max(0.0, min(100.0, ((volts - 6.6) / (8.2 - 6.6)) * 100.0))
             fallen = self.force_fallen or bool(gt["is_fallen"])
-            q_rel = (self.sensor.qpos - DEFAULT_Q_MOUTH_V1).tolist()
-            q_abs = self.sensor.qpos.tolist()
             return {
+                "healthy": not fallen,
+                "degraded": False,
                 "battery": {
                     "volts": round(volts, 3),
-                    "voltage": round(volts, 3),
-                    "current": round(float(self.sensor.battery_current_a), 3),
+                    "percent": round(pct, 1),
                 },
-                "battery_volts": round(volts, 3),
+                "motors": {
+                    "hottest": "left_knee",
+                    "max_c": 34.0,
+                    "mean_c": 31.0,
+                },
+                "bus": {
+                    "consecutive_errors": 0,
+                    "startup_failures": 0,
+                },
+            }
+
+    def _build_state_payload(self) -> dict[str, Any]:
+        """Return real Pollen `RobotState` (flat `joints`/`velocities`/`currents_ma`; NO `battery` field)."""
+        with self._lock:
+            gt = self.plant.get_ground_truth_base_state()
+            fallen = self.force_fallen or bool(gt["is_fallen"])
+            torques = getattr(self.sensor, "joint_torques_nm", np.zeros(15, dtype=np.float64))
+            elapsed_s = time.monotonic() - self._start_mono
+            return {
+                "t": round(elapsed_s, 4),
+                "move": {
+                    "requested": [float(self._cmd_vel[0]), float(self._cmd_vel[1]), float(self._cmd_vel[2])],
+                    "applied": [float(self._cmd_vel[0]), float(self._cmd_vel[1]), float(self._cmd_vel[2])],
+                    "source": self._client_name,
+                    "limited_by": [],
+                },
+                "head": [round(float(v), 6) for v in self._head_offsets.tolist()],
+                "policy": "walk" if self._enabled else "held",
                 "safety": {
                     "fallen": fallen,
                     "limp": not self._enabled,
                     "gravity": [round(float(v), 6) for v in self.sensor.grav],
-                    "gyro": [round(float(v), 6) for v in self.sensor.gyro],
+                    "picked_up": False,
                 },
+                "loop": {"hz": 50.0, "missed": 0},
+                "joints": [round(float(v), 6) for v in self.sensor.qpos.tolist()],
+                "targets": [round(float(v), 6) for v in self._last_target_q.tolist()],
+                "velocities": [round(float(v), 6) for v in self.sensor.qvel.tolist()],
+                "currents_ma": [round(abs(float(t)) * 1000.0, 1) for t in torques],
                 "imu": {
-                    "gravity": [round(float(v), 6) for v in self.sensor.grav],
                     "gyro": [round(float(v), 6) for v in self.sensor.gyro],
+                    "quat": [round(float(v), 6) for v in gt["quat_wxyz"]],
                 },
-                "joints": {
-                    "names": list(MOUTH_V1_JOINT_NAMES),
-                    "position": [round(float(v), 6) for v in q_rel],
-                    "absolute_position": [round(float(v), 6) for v in q_abs],
-                },
-                "joint_positions": [round(float(v), 6) for v in q_rel],
-                "move": {
-                    "source": self._client_name,
-                    "vx": float(self._cmd_vel[0]),
-                    "vy": float(self._cmd_vel[1]),
-                    "vyaw": float(self._cmd_vel[2]),
-                    "limited_by": [],
-                },
-                "mode": self._mode,
             }
 
     def start(self) -> tuple[str, str]:
@@ -253,59 +301,157 @@ class MockPollenHardwareServer:
 
     def _dispatch_robotd(self, msg: dict[str, Any], conn: socket.socket) -> Optional[dict[str, Any]]:
         method = str(msg.get("method", ""))
-        params = msg.get("params") or {}
+        params = msg.get("params") if "params" in msg and msg["params"] is not None else {}
         req_id = msg.get("id")
+
+        def _err(code: int, message: str) -> Optional[dict[str, Any]]:
+            if req_id is None:
+                return None
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
         with self._lock:
             self.received_methods.append(method)
-            result: Any = {"ok": True}
+            result: Any = {"accepted": True}
             if method == "hello":
-                self._client_name = str(params.get("client", "duckbrain"))
-                result = {"ok": True, "server": "mock_pollen_robotd_mujoco"}
+                perr = _validate_params(params, required=("api_version",), optional=("client",))
+                if perr:
+                    return _err(-32602, f"hello: {perr}")
+                api_v = params["api_version"]
+                if not isinstance(api_v, int) or isinstance(api_v, bool):
+                    return _err(-32602, "hello: api_version must be an integer")
+                if "client" in params and params["client"] is not None:
+                    self._client_name = str(params["client"])
+                result = {
+                    "api_version": POLLEN_IPC_API_VERSION,
+                    "daemon_version": "0.24.0-mock",
+                    "revision": "sim-hil",
+                }
             elif method == "robot.health":
-                result = self._build_state_payload()
-                result["ok"] = True
+                result = self._build_health_payload()
             elif method == "robot.mode":
                 result = {"mode": self._mode}
             elif method == "robot.setMode":
-                self._mode = str(params.get("mode", "walk"))
+                perr = _validate_params(params, required=("mode",))
+                if perr:
+                    return _err(-32602, f"robot.setMode: {perr}")
+                self._mode = str(params["mode"])
                 result = {"mode": self._mode}
             elif method == "robot.model":
-                result = {"asset": "microduck_mouth_v1_mujoco_hil", "joint_names": list(MOUTH_V1_JOINT_NAMES)}
+                result = {
+                    "asset": "microduck_mouth_v1_mujoco_hil",
+                    "trunk_height_m": 0.14,
+                    "joint_names": list(MOUTH_V1_JOINT_NAMES),
+                    "head_joints": ["neck_pitch", "head_pitch", "head_yaw", "head_roll"],
+                }
             elif method == "robot.modelApi":
                 result = {"model_api": 3}
             elif method == "robot.skills":
-                result = {"skills": ["bow", "somersault", "ball_kick_left", "spin", "sit_toggle"]}
+                result = {
+                    "skills": [{"name": s} for s in sorted(self._configured_skills)],
+                    "built_in": sorted(self._builtin_skills),
+                }
             elif method == "robot.enable":
-                self._enabled = bool(params.get("on", True))
-                result = {"enabled": self._enabled}
+                perr = _validate_params(params, required=("on",), optional=("toggle",))
+                if perr:
+                    return _err(-32602, f"robot.enable: {perr}")
+                if params.get("toggle"):
+                    self._enabled = not self._enabled
+                else:
+                    self._enabled = bool(params["on"])
+                result = {"accepted": True}
+            elif method == "robot.autonomous":
+                perr = _validate_params(params, required=("active",))
+                if perr:
+                    return _err(-32602, f"robot.autonomous: {perr}")
+                result = {"accepted": True}
+            elif method == "robot.laserTrack":
+                perr = _validate_params(params, required=("active",))
+                if perr:
+                    return _err(-32602, f"robot.laserTrack: {perr}")
+                result = {"accepted": True}
+            elif method == "robot.soccer":
+                perr = _validate_params(params, required=("active",), optional=("autonomous",))
+                if perr:
+                    return _err(-32602, f"robot.soccer: {perr}")
+                result = {"accepted": True}
             elif method == "robot.subscribe":
+                perr = _validate_params(params, optional=("hz",))
+                if perr:
+                    return _err(-32602, f"robot.subscribe: {perr}")
                 if conn not in self._robotd_subs:
                     self._robotd_subs.append(conn)
-                result = {"subscribed": True, "hz": int(params.get("hz", 50))}
+                result = {
+                    "accepted": True,
+                    "walk": "velocity_mouth_v1",
+                    "stand": "velocity_mouth_v1",
+                    "skills": sorted(self._known_skills),
+                }
             elif method == "robot.move":
+                perr = _validate_params(params, optional=("vx", "vy", "vyaw"))
+                if perr:
+                    return _err(-32602, f"robot.move: {perr}")
                 self._cmd_vel[:] = [
                     float(params.get("vx", 0.0)),
                     float(params.get("vy", 0.0)),
-                    float(params.get("vyaw", params.get("wz", 0.0))),
+                    float(params.get("vyaw", 0.0)),
                 ]
             elif method == "robot.head":
+                perr = _validate_params(params, optional=("neck_pitch", "head_pitch", "head_yaw", "head_roll", "alpha"))
+                if perr:
+                    return _err(-32602, f"robot.head: {perr}")
                 self._head_offsets[:] = [
                     float(params.get("neck_pitch", 0.0)),
                     float(params.get("head_pitch", 0.0)),
                     float(params.get("head_yaw", 0.0)),
                     float(params.get("head_roll", 0.0)),
                 ]
+            elif method == "robot.look":
+                perr = _validate_params(params, optional=("x", "y", "z", "neck_pitch"))
+                if perr:
+                    return _err(-32602, f"robot.look: {perr}")
+                result = {
+                    "head": {
+                        "neck_pitch": float(params.get("neck_pitch", 0.0)),
+                        "head_pitch": 0.0,
+                        "head_yaw": 0.0,
+                        "head_roll": 0.0,
+                    },
+                    "clamped": False,
+                }
+            elif method == "robot.pose":
+                perr = _validate_params(params, optional=("z", "roll", "pitch", "active"))
+                if perr:
+                    return _err(-32602, f"robot.pose: {perr}")
+                result = {"accepted": True}
             elif method == "robot.mouth":
+                perr = _validate_params(params, optional=("open",))
+                if perr:
+                    return _err(-32602, f"robot.mouth: {perr}")
                 self._mouth_open = float(np.clip(float(params.get("open", 0.0)), 0.0, 1.0))
             elif method == "robot.do":
-                self.triggered_skills.append(str(params.get("skill", "")))
-                result = {"accepted": True, "skill": str(params.get("skill", ""))}
+                perr = _validate_params(params, required=("skill",))
+                if perr:
+                    return _err(-32602, f"robot.do: {perr}")
+                skill_name = str(params["skill"])
+                if skill_name in self._known_skills:
+                    self.triggered_skills.append(skill_name)
+                    result = {"accepted": True}
+                else:
+                    result = {"accepted": False, "reason": f"unknown skill '{skill_name}'"}
             elif method == "robot.sound":
-                self.played_sounds.append(str(params.get("sound", "")))
-                result = {"played": str(params.get("sound", ""))}
+                perr = _validate_params(params, required=("tag",), optional=("hold",))
+                if perr:
+                    return _err(-32602, f"robot.sound: {perr}")
+                tag = str(params["tag"])
+                if tag not in POLLEN_SOUND_TAGS:
+                    return _err(-32602, f"robot.sound: unknown SoundTag {tag!r}")
+                self.played_sounds.append(tag)
+                result = {"accepted": True}
             elif method in ("robot.stop", "robot.shutdown"):
                 self._cmd_vel[:] = 0.0
-                result = {"stopped": True}
+                result = {"accepted": True}
+            else:
+                return _err(-32601, f"Method not found: {method}")
 
         if req_id is None:
             return None
@@ -332,13 +478,31 @@ class MockPollenHardwareServer:
                         msg = json.loads(raw)
                     except json.JSONDecodeError:
                         continue
-                    if msg.get("method") == "tof.subscribe":
+                    req_method = str(msg.get("method", ""))
+                    if req_method == "tof.stream":
                         with self._lock:
                             if conn not in self._tofd_subs:
                                 self._tofd_subs.append(conn)
                         if msg.get("id") is not None:
-                            resp = {"jsonrpc": "2.0", "id": msg["id"], "result": {"subscribed": True}}
+                            resp = {
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {
+                                    "accepted": True,
+                                    "sensor": "vl53l5cx_mock",
+                                    "rows": 8,
+                                    "cols": 8,
+                                    "hz": 15,
+                                },
+                            }
                             conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    elif msg.get("id") is not None:
+                        err_resp = {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "error": {"code": -32601, "message": f"Method not found: {req_method}"},
+                        }
+                        conn.sendall((json.dumps(err_resp) + "\n").encode("utf-8"))
         except OSError:
             pass
         finally:
@@ -361,14 +525,25 @@ class MockPollenHardwareServer:
                     raw_act = u.raw_action
                 else:
                     # Level bench-jig hold (Day-1 static calibration stand with servos relaxed/level)
-                    self.plant.data.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
-                    self.plant.data.qvel[:6] = 0.0
                     tgt = DEFAULT_Q_MOUTH_V1.copy()
+                    tgt[5:9] += np.clip(self._head_offsets, -0.35, 0.35)
+                    tgt[9] = float(np.clip(self._mouth_open * 0.44, 0.0, 0.44))
+                    self.plant.data.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+                    self.plant.data.qpos[self.plant.qadr] = tgt
+                    self.plant.data.qvel[:] = 0.0
                     raw_act = np.zeros(15, dtype=np.float64)
                 # Overlay non-locomotive head & beak targets for check_physical_duck actuation tests
-                tgt[5:9] += np.clip(self._head_offsets, -0.35, 0.35)
-                tgt[9] = float(np.clip(self._mouth_open * 0.44, 0.0, 0.44))
+                if self._enabled:
+                    tgt[5:9] += np.clip(self._head_offsets, -0.35, 0.35)
+                    tgt[9] = float(np.clip(self._mouth_open * 0.44, 0.0, 0.44))
+                self._last_target_q = tgt.copy()
                 self.sensor = self.plant.step(tgt, raw_action=raw_act)
+                if not self._enabled:
+                    # Hold stationary on the physical bench jig (prevents gravity/contact velocity jitter
+                    # from falsely failing hardware_calibration.py's 0.02 rad/s stationary check).
+                    self.sensor.qvel[:] = 0.0
+                    self.plant.data.qpos[self.plant.qadr] = tgt
+                    self.plant.data.qvel[:] = 0.0
                 state_msg = (json.dumps({"jsonrpc": "2.0", "method": "robot.state", "params": self._build_state_payload()}) + "\n").encode("utf-8")
                 r_subs = list(self._robotd_subs)
                 t_subs = list(self._tofd_subs)
@@ -386,11 +561,22 @@ class MockPollenHardwareServer:
                             self._robotd_subs.remove(s)
 
             if tick % 3 == 0 and t_subs:
+                self._tof_seq += 1
+                now_ns = time.monotonic_ns()
+                at_us = int((time.monotonic() - self._start_mono) * 1_000_000)
                 tof_msg = (
                     json.dumps({
                         "jsonrpc": "2.0",
                         "method": "tof.frame",
-                        "params": {"rows": 8, "cols": 8, "distance_mm": [self.min_tof_mm] * 64},
+                        "params": {
+                            "seq": self._tof_seq,
+                            "at_us": at_us,
+                            "t_ns": now_ns,
+                            "rows": 8,
+                            "cols": 8,
+                            "distance_mm": [self.min_tof_mm] * 64,
+                            "status": [5] * 64,
+                        },
                     })
                     + "\n"
                 ).encode("utf-8")

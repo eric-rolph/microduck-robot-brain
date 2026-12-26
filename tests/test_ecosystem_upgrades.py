@@ -241,7 +241,7 @@ def test_rk3566_profile_jsonrpc_client_and_bundle(tmp_path: Path) -> None:
     client.stop()
     assert [m for m, _ in seen] == ["robot.health", "robot.move", "robot.do", "robot.sound", "robot.stop"]
     assert seen[1][1] == {"vx": 0.15, "vy": 0.0, "vyaw": 0.2}
-    assert seen[3][1] == {"sound": "quack"}
+    assert seen[3][1] == {"tag": "chirp"}
 
     ok_bad, errs_bad = PollenRobotdContract.validate_status_payload({"battery_volts": float("nan"), "safety": {}, "joint_positions": [0.0] * 7})
     assert not ok_bad and len(errs_bad) >= 3
