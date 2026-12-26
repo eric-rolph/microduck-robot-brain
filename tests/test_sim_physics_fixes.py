@@ -321,3 +321,54 @@ def test_mujoco_env_battery_voltage_wiring_both_modes() -> None:
     assert float(env_pos.model.actuator_gainprm[0, 0]) == pytest.approx(
         env_pos.bam.cfg.kp * expected_v_scale, rel=0.05
     )
+
+
+def test_sloped_floor_clears_sameframe_and_verifies_normal() -> None:
+    """Sloped DR resets must clear floor geom_sameframe (MuJoCo 3.10 parity), verify normals, and restore flat."""
+    plant = MicroduckPlant(robot_variant="mouth_v1", seed=0)
+    try:
+        flat_sf = int(plant._flat_floor_sameframe)
+        cases = [
+            (math.radians(8.0), 0.0),
+            (math.radians(-8.0), 0.0),
+            (0.0, math.radians(6.0)),
+            (0.0, math.radians(-6.0)),
+            (math.radians(5.0), math.radians(-4.0)),
+            (math.radians(-5.0), math.radians(4.0)),
+        ]
+        for pitch, roll in cases:
+            dr = DomainRandomizationConfig(floor_slope_pitch_rad=pitch, floor_slope_roll_rad=roll)
+            plant.reset(seed=101, dr_config=dr)
+            assert int(plant.model.geom_sameframe[plant.floor_geom_id]) == int(mujoco.mjtSameFrame.mjSAMEFRAME_NONE)
+            expected = np.array(
+                [math.sin(pitch) * math.cos(roll), -math.sin(roll), math.cos(pitch) * math.cos(roll)],
+                dtype=np.float64,
+            )
+            normal = plant.data.geom_xmat[plant.floor_geom_id].reshape(3, 3)[:, 2]
+            np.testing.assert_allclose(normal, expected, rtol=0.0, atol=1e-9)
+            lf, rf = plant.get_foot_normal_forces()
+            assert lf > 1.0 and rf > 1.0
+
+        # Resetting back to flat restores original sameframe flag and [0, 0, 1] normal
+        plant.reset(seed=101, dr_config=DomainRandomizationConfig(floor_slope_pitch_rad=0.0, floor_slope_roll_rad=0.0))
+        assert int(plant.model.geom_sameframe[plant.floor_geom_id]) == flat_sf
+        normal_flat = plant.data.geom_xmat[plant.floor_geom_id].reshape(3, 3)[:, 2]
+        np.testing.assert_allclose(normal_flat, [0.0, 0.0, 1.0], rtol=0.0, atol=1e-9)
+
+        # Non-finite angles must fail fast with ValueError
+        for bad_angle in (math.nan, math.inf, -math.inf):
+            with pytest.raises(ValueError, match="finite"):
+                plant.apply_domain_randomization(DomainRandomizationConfig(floor_slope_pitch_rad=bad_angle))
+            with pytest.raises(ValueError, match="finite"):
+                plant.apply_domain_randomization(DomainRandomizationConfig(floor_slope_roll_rad=bad_angle))
+
+        # Missing floor with nonzero slope must fail fast with RuntimeError
+        saved_gid = plant.floor_geom_id
+        try:
+            plant.floor_geom_id = -1
+            with pytest.raises(RuntimeError, match="without a floor"):
+                plant.apply_domain_randomization(DomainRandomizationConfig(floor_slope_pitch_rad=math.radians(5.0)))
+        finally:
+            plant.floor_geom_id = saved_gid
+    finally:
+        plant.close()

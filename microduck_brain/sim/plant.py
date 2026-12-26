@@ -386,6 +386,8 @@ class MicroduckPlant:
                 if int(self.model.geom_type[gid]) == int(mujoco.mjtGeom.mjGEOM_PLANE):
                     self.floor_geom_id = gid
                     break
+        if self.floor_geom_id >= 0:
+            self._flat_floor_sameframe = int(self.model.geom_sameframe[self.floor_geom_id])
 
         self.ball_body_id = (
             mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "red_ball") if include_soccer_arena else -1
@@ -425,6 +427,11 @@ class MicroduckPlant:
 
     def apply_domain_randomization(self, dr: DomainRandomizationConfig) -> None:
         """Apply physical domain randomization parameters cleanly onto `MjModel`."""
+        roll, pitch = dr.floor_slope_roll_rad, dr.floor_slope_pitch_rad
+        if not (math.isfinite(roll) and math.isfinite(pitch)):
+            raise ValueError("Floor angles must be finite")
+        if self.floor_geom_id < 0 and (roll or pitch):
+            raise RuntimeError("Cannot apply a slope without a floor")
         self.dr = dr
         self.model.body_mass[:] = self._nominal_body_mass * dr.mass_scale
         self.model.body_inertia[:] = self._nominal_body_inertia * dr.mass_scale
@@ -442,7 +449,12 @@ class MicroduckPlant:
             )
             self.model.geom_condim[self.floor_geom_id] = 4
             self.model.geom_quat[self.floor_geom_id] = _euler_rp_to_quat_wxyz(
-                dr.floor_slope_roll_rad, dr.floor_slope_pitch_rad
+                roll, pitch
+            )
+            # MuJoCo 3.10 retains the compiled world-frame shortcut across
+            # mj_setConst. A tilted plane must use its own rotation.
+            self.model.geom_sameframe[self.floor_geom_id] = (
+                mujoco.mjtSameFrame.mjSAMEFRAME_NONE if roll or pitch else self._flat_floor_sameframe
             )
 
         self.p = dict(XL330_M6_PARAMS)
@@ -500,6 +512,15 @@ class MicroduckPlant:
             self.data.qpos[self.ball_qadr + 3 : self.ball_qadr + 7] = [1.0, 0.0, 0.0, 0.0]
 
         mujoco.mj_forward(self.model, self.data)
+        if self.floor_geom_id >= 0:
+            roll, pitch = self.dr.floor_slope_roll_rad, self.dr.floor_slope_pitch_rad
+            expected = (math.sin(pitch) * math.cos(roll), -math.sin(roll), math.cos(pitch) * math.cos(roll))
+            normal = self.data.geom_xmat[self.floor_geom_id].reshape(3, 3)[:, 2]
+            if not np.allclose(normal, expected, rtol=0, atol=1e-9):
+                raise RuntimeError(
+                    f"MuJoCo {mujoco.__version__} floor normal mismatch after reset: "
+                    f"expected {expected}, measured {normal.tolist()}"
+                )
         # Adapt initial foot orientation to match sloped floor in the robot's yaw heading
         pitch_loc = 0.0
         roll_loc = 0.0
