@@ -100,18 +100,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"No .bvh files found under {bvh_root}. Extract lafan1.zip inside {bvh_root} first.")
         return 1
 
-    from microduck_brain.bvh_retargeter import retarget_bvh_to_microduck
+    from microduck_brain.universal_duckmotion_player import UniversalDuckMotionPlayer
 
-    qpos_l, qvel_l, grav_l, fz_l, rvel_l = [], [], [], [], []
+    qpos_l, qvel_l, grav_l, fz_l, fc_l, rvel_l = [], [], [], [], [], []
     clip_ids, cats = [], []
     offsets = [0]
     for p in bvhs:
-        traj = retarget_bvh_to_microduck(p, target_fps=50.0)
+        traj = UniversalDuckMotionPlayer.retarget_bvh_zero_shot(p, max_dur_s=10.0)
         n = traj.qpos.shape[0]
         qpos_l.append(traj.qpos.astype(np.float32))
         qvel_l.append(traj.qvel_j.astype(np.float32))
         grav_l.append(traj.grav_ref.astype(np.float32))
         fz_l.append(traj.foot_z_ref.astype(np.float32))
+        fc_l.append(
+            traj.foot_contact_ref.astype(np.float32)
+            if traj.foot_contact_ref is not None
+            else (traj.foot_z_ref < 0.018).astype(np.float32)
+        )
         rvel_l.append(traj.root_vel_local.astype(np.float32))
         clip_ids.append(f"lafan_{p.stem}")
         cats.append("lafan_local")
@@ -124,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
         qvel_j=np.concatenate(qvel_l, axis=0),
         grav_ref=np.concatenate(grav_l, axis=0),
         foot_z_ref=np.concatenate(fz_l, axis=0),
+        foot_contact_ref=np.concatenate(fc_l, axis=0),
         root_vel_local=np.concatenate(rvel_l, axis=0),
         clip_offsets=np.asarray(offsets, dtype=np.int64),
         clip_ids=np.asarray(clip_ids),

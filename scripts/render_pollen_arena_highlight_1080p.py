@@ -68,7 +68,42 @@ from scripts.render_real_physics_arena_showcase_1080p import (
     _configure_visuals,
     _motorize_spec,
 )
-from scripts.render_duckmotion_master_spectacular_1080p import _add_checker_floor
+def _add_checker_floor(
+    spec: mujoco.MjSpec,
+    rgb1: tuple[float, float, float] | list[float] = (0.24, 0.28, 0.34),
+    rgb2: tuple[float, float, float] | list[float] = (0.30, 0.34, 0.42),
+    lines: bool = False,
+) -> None:
+    """Attach a checker-textured collision floor plane to an MjSpec."""
+    tex = spec.add_texture()
+    tex.name = "arena_checker_tex"
+    tex.type = mujoco.mjtTexture.mjTEXTURE_2D
+    tex.builtin = mujoco.mjtBuiltin.mjBUILTIN_CHECKER
+    tex.rgb1 = [float(rgb1[0]), float(rgb1[1]), float(rgb1[2])]
+    tex.rgb2 = [float(rgb2[0]), float(rgb2[1]), float(rgb2[2])]
+    tex.width = 512
+    tex.height = 512
+    mat = spec.add_material()
+    mat.name = "arena_checker_mat"
+    mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "arena_checker_tex"
+    mat.texrepeat = [6.0, 6.0]
+    mat.texuniform = True
+    floor = spec.worldbody.add_geom()
+    floor.name = "arena_checker_floor"
+    floor.type = mujoco.mjtGeom.mjGEOM_PLANE
+    floor.size = [10.0, 10.0, 0.05]
+    floor.material = "arena_checker_mat"
+    floor.friction = [1.0, 0.005, 0.0001]
+    if lines:
+        for mx in range(-4, 5):
+            g = spec.worldbody.add_geom()
+            g.name = f"checker_grid_{mx}"
+            g.type = mujoco.mjtGeom.mjGEOM_BOX
+            g.pos = [float(mx), 0.0, 0.001]
+            g.size = [0.006, 4.0, 0.001]
+            g.rgba = [0.95, 0.96, 0.98, 0.25]
+            g.contype = 0
+            g.conaffinity = 0
 from scripts.video_studio_utils import (
     assert_clean_overlay_texts,
     encode_master_and_web_mp4,

@@ -6,10 +6,265 @@ or across network TCP endpoints for remote workstation control.
 
 from __future__ import annotations
 import json
+import math
 import socket
 import threading
 import time
 from typing import Any, Callable, Optional, Tuple
+
+POLLEN_IPC_API_VERSION: int = 73
+POLLEN_SOUND_TAGS: tuple[str, ...] = (
+    "alarm",
+    "greet",
+    "inquire",
+    "peck",
+    "chirp",
+    "coo",
+    "wheee",
+    "bwep",
+)
+POLLEN_SOUND_ALIASES: dict[str, str] = {
+    "quack": "chirp",
+    "honk": "alarm",
+    "hello": "greet",
+    "happy": "chirp",
+    "curious": "inquire",
+}
+
+
+def normalize_pollen_sound_tag(tag: str) -> str:
+    """Normalize friendly sound names onto official Pollen `SoundTag` enum variants."""
+    cleaned = str(tag).strip().lower()
+    mapped = POLLEN_SOUND_ALIASES.get(cleaned, cleaned)
+    if mapped not in POLLEN_SOUND_TAGS:
+        raise ValueError(
+            f"Unsupported Pollen SoundTag {tag!r}; expected one of {POLLEN_SOUND_TAGS} "
+            f"(aliases: {tuple(sorted(POLLEN_SOUND_ALIASES))})"
+        )
+    return mapped
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def parse_pollen_health(health: dict[str, Any] | None) -> dict[str, Any]:
+    """Parse real Pollen `HealthResult` (or legacy health dict) into normalized fields."""
+    h = health if isinstance(health, dict) else {}
+    healthy = h.get("healthy") if isinstance(h.get("healthy"), bool) else None
+    degraded = bool(h.get("degraded", False)) if isinstance(h.get("degraded"), bool) else False
+    reason = str(h["reason"]) if isinstance(h.get("reason"), str) else None
+
+    bat = h.get("battery")
+    battery_volts: Optional[float] = None
+    battery_percent: Optional[float] = None
+    battery_current_a: Optional[float] = None
+    if isinstance(bat, dict):
+        raw_v = bat.get("volts", bat.get("voltage"))
+        if _is_finite_number(raw_v):
+            battery_volts = float(raw_v)
+        if _is_finite_number(bat.get("percent")):
+            battery_percent = float(bat["percent"])
+        if _is_finite_number(bat.get("current")):
+            battery_current_a = float(bat["current"])
+    elif _is_finite_number(h.get("battery_volts")):
+        battery_volts = float(h["battery_volts"])
+
+    motors = h.get("motors")
+    motor_max_temp_c: Optional[float] = None
+    hottest_motor: Optional[str] = None
+    if isinstance(motors, dict):
+        if _is_finite_number(motors.get("max_c")):
+            motor_max_temp_c = float(motors["max_c"])
+        if isinstance(motors.get("hottest"), str):
+            hottest_motor = motors["hottest"]
+    else:
+        temps = h.get("servo_temps_c")
+        if isinstance(temps, (list, tuple)) and temps:
+            vals = [float(t) for t in temps if _is_finite_number(t)]
+            if vals:
+                motor_max_temp_c = max(vals)
+        elif _is_finite_number(h.get("servo_max_temp_c")):
+            motor_max_temp_c = float(h["servo_max_temp_c"])
+
+    bus = h.get("bus") if isinstance(h.get("bus"), dict) else {}
+    raw_ce = bus.get("consecutive_errors", 0)
+    bus_consecutive_errors = int(raw_ce) if isinstance(raw_ce, int) and not isinstance(raw_ce, bool) else 0
+    raw_missing = bus.get("missing")
+    bus_missing = (
+        [int(x) for x in raw_missing if isinstance(x, int) and not isinstance(x, bool)]
+        if isinstance(raw_missing, (list, tuple))
+        else []
+    )
+    return {
+        "healthy": healthy,
+        "degraded": degraded,
+        "reason": reason,
+        "battery_volts": battery_volts,
+        "battery_percent": battery_percent,
+        "battery_current_a": battery_current_a,
+        "motor_max_temp_c": motor_max_temp_c,
+        "hottest_motor": hottest_motor,
+        "bus_consecutive_errors": bus_consecutive_errors,
+        "bus_missing": bus_missing,
+    }
+
+
+def parse_pollen_robot_state(
+    state: dict[str, Any] | None,
+    health: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Parse real Pollen flat-array `RobotState` (with optional split `HealthResult`) & legacy dicts."""
+    st = state if isinstance(state, dict) else {}
+    h = parse_pollen_health(health)
+
+    # 1. Joint positions (real Pollen: flat list `joints`; legacy: dict `joints.position` / `joint_positions`)
+    raw_joints = st.get("joints")
+    joint_positions: Optional[list[float]] = None
+    joint_velocities: Optional[list[float]] = None
+    legacy_temps: list[float] = []
+    legacy_hw_errs: list[int] = []
+    if isinstance(raw_joints, list):
+        if all(_is_finite_number(v) for v in raw_joints):
+            joint_positions = [float(v) for v in raw_joints]
+    elif isinstance(raw_joints, dict):
+        pos_cand = raw_joints.get("absolute_position")
+        if pos_cand is None:
+            pos_cand = raw_joints.get("position")
+        if isinstance(pos_cand, list) and all(_is_finite_number(v) for v in pos_cand):
+            joint_positions = [float(v) for v in pos_cand]
+        vel_cand = raw_joints.get("velocity")
+        if isinstance(vel_cand, list) and all(_is_finite_number(v) for v in vel_cand):
+            joint_velocities = [float(v) for v in vel_cand]
+        t_cand = raw_joints.get("temperature_c")
+        if isinstance(t_cand, list):
+            legacy_temps = [float(v) for v in t_cand if _is_finite_number(v)]
+        e_cand = raw_joints.get("hardware_error")
+        if isinstance(e_cand, list):
+            legacy_hw_errs = [int(v) for v in e_cand if isinstance(v, (int, float)) and not isinstance(v, bool)]
+
+    if joint_positions is None:
+        for alt_key in ("joint_positions", "joint_pos"):
+            cand = st.get(alt_key)
+            if isinstance(cand, list) and all(_is_finite_number(v) for v in cand):
+                joint_positions = [float(v) for v in cand]
+                break
+
+    # 2. Joint velocities (real Pollen: flat list `velocities`; legacy: `joint_velocities` / `joint_vel`)
+    if joint_velocities is None:
+        for vkey in ("velocities", "joint_velocities", "joint_vel"):
+            cand = st.get(vkey)
+            if isinstance(cand, list) and cand and all(_is_finite_number(v) for v in cand):
+                joint_velocities = [float(v) for v in cand]
+                break
+
+    # 3. Currents (real Pollen: flat list `currents_ma`)
+    raw_cur = st.get("currents_ma")
+    currents_ma: Optional[list[float]] = None
+    if isinstance(raw_cur, list) and raw_cur and all(_is_finite_number(v) for v in raw_cur):
+        currents_ma = [float(v) for v in raw_cur]
+
+    # 4. Safety & IMU
+    safety = st.get("safety") if isinstance(st.get("safety"), dict) else {}
+    imu = st.get("imu") if isinstance(st.get("imu"), dict) else {}
+    fallen = bool(safety.get("fallen", False))
+    limp = bool(safety.get("limp", False))
+    picked_up = bool(safety.get("picked_up", False))
+
+    grav_raw = safety.get("gravity")
+    if grav_raw is None:
+        grav_raw = imu.get("gravity")
+    if grav_raw is None:
+        grav_raw = st.get("projected_gravity")
+    if isinstance(grav_raw, (list, tuple)) and len(grav_raw) >= 3 and all(_is_finite_number(x) for x in grav_raw[:3]):
+        gravity = [float(grav_raw[0]), float(grav_raw[1]), float(grav_raw[2])]
+        imu_valid = True
+    else:
+        gravity = [0.0, 0.0, -1.0]
+        imu_valid = False
+
+    gn = math.sqrt(gravity[0] ** 2 + gravity[1] ** 2 + gravity[2] ** 2)
+    if gn > 1e-6:
+        cos_t = max(-1.0, min(1.0, -gravity[2] / gn))
+        tilt_deg = math.degrees(math.acos(cos_t))
+    else:
+        tilt_deg = 90.0
+
+    gyro_raw = imu.get("gyro") if imu.get("gyro") is not None else safety.get("gyro")
+    if isinstance(gyro_raw, (list, tuple)) and len(gyro_raw) >= 3 and all(_is_finite_number(x) for x in gyro_raw[:3]):
+        gyro = [float(gyro_raw[0]), float(gyro_raw[1]), float(gyro_raw[2])]
+    else:
+        gyro = [0.0, 0.0, 0.0]
+
+    quat_raw = imu.get("quat")
+    quat: Optional[list[float]] = None
+    if isinstance(quat_raw, (list, tuple)) and len(quat_raw) >= 4 and all(_is_finite_number(x) for x in quat_raw[:4]):
+        quat = [float(x) for x in quat_raw[:4]]
+
+    # 5. Battery & thermal (prefer split HealthResult, fall back to legacy RobotState fields)
+    battery_volts = h["battery_volts"]
+    battery_percent = h["battery_percent"]
+    battery_current_a = h["battery_current_a"]
+    if battery_volts is None:
+        bat = st.get("battery")
+        if isinstance(bat, dict):
+            raw_v = bat.get("volts", bat.get("voltage"))
+            if _is_finite_number(raw_v):
+                battery_volts = float(raw_v)
+            if battery_percent is None and _is_finite_number(bat.get("percent")):
+                battery_percent = float(bat["percent"])
+            if battery_current_a is None and _is_finite_number(bat.get("current")):
+                battery_current_a = float(bat["current"])
+        elif _is_finite_number(st.get("battery_volts")):
+            battery_volts = float(st["battery_volts"])
+    if battery_current_a is None:
+        bat = st.get("battery")
+        if isinstance(bat, dict) and _is_finite_number(bat.get("current")):
+            battery_current_a = float(bat["current"])
+        elif _is_finite_number(st.get("battery_current_a")):
+            battery_current_a = float(st["battery_current_a"])
+        elif currents_ma:
+            battery_current_a = sum(abs(c) for c in currents_ma) / 1000.0
+
+    motor_max_temp_c = h["motor_max_temp_c"]
+    if motor_max_temp_c is None:
+        if legacy_temps:
+            motor_max_temp_c = max(legacy_temps)
+        else:
+            st_temps = st.get("servo_temps_c")
+            if isinstance(st_temps, (list, tuple)) and st_temps:
+                vals = [float(t) for t in st_temps if _is_finite_number(t)]
+                if vals:
+                    motor_max_temp_c = max(vals)
+            elif _is_finite_number(st.get("servo_max_temp_c")):
+                motor_max_temp_c = float(st["servo_max_temp_c"])
+
+    hw_errs = legacy_hw_errs
+    if not hw_errs:
+        st_errs = st.get("hardware_errors")
+        if isinstance(st_errs, list):
+            hw_errs = [int(e) for e in st_errs if isinstance(e, (int, float)) and not isinstance(e, bool)]
+    hw_error_count = sum(1 for e in hw_errs if int(e) != 0)
+
+    return {
+        "joint_positions": joint_positions,
+        "joint_velocities": joint_velocities,
+        "currents_ma": currents_ma,
+        "gravity": gravity,
+        "imu_valid": imu_valid,
+        "gyro": gyro,
+        "quat": quat,
+        "tilt_deg": float(tilt_deg),
+        "fallen": fallen,
+        "limp": limp,
+        "picked_up": picked_up,
+        "battery_volts": battery_volts,
+        "battery_percent": battery_percent,
+        "battery_current_a": battery_current_a,
+        "motor_max_temp_c": motor_max_temp_c,
+        "max_temp_c": float(motor_max_temp_c) if motor_max_temp_c is not None else 0.0,
+        "hw_error_count": int(hw_error_count),
+    }
 
 
 def parse_endpoint(endpoint: str) -> Tuple[str, Optional[Tuple[str, int]]]:
@@ -256,12 +511,22 @@ class PollenRobotdClient:
             return False
         result = resp.get("result")
         if isinstance(result, dict):
+            if "accepted" in result:
+                return bool(result["accepted"])
             return bool(result.get("subscribed", True))
         return bool(result) if result is not None else True
 
-    def hello(self, client_name: str = "duckbrain") -> Optional[dict[str, Any]]:
-        """Identifies this client to robotd (v0.24+) so move.source tracks ownership."""
-        return self.send_request("hello", {"client": client_name})
+    def hello(
+        self,
+        client_name: Optional[str] = "duckbrain",
+        *,
+        api_version: int = POLLEN_IPC_API_VERSION,
+    ) -> Optional[dict[str, Any]]:
+        """Identifies this client to robotd (HelloParams: api_version + optional client)."""
+        params: dict[str, Any] = {"api_version": int(api_version)}
+        if client_name is not None:
+            params["client"] = str(client_name)
+        return self.send_request("hello", params)
 
     def enable(self, on: bool = True) -> Optional[dict[str, Any]]:
         """Enables or disables motor policy execution (robot.enable)."""
@@ -275,9 +540,9 @@ class PollenRobotdClient:
         """Toggles onboard laser-dot chasing mode (robot.laserTrack)."""
         return self.send_request("robot.laserTrack", {"active": bool(active)})
 
-    def soccer(self, active: bool) -> Optional[dict[str, Any]]:
+    def soccer(self, active: bool, *, autonomous: bool = False) -> Optional[dict[str, Any]]:
         """Toggles autonomous ball-play/soccer mode (robot.soccer)."""
-        return self.send_request("robot.soccer", {"active": bool(active)})
+        return self.send_request("robot.soccer", {"active": bool(active), "autonomous": bool(autonomous)})
 
     def get_health(self) -> Optional[dict[str, Any]]:
         """Queries robotd health diagnostics (robot.health)."""
@@ -308,14 +573,25 @@ class PollenRobotdClient:
         """Continuous body velocity twist in m/s and rad/s."""
         return self.send_notification("robot.move", {"vx": vx, "vy": vy, "vyaw": vyaw})
 
-    def head(self, neck_pitch: float, head_pitch: float, head_yaw: float, head_roll: float) -> bool:
-        """Continuous head and neck angles in radians."""
-        return self.send_notification("robot.head", {
+    def head(
+        self,
+        neck_pitch: float,
+        head_pitch: float,
+        head_yaw: float,
+        head_roll: float,
+        *,
+        alpha: Optional[float] = None,
+    ) -> bool:
+        """Continuous head and neck angles in radians (optional v60 per-intent alpha)."""
+        params: dict[str, Any] = {
             "neck_pitch": neck_pitch,
             "head_pitch": head_pitch,
             "head_yaw": head_yaw,
             "head_roll": head_roll,
-        })
+        }
+        if alpha is not None:
+            params["alpha"] = float(alpha)
+        return self.send_notification("robot.head", params)
 
     def pose(self, z: float, roll: float, pitch: float, active: bool = True) -> bool:
         """Continuous standing posture trims (z in m, roll/pitch in radians)."""
@@ -326,9 +602,12 @@ class PollenRobotdClient:
             "active": active,
         })
 
-    def look(self, x: float, y: float, z: float) -> Optional[dict[str, Any]]:
-        """Discrete gaze point in trunk frame meters."""
-        return self.send_request("robot.look", {"point": [x, y, z]})
+    def look(self, x: float, y: float, z: float, *, neck_pitch: float = 0.0) -> Optional[dict[str, Any]]:
+        """Discrete gaze point in trunk frame meters (LookParams: x, y, z, neck_pitch)."""
+        return self.send_request(
+            "robot.look",
+            {"x": float(x), "y": float(y), "z": float(z), "neck_pitch": float(neck_pitch)},
+        )
 
     def do_skill(self, skill_name: str) -> Optional[dict[str, Any]]:
         """Triggers episodic skill (e.g. ground_pick, sit_toggle, kick_left)."""
@@ -338,9 +617,13 @@ class PollenRobotdClient:
         """Zeros velocities immediately."""
         return self.send_request("robot.stop")
 
-    def play_sound(self, sound_tag: str) -> Optional[dict[str, Any]]:
-        """Plays sound tag from soundbank (e.g. quack)."""
-        return self.send_request("robot.sound", {"sound": sound_tag})
+    def play_sound(self, sound_tag: str, *, hold: Optional[bool] = None) -> Optional[dict[str, Any]]:
+        """Plays SoundTag from official Pollen soundbank (maps 'quack' -> 'chirp')."""
+        tag = normalize_pollen_sound_tag(sound_tag)
+        params: dict[str, Any] = {"tag": tag}
+        if hold is not None:
+            params["hold"] = bool(hold)
+        return self.send_request("robot.sound", params)
 
     def mouth(self, open_ratio: float) -> bool:
         """Commands beak opening (0.0 closed to 1.0 open)."""
@@ -397,6 +680,7 @@ class PollenTofClient:
 
         self.last_tof_frame: dict[str, Any] = {}
         self.last_imu_frame: dict[str, Any] = {}
+        self.stream_meta: dict[str, Any] = {}
         self.tof_callback: Optional[Callable[[dict[str, Any]], None]] = None
         self.imu_callback: Optional[Callable[[dict[str, Any]], None]] = None
 
@@ -424,8 +708,8 @@ class PollenTofClient:
             self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
             self._reader_thread.start()
 
-            # Subscribe to tof stream
-            sub_payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tof.subscribe"}) + "\n"
+            # Subscribe to official Pollen `tof.stream` (method::TOF_STREAM)
+            sub_payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tof.stream", "params": {}}) + "\n"
             self.sock.sendall(sub_payload.encode("utf-8"))
             return True
         except (OSError, ValueError):
@@ -471,6 +755,10 @@ class PollenTofClient:
                     try:
                         msg = json.loads(line_str)
                     except json.JSONDecodeError:
+                        continue
+
+                    if msg.get("id") == 1 and isinstance(msg.get("result"), dict):
+                        self.stream_meta = dict(msg["result"])
                         continue
 
                     method = msg.get("method")

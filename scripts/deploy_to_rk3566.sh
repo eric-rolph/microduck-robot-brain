@@ -158,16 +158,32 @@ if [ -f "bin/bt_bridge_node" ]; then
 fi
 if [ -x "bin/robotd" ]; then
   ./bin/robotd --preflight --transport synthetic
+  if [ -f "tests/golden_vectors/microduck_golden_vectors.json" ]; then
+    ORT_SO="$(python3 -c 'import onnxruntime, pathlib; c=sorted(p for p in (pathlib.Path(onnxruntime.__file__).parent / "capi").glob("libonnxruntime.so*") if "_providers_" not in p.name); print(c[0] if c else "")' 2>/dev/null || true)"
+    if [ -n "${ORT_SO}" ]; then
+      ./bin/robotd --verify-golden tests/golden_vectors/microduck_golden_vectors.json --require-onnx --ort-lib "${ORT_SO}"
+    else
+      echo "[warn] onnxruntime shared library not found; skipping --verify-golden in bundle deploy." >&2
+    fi
+  fi
 fi
+echo "[rt-check] ulimit -l: $(ulimit -l || true) | serial: $(ls /dev/ttyAMA* /dev/ttyUSB* /dev/ttyACM* 2>/dev/null | tr '\n' ' ' || echo none)"
 EOF
   echo "RK3566 fast-path bundle deployment complete."
   exit 0
 fi
 
 BUNDLE_LOCAL="output/microduck_rk3566_bundle.tar.gz"
-INT8_DET="output/rk3566_export/head_camera_detector_sim2real_s_int8.onnx"
+V2_DET_DIR="models/rk3566_detector_v2"
+V2_INT8_DET="${V2_DET_DIR}/head_camera_detector_v2_320_int8.onnx"
+V2_RKNN_DET="${V2_DET_DIR}/head_camera_detector_v2_rk3566_int8.rknn"
+LEGACY_INT8_DET="output/rk3566_export/head_camera_detector_sim2real_s_int8.onnx"
 
-if [ ! -f "${INT8_DET}" ]; then
+if [ -f "${V2_INT8_DET}" ] || [ -f "${V2_RKNN_DET}" ]; then
+  echo "[0/5] Staging RK3566 v2 multi-class detector artifacts into output/rk3566_export/..."
+  mkdir -p output/rk3566_export
+  cp -f "${V2_DET_DIR}"/* output/rk3566_export/
+elif [ ! -f "${LEGACY_INT8_DET}" ]; then
   echo "[0/5] Exporting static QDQ INT8 detector + clean eyecam calibration pack for RK3566..."
   python3 scripts/export_rknn_detector.py --calib-frames 128
 fi

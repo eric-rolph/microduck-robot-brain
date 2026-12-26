@@ -476,7 +476,7 @@ def run_live_calibration(
         collapse an un-jigged biped!) and auto-detects whether joints.position is absolute vs relative.
       - ``bench_jig_zero``: robot is mechanically supported in a zero-pose bench jig; disables torque cleanly.
     """
-    from .pollen_bridge import PollenRobotdClient
+    from .pollen_bridge import PollenRobotdClient, parse_pollen_robot_state
     from .sim.plant import DEFAULT_Q_MOUTH_V1
 
     if pose_mode not in ("stand_nominal", "bench_jig_zero"):
@@ -500,6 +500,10 @@ def run_live_calibration(
                 time.sleep(0.15)
             except Exception:
                 pass
+        client.hello("duckbrain")
+        h_resp = client.get_health()
+        health = h_resp.get("result") if isinstance(h_resp, dict) and isinstance(h_resp.get("result"), dict) else {}
+
         # Real Pollen robotd only streams `robot.state` after explicit `robot.subscribe`!
         client.subscribe_state(lambda _s: None, hz=50)
         wait_deadline = time.monotonic() + 2.5
@@ -508,27 +512,26 @@ def run_live_calibration(
         if not client.last_state:
             raise TimeoutError(f"No robot.state telemetry received from Pollen robotd at {endpoint}")
 
-        for _ in range(max(10, num_samples)):
-            state = client.last_state or {}
-            safety = state.get("safety", {}) if isinstance(state.get("safety"), dict) else {}
-            imu = state.get("imu", {}) if isinstance(state.get("imu"), dict) else {}
-            grav = safety.get("gravity") or imu.get("gravity") or [0.0, 0.0, -1.0]
-            gyro = imu.get("gyro") or safety.get("gyro")
-            joints = state.get("joints", {}) if isinstance(state.get("joints"), dict) else {}
-            qpos = joints.get("position") or state.get("joint_positions") or [0.0] * 15
-            qvel = joints.get("velocity") or state.get("joint_velocities")
-            batt = state.get("battery", {}) if isinstance(state.get("battery"), dict) else {}
+        for idx_s in range(max(10, num_samples)):
+            if idx_s > 0 and idx_s % 15 == 0:
+                hr = client.get_health()
+                if isinstance(hr, dict) and isinstance(hr.get("result"), dict):
+                    health = hr["result"]
+            parsed = parse_pollen_robot_state(client.last_state or {}, health)
+            grav = parsed["gravity"]
+            gyro = parsed["gyro"]
+            qpos = parsed["joint_positions"] if parsed["joint_positions"] is not None else [0.0] * 15
+            qvel = parsed["joint_velocities"]
 
             grav_list.append(np.asarray(grav, dtype=np.float64)[:3])
-            if gyro is not None and len(gyro) >= 3:
-                gyro_list.append(np.asarray(gyro, dtype=np.float64)[:3])
+            gyro_list.append(np.asarray(gyro, dtype=np.float64)[:3])
             qpos_list.append(np.asarray(qpos, dtype=np.float64)[:15])
             if qvel is not None and len(qvel) >= 15:
                 qvel_list.append(np.asarray(qvel, dtype=np.float64)[:15])
-            bv = batt.get("volts", batt.get("voltage", state.get("battery_volts")))
+            bv = parsed["battery_volts"]
             if bv is not None:
                 volt_list.append(float(bv))
-                curr_list.append(float(batt.get("current", 0.6)))
+                curr_list.append(float(parsed["battery_current_a"] if parsed["battery_current_a"] is not None else 0.6))
             time.sleep(0.02)
     finally:
         client.close()

@@ -75,7 +75,7 @@ def test_mock_pollen_day1_preflight_and_live_calibration(tmp_path: Path) -> None
 
         # 2. Full 5-gate physical pre-flight check (including ToF 8x8 & non-locomotive actuation!)
         assert run_checks(r_ep, t_ep, dry_run=False, run_actuation=True) is True
-        assert "quack" in srv.played_sounds
+        assert "chirp" in srv.played_sounds
         assert "robot.subscribe" in srv.received_methods
 
         # 3. Place robot in level bench calibration hold (`robot.enable(False)`) so IMU mounting

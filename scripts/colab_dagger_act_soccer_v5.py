@@ -191,6 +191,7 @@ def train_hierarchical_soccer_v5(
     device: str = "cpu",
     upload_hf: bool = False,
     init_from_hf: str = "",
+    hf_subdir: str = "dagger_act_soccer_v5",
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     from microduck_brain.live_sandbox import LiveMicroduckSandbox
@@ -529,10 +530,11 @@ def train_hierarchical_soccer_v5(
             from huggingface_hub import HfApi
 
             api = HfApi(token=hf_tok)
+            sub = hf_subdir.strip("/") or "dagger_act_soccer_v5"
             for local_f, repo_f in (
-                (onnx_path, "dagger_act_soccer_v5/headcam_act_soccer_policy_v5.onnx"),
-                (summary_path, "dagger_act_soccer_v5/dagger_act_soccer_v5_summary.json"),
-                (out_dir / "headcam_act_soccer_policy_v5_best.pt", "dagger_act_soccer_v5/headcam_act_soccer_policy_v5_best.pt"),
+                (onnx_path, f"{sub}/headcam_act_soccer_policy_v5.onnx"),
+                (summary_path, f"{sub}/dagger_act_soccer_v5_summary.json"),
+                (out_dir / "headcam_act_soccer_policy_v5_best.pt", f"{sub}/headcam_act_soccer_policy_v5_best.pt"),
             ):
                 if local_f.is_file():
                     api.upload_file(
@@ -542,7 +544,7 @@ def train_hierarchical_soccer_v5(
                         repo_type="model",
                         commit_message=f"Upload Hierarchical Visual-DR Soccer v5 {local_f.name}",
                     )
-            print("[Soccer-v5] Uploaded artifacts to eric-rolph/microduck-v4-checkpoints/dagger_act_soccer_v5/", flush=True)
+            print(f"[Soccer-v5] Uploaded artifacts to eric-rolph/microduck-v4-checkpoints/{sub}/", flush=True)
     return summary
 
 
@@ -559,6 +561,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--upload-hf", action="store_true")
     parser.add_argument("--init-from-hf", type=str, default="", help="Optional HF path inside eric-rolph/microduck-v4-checkpoints to warm-start from")
+    parser.add_argument("--hf-subdir", type=str, default="dagger_act_soccer_v5", help="HF subdirectory inside eric-rolph/microduck-v4-checkpoints")
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args(argv)
 
@@ -590,6 +593,7 @@ def main(argv: list[str] | None = None) -> int:
         device=args.device,
         upload_hf=args.upload_hf,
         init_from_hf=args.init_from_hf,
+        hf_subdir=args.hf_subdir,
     )
     print(json.dumps({
         "nominal_goal": res["nominal_wide_spawn_eval"]["goal_line_rate"],

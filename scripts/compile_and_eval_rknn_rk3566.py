@@ -168,17 +168,25 @@ def main() -> int:
         os.chdir(out_dir)
         rknn = RKNN(verbose=False)
         try:
-            rknn.config(
-                mean_values=[[0, 0, 0]],
-                std_values=[[255, 255, 255]],
-                target_platform="rk3566",
-                quantized_dtype="asymmetric_quantized-8",
-                quantized_algorithm="normal",
-                optimization_level=3,
-            )
-            assert rknn.load_onnx(model=str(fp32_onnx), input_size_list=[[1, 3, args.imgsz, args.imgsz]]) == 0
-            assert rknn.build(do_quantization=True, dataset=str(ds_txt)) == 0
-            assert rknn.init_runtime() == 0
+            sim_source = "serialized_rknn"
+            try:
+                assert rknn.load_rknn(str(rknn_path)) == 0
+                assert rknn.init_runtime() == 0
+            except Exception:
+                sim_source = "rebuilt_in_memory_graph"
+                rknn.release()
+                rknn = RKNN(verbose=False)
+                rknn.config(
+                    mean_values=[[0, 0, 0]],
+                    std_values=[[255, 255, 255]],
+                    target_platform="rk3566",
+                    quantized_dtype="asymmetric_quantized-8",
+                    quantized_algorithm="normal",
+                    optimization_level=3,
+                )
+                assert rknn.load_onnx(model=str(fp32_onnx), input_size_list=[[1, 3, args.imgsz, args.imgsz]]) == 0
+                assert rknn.build(do_quantization=True, dataset=str(ds_txt)) == 0
+                assert rknn.init_runtime() == 0
 
             all_recs = json.loads(val_manifest.read_text(encoding="utf-8"))
             # Stratified selection across all 6 classes (round-robin by rare class presence, then uniform fill)
@@ -291,11 +299,15 @@ def main() -> int:
 
             sim_val = {
                 "eval_frames": len(recs),
+                "eval_source": sim_source,
+                "classes_covered": len(per_ap50),
+                "total_classes": nc,
+                "n_empty_frames": int(n_empty),
                 "mAP50": round(float(np.mean(list(per_ap50.values()))) if per_ap50 else 0.0, 4),
                 "mAP50_95": round(float(np.mean(list(per_ap5095.values()))) if per_ap5095 else 0.0, 4),
                 "per_class_ap50": per_ap50,
                 "per_class_ap50_95": per_ap5095,
-                "empty_frame_fp_rate": round(fp_empty / max(1, n_empty), 4),
+                "empty_frame_fp_rate": round(fp_empty / n_empty, 4) if n_empty > 0 else None,
                 "mean_sim_ms": round(float(np.mean(lat_ms)), 2),
             }
             rknn_eval = {

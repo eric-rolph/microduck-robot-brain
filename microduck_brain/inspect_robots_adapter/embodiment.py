@@ -34,7 +34,7 @@ from inspect_robots.spaces import (
 from inspect_robots.task import Task
 from inspect_robots.types import Action, ActionChunk, Observation, StepResult
 
-from microduck_brain.pollen_bridge import PollenRobotdClient
+from microduck_brain.pollen_bridge import PollenRobotdClient, parse_pollen_robot_state
 
 _ROOT = Path(__file__).resolve().parents[2]
 _ARENA_ROOT = _ROOT / "external" / "pollen" / "microduck-arena"
@@ -501,10 +501,19 @@ class MicroduckRobotdEmbodiment(EmbodimentBase):
         )
 
     def _observe(self, instruction: str | None) -> Observation:
-        st = self._client.last_state
-        qpos = np.asarray(st.get("joint_pos", np.zeros(14)), dtype=np.float64)[:14]
-        qvel = np.asarray(st.get("joint_vel", np.zeros(14)), dtype=np.float64)[:14]
-        grav = np.asarray(st.get("projected_gravity", [0.0, 0.0, -1.0]), dtype=np.float64)[:3]
+        st = self._client.last_state or {}
+        parsed = parse_pollen_robot_state(st)
+        raw_q = parsed["joint_positions"]
+        raw_dq = parsed["joint_velocities"]
+        if raw_q is not None and len(raw_q) >= 14:
+            qpos = np.asarray(raw_q[:14], dtype=np.float64)
+        else:
+            qpos = np.asarray(st.get("joint_pos", np.zeros(14)), dtype=np.float64)[:14]
+        if raw_dq is not None and len(raw_dq) >= 14:
+            qvel = np.asarray(raw_dq[:14], dtype=np.float64)
+        else:
+            qvel = np.asarray(st.get("joint_vel", np.zeros(14)), dtype=np.float64)[:14]
+        grav = np.asarray(parsed["gravity"], dtype=np.float64)[:3]
         return Observation(
             images={},
             state={

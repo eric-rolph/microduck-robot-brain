@@ -188,7 +188,7 @@ def test_physical_controller_intent_dispatch_and_behavior_trees():
     ctrl.world_state.obstacle_close = True
     ctrl.tick_behavior_tree()
     ctrl.client.do_skill.assert_called_once_with("ground_pick")
-    ctrl.client.play_sound.assert_called_once_with("quack")
+    ctrl.client.play_sound.assert_called_once_with("chirp")
     assert ctrl.active_intent == "WAIT"
 
     # 5. 'wait' resets intent cleanly and ambient scan clamps to 0 when unstable
@@ -270,7 +270,7 @@ def test_physical_controller_visual_servoing_and_search_timeout():
     ctrl.update_vision_observation(target_locked=True, bearing_rad=0.02, range_m=0.19, track_id=1)
     ctrl.tick_behavior_tree()
     ctrl.client.do_skill.assert_called_once_with("ground_pick")
-    ctrl.client.play_sound.assert_called_once_with("quack")
+    ctrl.client.play_sound.assert_called_once_with("chirp")
     assert ctrl.active_intent == "WAIT"
 
     # Search timeout triggers FailureExpressionBranch (HEAD_TILT) when stable

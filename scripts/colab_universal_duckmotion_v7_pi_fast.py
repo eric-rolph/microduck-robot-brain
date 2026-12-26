@@ -260,9 +260,15 @@ def run_colab_training(
     bc_init_from_prefix: str = "",
     stateless_ablation: bool = False,
     true_stateless_126: bool = False,
+    use_spacetime_bspline: bool = False,
+    spacetime_workers: int = 0,
+    bank_cache_prefix: str = "bank_5k",
+    skip_stress_eval: bool = False,
     seed: int = 77,
 ) -> None:
     """Full Google Colab T4/L4/A100 GPU pipeline (invoked inside Colab runtime)."""
+    import shutil
+
     if true_stateless_126:
         os.environ["V7_TRUE_STATELESS_126"] = "1"
         os.environ["V7_STATELESS_ABLATION"] = "0"
@@ -274,6 +280,8 @@ def run_colab_training(
         os.environ["V7_TRUE_STATELESS_126"] = "0"
     eff_obs_dim = OBS_DIM_V7_STATELESS if true_stateless_126 else OBS_DIM_V7
     eff_hist_len = 1 if true_stateless_126 else HISTORY_LEN_V7
+    bank_cache_prefix = bank_cache_prefix.strip("/")
+    eff_workers = int(spacetime_workers) if int(spacetime_workers) > 0 else max(1, min(os.cpu_count() or 4, 12))
     from dataclasses import asdict
     import torch
     import torch.nn as nn
@@ -295,7 +303,8 @@ def run_colab_training(
     print(
         f"[v7] GPU={gpu_name} ({vram_gb:.1f} GB) -> num_envs={num_envs}, "
         f"max_iters={max_iterations}, stage_iters={stage_iters}, prefix={ckpt_prefix}, "
-        f"obs_dim={eff_obs_dim}, hist={eff_hist_len}, seed={seed}",
+        f"obs_dim={eff_obs_dim}, hist={eff_hist_len}, spacetime={use_spacetime_bspline}, "
+        f"st_workers={eff_workers}, seed={seed}",
         flush=True,
     )
     train_raw = Path(
@@ -307,10 +316,71 @@ def run_colab_training(
 
     from duckmotion_factory.bank_physics_filter import filter_motion_bank
 
-    train_v7 = work_dir / "universal_mocap_5k_train_v7_filtered.npz"
-    ho_v7 = work_dir / "universal_mocap_5k_held_out_v7_filtered.npz"
-    filter_motion_bank(train_raw, train_v7, report_json=work_dir / "train_filter_report.json")
-    filter_motion_bank(ho_raw, ho_v7, report_json=work_dir / "held_out_filter_report.json")
+    if use_spacetime_bspline:
+        train_fname = "universal_mocap_5k_train_v7_spacetime.npz"
+        ho_fname = "universal_mocap_5k_held_out_v7_spacetime.npz"
+        train_v7 = work_dir / train_fname
+        ho_v7 = work_dir / ho_fname
+        for split_name, raw_path, dst_path, fname, rep_name in (
+            ("train", train_raw, train_v7, train_fname, "train_spacetime_filter_report.json"),
+            ("held_out", ho_raw, ho_v7, ho_fname, "held_out_spacetime_filter_report.json"),
+        ):
+            repo_rel = f"{bank_cache_prefix}/{fname}"
+            cache_hit = False
+            try:
+                cached_p = Path(
+                    hf_hub_download("eric-rolph/microduck-v4-checkpoints", repo_rel, token=hf_tok)
+                )
+                shutil.copy2(cached_p, dst_path)
+                cache_hit = True
+                print(
+                    f"[v7 bank] HF cache HIT for {repo_rel} ({dst_path.stat().st_size / (1024**2):.1f} MiB)",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(
+                    f"[v7 bank] HF cache miss for {repo_rel} ({type(exc).__name__}); "
+                    f"building {split_name} with spacetime B-spline (workers={eff_workers})...",
+                    flush=True,
+                )
+            if not cache_hit:
+                rep_path = work_dir / rep_name
+                summary = filter_motion_bank(
+                    raw_path,
+                    dst_path,
+                    report_json=rep_path,
+                    use_spacetime_bspline=True,
+                    num_workers=eff_workers,
+                    progress_every=200,
+                )
+                print(
+                    f"[v7 bank] Built {split_name} spacetime bank: "
+                    f"{summary['input_clips']} -> {summary['retained_clips']} clips "
+                    f"(loco={summary['locomotion_clips']}, expr={summary['expressive_clips']})",
+                    flush=True,
+                )
+                if api is not None:
+                    api.upload_file(
+                        path_or_fileobj=str(dst_path),
+                        path_in_repo=repo_rel,
+                        repo_id="eric-rolph/microduck-v4-checkpoints",
+                        repo_type="model",
+                        commit_message=f"Cache {split_name} spacetime cubic B-spline 5k bank",
+                    )
+                    if rep_path.is_file():
+                        api.upload_file(
+                            path_or_fileobj=str(rep_path),
+                            path_in_repo=f"{bank_cache_prefix}/{rep_name}",
+                            repo_id="eric-rolph/microduck-v4-checkpoints",
+                            repo_type="model",
+                            commit_message=f"Cache {split_name} spacetime B-spline filter report",
+                        )
+                    print(f"[v7 bank] Uploaded cached bank -> {repo_rel}", flush=True)
+    else:
+        train_v7 = work_dir / "universal_mocap_5k_train_v7_filtered.npz"
+        ho_v7 = work_dir / "universal_mocap_5k_held_out_v7_filtered.npz"
+        filter_motion_bank(train_raw, train_v7, report_json=work_dir / "train_filter_report.json")
+        filter_motion_bank(ho_raw, ho_v7, report_json=work_dir / "held_out_filter_report.json")
 
     from mjlab.envs import ManagerBasedRlEnv
     from mjlab.rl import RslRlVecEnvWrapper
@@ -415,7 +485,7 @@ def run_colab_training(
                     _t = getattr(_holder, _attr, None)
                     if isinstance(_t, torch.Tensor):
                         with torch.no_grad():
-                            _t.clamp_(min=0.18, max=0.22)
+                            _t.clamp_(min=0.20, max=0.24)
                         _clamped_std.append(f"{_attr}->{float(_t.mean().item()):.3f}")
             print(f"[v7] Warm-started weights from HF {init_pfx}/model_latest.pt -> fresh polish schedule (done_iters=0, clamped={_clamped_std})", flush=True)
             # CRITICAL PPO WARM-START GUARD: Warm up the critic for 15 iterations + Adam-safe unfreeze at lr=8.0e-5!
@@ -451,9 +521,9 @@ def run_colab_training(
                 if hasattr(_alg, "learning_rate"):
                     _alg.learning_rate = 8.0e-5
                 if hasattr(_alg, "desired_kl"):
-                    _alg.desired_kl = 0.008
+                    _alg.desired_kl = 0.010
                 done_iters = 15
-                print("[v7 warm-start] Critic warmup complete! Adam-safe unfreeze at lr=8.0e-5 (adaptive KL=0.008).", flush=True)
+                print("[v7 warm-start] Critic warmup complete! Adam-safe unfreeze at lr=8.0e-5 (adaptive KL=0.010).", flush=True)
 
         if (not resumed_own) and (not init_from_prefix.strip()) and bc_init_from_prefix.strip():
             bc_pfx = bc_init_from_prefix.strip("/")
@@ -540,17 +610,12 @@ def run_colab_training(
                     with torch.no_grad():
                         a_old = old_mlp((obs_bc - old_mean) / old_std)
                         a_old_c = torch.clamp(a_old, q_lo_rel, q_hi_rel)
-                        q_rel15 = obs_bc[:, last_tick + 6 : last_tick + 21]
                         prev_a = obs_bc[:, last_tick + 36 : last_tick + 51]
-                        dq14 = obs_bc[:, cmd_start : cmd_start + 14]
-                        dmouth = obs_bc[:, cmd_start + 56 : cmd_start + 57]
-                        dq15 = torch.cat([dq14[:, :9], dmouth, dq14[:, 9:14]], dim=-1)
-                        q_ref_rel15 = q_rel15 + dq15
-                        # Exact causal LPF + tanh slew bijection so u_tgt maps directly to a_smooth with 0 distortion!
+                        # Exact causal LPF + tanh slew bijection so direct target u_tgt maps directly to a_smooth with 0 distortion!
                         a_lpf_old = (1.0 - float(LPF_ALPHA_V7)) * prev_a + float(LPF_ALPHA_V7) * a_old_c
                         step_d = float(SLEW_TANH_MAX_V7) * torch.tanh((a_lpf_old - prev_a) / float(SLEW_TANH_MAX_V7))
                         a_smooth = torch.clamp(prev_a + step_d, q_lo_rel, q_hi_rel)
-                        u_tgt = torch.clamp((a_old_c - q_ref_rel15) / float(RESIDUAL_SCALE_V7), -2.5, 2.5)
+                        u_tgt = a_old_c.clone()
                     r_obs[r_ptr].copy_(obs_bc)
                     r_utgt[r_ptr].copy_(u_tgt)
                     r_asmooth[r_ptr].copy_(a_smooth)
@@ -632,6 +697,9 @@ def run_colab_training(
                 done_iters = 25
                 print("[v7 bc-init] Ready! Starting Adam-safe on-policy smooth PPO at lr=6.0e-5 (adaptive KL=0.008).", flush=True)
 
+    next_milestone = 400
+    while next_milestone <= done_iters:
+        next_milestone += 400
     while done_iters < max_iterations:
         chunk = min(max(1, int(stage_iters)), max_iterations - done_iters)
         runner.learn(num_learning_iterations=chunk, init_at_random_ep_len=True)
@@ -646,7 +714,7 @@ def run_colab_training(
                 repo_type="model",
                 commit_message=f"Universal DuckMotion {ckpt_prefix} checkpoint iter {done_iters}",
             )
-            if done_iters in (500, 1000):
+            if done_iters >= next_milestone or done_iters >= max_iterations:
                 api.upload_file(
                     path_or_fileobj=str(ckpt_path),
                     path_in_repo=f"{ckpt_prefix}/model_{done_iters}.pt",
@@ -654,6 +722,8 @@ def run_colab_training(
                     repo_type="model",
                     commit_message=f"Universal DuckMotion {ckpt_prefix} milestone checkpoint iter {done_iters}",
                 )
+                while next_milestone <= done_iters:
+                    next_milestone += 400
 
     # On-policy DAgger distillation into compact 330-D -> 15-D v7_pi_fast student
     alg = getattr(runner, "alg", None)
@@ -806,7 +876,13 @@ def run_colab_training(
         onnx_out,
         obs_dim=eff_obs_dim,
         history_len=eff_hist_len,
-        extra_meta={"trained_iterations": str(done_iters), "ckpt_prefix": ckpt_prefix, "role": "pi_fast_student", "dagger_mse": f"{last_mse:.6f}"},
+        extra_meta={
+            "trained_iterations": str(done_iters),
+            "ckpt_prefix": ckpt_prefix,
+            "role": "pi_fast_student",
+            "dagger_mse": f"{last_mse:.6f}",
+            "spacetime_bspline": "1" if use_spacetime_bspline else "0",
+        },
     )
     print(f"[v7] Exported student {onnx_out} ({n_bytes / 1024.0:.1f} KiB, dagger_mse={last_mse:.6f})", flush=True)
 
@@ -817,16 +893,23 @@ def run_colab_training(
             teacher_onnx_out,
             obs_dim=eff_obs_dim,
             history_len=eff_hist_len,
-            extra_meta={"trained_iterations": str(done_iters), "role": "teacher", "ckpt_prefix": ckpt_prefix},
+            extra_meta={
+                "trained_iterations": str(done_iters),
+                "role": "teacher",
+                "ckpt_prefix": ckpt_prefix,
+                "spacetime_bspline": "1" if use_spacetime_bspline else "0",
+            },
         )
         print(f"[v7] Exported teacher {teacher_onnx_out} ({t_bytes / 1024.0:.1f} KiB)", flush=True)
 
-    # Mandatory honest multi-seed split evaluation post-export (Locomotion vs Expressive)
-    from microduck_brain.benchmark.motion_audit import run_honest_motion_audit
+    # Mandatory honest multi-seed split evaluation on FROZEN canonical held-out bank first
+    from microduck_brain.benchmark.motion_audit import _stratified_select_indices, run_honest_motion_audit
 
+    frozen_ho_bank = ROOT / "models" / "universal_duckmotion" / "v7_pi_fast" / "universal_mocap_5k_held_out_v7_filtered.npz"
+    primary_eval_bank = frozen_ho_bank if frozen_ho_bank.is_file() else ho_v7
     audit = run_honest_motion_audit(
         onnx_path=onnx_out,
-        bank_path=ho_v7,
+        bank_path=primary_eval_bank,
         seeds=[101, 202, 303],
         max_clips=24,
         proof_takes_dir=work_dir / "proof_takes",
@@ -834,15 +917,19 @@ def run_colab_training(
     audit_path = work_dir / "v7_honest_motion_audit.json"
     audit_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
     print(
-        f"[v7 student honest audit] loco_net_disp={audit['locomotion'].get('mean_net_disp_ratio')} "
+        f"[v7 student honest audit | {primary_eval_bank.name}] "
+        f"loco_surv={audit['locomotion'].get('survival_rate')} "
+        f"loco_net_disp={audit['locomotion'].get('mean_net_disp_ratio')} "
         f"loco_lift={audit['locomotion'].get('mean_foot_lift_ratio')} "
         f"loco_swF1={audit['locomotion'].get('mean_swing_phase_f1')} "
         f"surv={audit['overall'].get('survival_rate')} "
         f"rmse={audit['overall'].get('mean_joint_rmse_deg')} "
+        f"rip={audit.get('running_in_place_detected')} "
         f"gate_passed={audit.get('honest_gate_passed')}",
         flush=True,
     )
 
+    # Persist ONNX weights + primary audit on HF BEFORE running secondary evals/stress suite!
     if api is not None:
         api.upload_file(
             path_or_fileobj=str(onnx_out),
@@ -867,6 +954,94 @@ def run_colab_training(
             commit_message=f"Upload honest multi-seed audit for Universal DuckMotion {ckpt_prefix}",
         )
 
+    # Secondary honest audit on the spacetime held-out bank
+    if use_spacetime_bspline and ho_v7.is_file() and ho_v7.resolve() != primary_eval_bank.resolve():
+        try:
+            audit_st = run_honest_motion_audit(
+                onnx_path=onnx_out,
+                bank_path=ho_v7,
+                seeds=[101, 202, 303],
+                max_clips=24,
+            )
+            audit_st_path = work_dir / "v7_honest_motion_audit_spacetime.json"
+            audit_st_path.write_text(json.dumps(audit_st, indent=2) + "\n", encoding="utf-8")
+            print(
+                f"[v7 student spacetime audit | {ho_v7.name}] "
+                f"loco_surv={audit_st['locomotion'].get('survival_rate')} "
+                f"loco_net_disp={audit_st['locomotion'].get('mean_net_disp_ratio')} "
+                f"loco_lift={audit_st['locomotion'].get('mean_foot_lift_ratio')} "
+                f"loco_swF1={audit_st['locomotion'].get('mean_swing_phase_f1')} "
+                f"surv={audit_st['overall'].get('survival_rate')} "
+                f"rmse={audit_st['overall'].get('mean_joint_rmse_deg')} "
+                f"rip={audit_st.get('running_in_place_detected')} "
+                f"gate_passed={audit_st.get('honest_gate_passed')}",
+                flush=True,
+            )
+            if api is not None:
+                api.upload_file(
+                    path_or_fileobj=str(audit_st_path),
+                    path_in_repo=f"{ckpt_prefix}/v7_honest_motion_audit_spacetime.json",
+                    repo_id="eric-rolph/microduck-v4-checkpoints",
+                    repo_type="model",
+                    commit_message=f"Upload spacetime held-out audit for Universal DuckMotion {ckpt_prefix}",
+                )
+        except Exception as exc:
+            print(f"[v7] Warning: spacetime held-out audit skipped due to error: {exc}", flush=True)
+
+    # 6-mode hardware-slew stress suite (--max-slew 0.24) on frozen canonical held-out bank
+    if not skip_stress_eval:
+        try:
+            from microduck_brain.universal_duckmotion_player import MotionBankIndex
+            from scripts.compare_v7_candidates import STRESS_MODES_6
+            from scripts.run_v7_panel_benchmark import _evaluate_policy_suite
+
+            filt_bank = MotionBankIndex(primary_eval_bank)
+            raw_npz = np.load(primary_eval_bank, allow_pickle=False)
+            cls_map = (
+                {str(cid): str(mc) for cid, mc in zip(raw_npz["clip_ids"].tolist(), raw_npz["motion_classes"].tolist())}
+                if "motion_classes" in raw_npz
+                else {}
+            )
+            strat_ids = [
+                filt_bank.clip_ids[i]
+                for i in _stratified_select_indices(filt_bank, max_clips=24, max_frames=200)
+            ]
+            stress_results: dict[str, Any] = {}
+            for key, slew in STRESS_MODES_6:
+                dr_mode = "nominal" if key in ("nominal_unclamped", "nominal_slew_024") else key
+                res = _evaluate_policy_suite(
+                    onnx_out,
+                    primary_eval_bank,
+                    clip_ids=strat_ids,
+                    seeds=[101, 202, 303],
+                    dr_mode=dr_mode,
+                    max_action_slew=slew,
+                    canonical_cls_map=cls_map,
+                )
+                stress_results[key] = res
+                ov = res["overall"]
+                lo = res["locomotion"]
+                ex = res["expressive"]
+                sndr = (lo.get("signed_net_disp_ratio_clustered") or {}).get("mean", 0.0)
+                print(
+                    f"[v7 stress][{key:20s}] ov_surv={ov['survival_rate']:.3f} "
+                    f"loco_surv={lo['survival_rate']:.3f} sndr={sndr:.3f} "
+                    f"loco_rmse={lo['mean_all_rmse_deg']:.2f}deg expr_rmse={ex['mean_all_rmse_deg']:.2f}deg",
+                    flush=True,
+                )
+            stress_path = work_dir / "v7_stress_suite_slew024.json"
+            stress_path.write_text(json.dumps(stress_results, indent=2) + "\n", encoding="utf-8")
+            if api is not None:
+                api.upload_file(
+                    path_or_fileobj=str(stress_path),
+                    path_in_repo=f"{ckpt_prefix}/v7_stress_suite_slew024.json",
+                    repo_id="eric-rolph/microduck-v4-checkpoints",
+                    repo_type="model",
+                    commit_message=f"Upload 6-mode slew-0.24 stress suite for Universal DuckMotion {ckpt_prefix}",
+                )
+        except Exception as exc:
+            print(f"[v7] Warning: 6-mode stress suite skipped due to error: {exc}", flush=True)
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Universal DuckMotion v7 Colab GPU trainer & smoke verifier")
@@ -879,6 +1054,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bc-init-from-prefix", type=str, default="", help="Optional legacy q_rel HF checkpoint prefix for 160-step GPU BC bootstrap into smooth u-space")
     parser.add_argument("--stateless-ablation", action="store_true", help="Train controlled History-1 stateless ablation under identical v7 task/bank/DR")
     parser.add_argument("--true-stateless-126", action="store_true", help="Train true 126-D from-scratch H-1 stateless ablation (zero 5x padding)")
+    parser.add_argument("--spacetime-bspline", action="store_true", help="Build/use Gleicher spacetime cubic B-spline 5k banks (HF-cached)")
+    parser.add_argument("--spacetime-workers", type=int, default=0, help="Spawn-safe worker count for spacetime bank build (0 = auto)")
+    parser.add_argument("--bank-cache-prefix", type=str, default="bank_5k", help="HF prefix for cached spacetime 5k motion banks")
+    parser.add_argument("--skip-stress-eval", action="store_true", help="Skip 6-mode slew-0.24 stress suite after export")
     parser.add_argument("--seed", type=int, default=77, help="Random training seed")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "output" / "v7_smoke", help="Smoke test output dir")
     args = parser.parse_args(argv)
@@ -895,6 +1074,10 @@ def main(argv: list[str] | None = None) -> int:
         bc_init_from_prefix=args.bc_init_from_prefix,
         stateless_ablation=args.stateless_ablation,
         true_stateless_126=args.true_stateless_126,
+        use_spacetime_bspline=args.spacetime_bspline,
+        spacetime_workers=args.spacetime_workers,
+        bank_cache_prefix=args.bank_cache_prefix,
+        skip_stress_eval=args.skip_stress_eval,
         seed=args.seed,
     )
     return 0

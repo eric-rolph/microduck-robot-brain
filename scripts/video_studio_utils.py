@@ -603,3 +603,67 @@ def encode_master_and_web_mp4(
         "size_web_mib": round(out_web_720p.stat().st_size / (1024 * 1024), 2),
         "audio_duration_s": round(len(mix_float_48k) / float(SAMPLE_RATE), 2),
     }
+
+
+def _add_checker_floor(
+    spec: Any,
+    rgb1: tuple[float, float, float] | list[float] = (0.24, 0.28, 0.34),
+    rgb2: tuple[float, float, float] | list[float] = (0.30, 0.34, 0.42),
+    lines: bool = False,
+) -> None:
+    """Attach a checker-textured collision floor plane to a MuJoCo MjSpec."""
+    import mujoco
+
+    tex = spec.add_texture()
+    tex.name = "arena_checker_tex"
+    tex.type = mujoco.mjtTexture.mjTEXTURE_2D
+    tex.builtin = mujoco.mjtBuiltin.mjBUILTIN_CHECKER
+    tex.rgb1 = [float(rgb1[0]), float(rgb1[1]), float(rgb1[2])]
+    tex.rgb2 = [float(rgb2[0]), float(rgb2[1]), float(rgb2[2])]
+    tex.width = 512
+    tex.height = 512
+    mat = spec.add_material()
+    mat.name = "arena_checker_mat"
+    mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "arena_checker_tex"
+    mat.texrepeat = [6.0, 6.0]
+    mat.texuniform = True
+    floor = spec.worldbody.add_geom()
+    floor.name = "arena_checker_floor"
+    floor.type = mujoco.mjtGeom.mjGEOM_PLANE
+    floor.size = [10.0, 10.0, 0.05]
+    floor.material = "arena_checker_mat"
+    floor.friction = [1.0, 0.005, 0.0001]
+    if lines:
+        for mx in range(-4, 5):
+            g = spec.worldbody.add_geom()
+            g.name = f"checker_grid_{mx}"
+            g.type = mujoco.mjtGeom.mjGEOM_BOX
+            g.pos = [float(mx), 0.0, 0.001]
+            g.size = [0.006, 4.0, 0.001]
+            g.rgba = [0.95, 0.96, 0.98, 0.25]
+            g.contype = 0
+            g.conaffinity = 0
+
+
+def _synthesize_cinematic_audio(wav_path: Path | str, dur_s: float, sr: int = 48000) -> Path:
+    """Synthesize a clean, royalty-free stereo cinematic underscore WAV bed."""
+    import wave
+
+    out = Path(wav_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    n = max(1, int(round(float(dur_s) * sr)))
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    # Warm gentle chord pad + soft pulse envelope with fade-in/out
+    freqs = (110.0, 164.81, 220.0, 277.18)
+    sig = sum(0.08 * np.sin(2.0 * np.pi * f * t + 0.3 * i) for i, f in enumerate(freqs))
+    pulse = 0.72 + 0.28 * np.sin(2.0 * np.pi * 1.5 * t)
+    env = np.minimum(1.0, t / 0.8) * np.minimum(1.0, np.maximum(0.0, (float(dur_s) - t) / 1.0))
+    mono = np.clip(sig * pulse * env, -0.85, 0.85)
+    stereo = np.stack([mono, mono * 0.96], axis=1)
+    pcm = (stereo * 32767.0).astype("<i2")
+    with wave.open(str(out), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    return out

@@ -53,9 +53,67 @@ def test_pollen_client_subscribe_rejects_jsonrpc_error():
 
     assert client.subscribe_state(lambda _state: None) is False
 
+    # Official Pollen SubscribeResult uses `accepted: bool`
+    mock_sock.recv.return_value = b'{"jsonrpc":"2.0","id":2,"error":null,"result":{"accepted":false}}\n'
+    assert client.subscribe_state(lambda _state: None, hz=50) is False
+
     # JSON-RPC 2.0 responses with explicit `"error": null` must still succeed
-    mock_sock.recv.return_value = b'{"jsonrpc":"2.0","id":2,"error":null,"result":{"subscribed":true}}\n'
+    mock_sock.recv.return_value = b'{"jsonrpc":"2.0","id":3,"error":null,"result":{"accepted":true}}\n'
     assert client.subscribe_state(lambda _state: None, hz=50) is True
+
+
+def test_pollen_client_sound_look_and_tof_stream_schema():
+    from microduck_brain.pollen_bridge import POLLEN_IPC_API_VERSION, PollenTofClient
+
+    sent: list[str] = []
+    client = PollenRobotdClient()
+    mock_sock = MagicMock()
+    mock_sock.sendall.side_effect = lambda b: sent.append(b.decode("utf-8"))
+    mock_sock.recv.side_effect = [
+        b'{"jsonrpc":"2.0","id":1,"result":{"api_version":73}}\n',
+        b'{"jsonrpc":"2.0","id":2,"result":{"accepted":true}}\n',
+        b'{"jsonrpc":"2.0","id":3,"result":{"accepted":true}}\n',
+        b'{"jsonrpc":"2.0","id":4,"result":{"head":{"neck_pitch":0.1,"head_pitch":0.0,"head_yaw":0.0,"head_roll":0.0},"clamped":false}}\n',
+    ]
+    client.sock = mock_sock
+
+    client.hello("duckbrain")
+    client.play_sound("quack")
+    client.play_sound("chirp")
+    client.look(0.25, -0.1, 0.05, neck_pitch=0.1)
+
+    assert f'"api_version": {POLLEN_IPC_API_VERSION}' in sent[0]
+    assert '"client": "duckbrain"' in sent[0]
+    assert '"tag": "chirp"' in sent[1] and '"sound"' not in sent[1]
+    assert '"tag": "chirp"' in sent[2] and '"sound"' not in sent[2]
+    assert '"x": 0.25' in sent[3] and '"neck_pitch": 0.1' in sent[3] and '"point"' not in sent[3]
+
+    # Verify PollenTofClient emits official `tof.stream` (never `tof.subscribe`)
+    tof_sent: list[str] = []
+    import socket as _sock
+    srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    import threading as _thr
+    def _serve():
+        conn, _ = srv.accept()
+        with conn:
+            data = conn.recv(1024).decode("utf-8")
+            tof_sent.append(data)
+            conn.sendall(b'{"jsonrpc":"2.0","id":1,"result":{"accepted":true,"rows":8,"cols":8,"hz":15}}\n')
+
+    t = _thr.Thread(target=_serve, daemon=True)
+    t.start()
+    tof_cli = PollenTofClient(f"127.0.0.1:{port}")
+    try:
+        assert tof_cli.connect(timeout=2.0) is True
+        t.join(timeout=2.0)
+    finally:
+        tof_cli.close()
+        srv.close()
+    assert tof_sent and '"method": "tof.stream"' in tof_sent[0] and "tof.subscribe" not in tof_sent[0]
 
 
 def test_pollen_client_ignores_untracked_late_replies():

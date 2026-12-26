@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
     bool preflight_only = false;
     std::string transport_mode = "shm"; // "shm" | "dynamixel" | "pollen_sock" | "synthetic" | "stdio"
     std::string dxl_port = "/dev/ttyAMA0";
-    std::string pollen_sock = "/run/microduck/robotd.sock";
+    std::string pollen_sock = "/run/robotd.sock";
     float max_slew_rad = 0.24f; // ~13.7 deg/tick hardware-safe XL330 slew limit
     int benchmark_iters = 0;
     uint64_t max_ticks = 0;
@@ -257,13 +257,15 @@ int main(int argc, char** argv) {
         std::unique_ptr<microduck::HardwareTransport> pf_transport;
         std::unique_ptr<ShmClient> pf_shm;
         if (transport_mode == "dynamixel") {
-            auto dxl = std::make_unique<microduck::DynamixelTransport>(dxl_port, 1000000);
-            dxl->open();
-            pf_transport = std::move(dxl);
+            std::cerr << "[robotd] ERROR: Path A uses Pollen's factory Rust robotd on RK3566; "
+                         "standalone --transport dynamixel lacks imu_to_dxl (ID 200) integration "
+                         "and is disabled here. Use shm|stdio|synthetic for HIL/CM4.\n";
+            return 2;
         } else if (transport_mode == "pollen_sock") {
-            auto ps = std::make_unique<microduck::PollenSocketBridgeTransport>(pollen_sock);
-            ps->open();
-            pf_transport = std::move(ps);
+            std::cerr << "[robotd] ERROR: --transport pollen_sock is unsupported under Path A "
+                         "(Pollen's Rust robotd at '" << pollen_sock << "' refuses raw joint streaming). "
+                         "Use microduck_brain.pollen_bridge.PollenRobotdClient JSON-RPC instead.\n";
+            return 2;
         } else if (transport_mode == "synthetic") {
             pf_transport = std::make_unique<microduck::SyntheticBenchmarkTransport>(microduck::MOUTH_V1_DEFAULT_QPOS);
         } else {
@@ -479,19 +481,15 @@ int main(int argc, char** argv) {
 
     std::unique_ptr<microduck::HardwareTransport> transport;
     if (transport_mode == "dynamixel") {
-        auto dxl = std::make_unique<microduck::DynamixelTransport>(dxl_port, 1000000);
-        if (!dxl->open()) {
-            std::cerr << "[robotd] ERROR: DynamixelTransport failed to open '" << dxl_port << "'.\n";
-            return 2;
-        }
-        transport = std::move(dxl);
+        std::cerr << "[robotd] ERROR: Path A uses Pollen's factory Rust robotd on RK3566; "
+                     "standalone --transport dynamixel lacks imu_to_dxl (ID 200) integration "
+                     "and is disabled here. Use shm|stdio|synthetic for HIL/CM4.\n";
+        return 2;
     } else if (transport_mode == "pollen_sock") {
-        auto ps = std::make_unique<microduck::PollenSocketBridgeTransport>(pollen_sock);
-        if (!ps->open()) {
-            std::cerr << "[robotd] ERROR: PollenSocketBridgeTransport failed to open '" << pollen_sock << "'.\n";
-            return 2;
-        }
-        transport = std::move(ps);
+        std::cerr << "[robotd] ERROR: --transport pollen_sock is unsupported under Path A "
+                     "(Pollen's Rust robotd at '" << pollen_sock << "' refuses raw joint streaming). "
+                     "Use microduck_brain.pollen_bridge.PollenRobotdClient JSON-RPC instead.\n";
+        return 2;
     } else if (transport_mode == "synthetic") {
         transport = std::make_unique<microduck::SyntheticBenchmarkTransport>(microduck::MOUTH_V1_DEFAULT_QPOS);
     } else {
@@ -690,6 +688,8 @@ int main(int argc, char** argv) {
                     microduck::MOUTH_V1_Q_MAX[static_cast<size_t>(j)]
                 );
                 prev_target[static_cast<size_t>(j)] = target_out[static_cast<size_t>(j)];
+                // Feed back slew-clamped applied action (matches v7 SlewCappedJointPositionAction
+                // `_prev_applied_actions` and UniversalDuckMotionPlayer; verified by 240-tick HIL parity test).
                 last_action[static_cast<size_t>(j)] = target_out[static_cast<size_t>(j)]
                     - microduck::MOUTH_V1_DEFAULT_QPOS[static_cast<size_t>(j)]
                     - calib.joint_zero_offsets_rad[static_cast<size_t>(j)];

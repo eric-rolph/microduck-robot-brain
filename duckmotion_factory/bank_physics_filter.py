@@ -21,10 +21,14 @@ This module:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 import json
 import math
+import multiprocessing
+import os
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
@@ -67,6 +71,9 @@ class ClipFeasibilityReport:
     min_grav_z: float
     mean_foot_lift_mm: float
     feasibility_score: float
+    max_slew_rad_per_tick: float = 0.0
+    ref_stance_slip_mm_s: float = 0.0
+    com_p90_dist_mm: float = 0.0
 
 
 def _debounce_contact(raw_contact: np.ndarray) -> np.ndarray:
@@ -107,6 +114,8 @@ def filter_and_process_clip(
     root_vel_local: np.ndarray,
     max_lin_vel_mps: float = MAX_DUCK_LIN_VEL_MPS,
     min_frames: int = 25,
+    use_spacetime_bspline: bool = False,
+    spacetime_config: Any = None,
 ) -> tuple[dict[str, np.ndarray] | None, ClipFeasibilityReport]:
     """Validate, ground, and Froude-scale a single 50 Hz retargeted clip."""
     n = int(len(qpos))
@@ -285,6 +294,32 @@ def filter_and_process_clip(
         )
         return None, rep
 
+    max_slew_out = float(np.max(np.abs(np.diff(qpos_c[:, 7:21], axis=0)))) if n > 1 else 0.0
+    slip_out = 0.0
+    com_out = 0.0
+    if use_spacetime_bspline:
+        from duckmotion_factory.spacetime_retarget_optimizer import (
+            SpacetimeBSplineConfig,
+            optimize_clip_spacetime_bspline,
+        )
+
+        st_cfg = spacetime_config or SpacetimeBSplineConfig(
+            dt=DT_CTRL,
+            max_lin_vel_mps=float(max_lin_vel_mps),
+        )
+        st_res = optimize_clip_spacetime_bspline(qpos_c, config=st_cfg)
+        qpos_c = st_res.qpos
+        qvel_c = st_res.qvel_j
+        grav_c = st_res.grav_ref
+        foot_z_c = st_res.foot_z_ref
+        contact_c = st_res.foot_contact_ref
+        rvel_c = st_res.root_vel_local
+        scaled_travel = float(st_res.after.path_travel_m)
+        mean_lift_mm = float(st_res.after.mean_foot_lift_mm)
+        max_slew_out = float(st_res.after.max_slew_rad_per_tick)
+        slip_out = float(st_res.after.stance_slip_mean_mm_s)
+        com_out = float(st_res.after.com_p90_dist_mm)
+
     motion_class = "locomotion" if scaled_travel >= LOCOMOTION_TRAVEL_THRESH_M else "expressive"
     rep = ClipFeasibilityReport(
         clip_id=clip_id,
@@ -302,6 +337,9 @@ def filter_and_process_clip(
         min_grav_z=round(worst_grav_z, 3),
         mean_foot_lift_mm=round(mean_lift_mm, 1),
         feasibility_score=score,
+        max_slew_rad_per_tick=round(max_slew_out, 4),
+        ref_stance_slip_mm_s=round(slip_out, 2),
+        com_p90_dist_mm=round(com_out, 2),
     )
     return {
         "qpos": qpos_c,
@@ -313,12 +351,73 @@ def filter_and_process_clip(
     }, rep
 
 
+def _init_filter_worker() -> None:
+    """Prevent BLAS thread oversubscription across spawned spacetime filter workers."""
+    for env_key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[env_key] = "1"
+
+
+def _filter_clip_worker(
+    payload: tuple[
+        int,
+        str,
+        str,
+        str,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        float,
+        bool,
+        dict[str, Any] | None,
+    ],
+) -> tuple[int, dict[str, np.ndarray] | None, ClipFeasibilityReport]:
+    (
+        idx,
+        cid,
+        src,
+        cat,
+        qpos,
+        qvel_j,
+        grav_ref,
+        foot_z_ref,
+        root_vel_local,
+        max_lin_vel_mps,
+        use_spacetime_bspline,
+        st_cfg_dict,
+    ) = payload
+    st_cfg = None
+    if st_cfg_dict is not None:
+        from duckmotion_factory.spacetime_retarget_optimizer import SpacetimeBSplineConfig
+
+        st_cfg = SpacetimeBSplineConfig(**st_cfg_dict)
+    processed, rep = filter_and_process_clip(
+        clip_id=cid,
+        source_set=src,
+        category=cat,
+        qpos=qpos,
+        qvel_j=qvel_j,
+        grav_ref=grav_ref,
+        foot_z_ref=foot_z_ref,
+        root_vel_local=root_vel_local,
+        max_lin_vel_mps=max_lin_vel_mps,
+        use_spacetime_bspline=use_spacetime_bspline,
+        spacetime_config=st_cfg,
+    )
+    return idx, processed, rep
+
+
 def filter_motion_bank(
     input_npz: Path | str,
     output_npz: Path | str,
     *,
     report_json: Path | str | None = None,
     max_lin_vel_mps: float = MAX_DUCK_LIN_VEL_MPS,
+    use_spacetime_bspline: bool = False,
+    spacetime_config: Any = None,
+    num_workers: int = 1,
+    progress_every: int = 0,
 ) -> dict[str, Any]:
     """Curate and physics-filter an entire `universal_mocap_*.npz` bank."""
     in_p = Path(input_npz)
@@ -339,24 +438,98 @@ def filter_motion_bank(
         else ["unknown"] * len(clip_ids)
     )
 
+    n_clips = len(clip_ids)
+    eff_workers = int(num_workers)
+    prog_step = int(progress_every)
+    t_start = time.perf_counter()
+    results: list[tuple[dict[str, np.ndarray] | None, ClipFeasibilityReport] | None] = [None] * n_clips
+    done_count = 0
+    retained_so_far = 0
+
+    if eff_workers > 1 and n_clips >= 8:
+        st_cfg_dict = asdict(spacetime_config) if spacetime_config is not None else None
+        # Always use "spawn" (never "fork") so CUDA contexts initialized on Colab stay safe.
+        mp_ctx = multiprocessing.get_context("spawn")
+        batch_size = max(16, eff_workers * 8)
+        with ProcessPoolExecutor(
+            max_workers=eff_workers,
+            mp_context=mp_ctx,
+            initializer=_init_filter_worker,
+        ) as ex:
+            for b0 in range(0, n_clips, batch_size):
+                b1 = min(n_clips, b0 + batch_size)
+                payloads = [
+                    (
+                        i,
+                        clip_ids[i],
+                        source_sets[i],
+                        categories[i],
+                        qpos_all[int(offsets[i]) : int(offsets[i + 1])],
+                        qvel_all[int(offsets[i]) : int(offsets[i + 1])],
+                        grav_all[int(offsets[i]) : int(offsets[i + 1])],
+                        foot_z_all[int(offsets[i]) : int(offsets[i + 1])],
+                        rvel_all[int(offsets[i]) : int(offsets[i + 1])],
+                        float(max_lin_vel_mps),
+                        bool(use_spacetime_bspline),
+                        st_cfg_dict,
+                    )
+                    for i in range(b0, b1)
+                ]
+                for idx, processed, rep in ex.map(_filter_clip_worker, payloads):
+                    results[idx] = (processed, rep)
+                    done_count += 1
+                    if processed is not None:
+                        retained_so_far += 1
+                    if prog_step > 0 and (done_count % prog_step == 0 or done_count == n_clips):
+                        elapsed = time.perf_counter() - t_start
+                        rate = done_count / max(1e-6, elapsed)
+                        eta = (n_clips - done_count) / max(1e-6, rate)
+                        print(
+                            f"[bank_filter] {done_count}/{n_clips} clips | "
+                            f"retained={retained_so_far} | elapsed={elapsed:.1f}s | eta={eta:.1f}s "
+                            f"(workers={eff_workers}, spacetime={use_spacetime_bspline})",
+                            flush=True,
+                        )
+    else:
+        for i, cid in enumerate(clip_ids):
+            s, e = int(offsets[i]), int(offsets[i + 1])
+            processed, rep = filter_and_process_clip(
+                clip_id=cid,
+                source_set=source_sets[i],
+                category=categories[i],
+                qpos=qpos_all[s:e],
+                qvel_j=qvel_all[s:e],
+                grav_ref=grav_all[s:e],
+                foot_z_ref=foot_z_all[s:e],
+                root_vel_local=rvel_all[s:e],
+                max_lin_vel_mps=max_lin_vel_mps,
+                use_spacetime_bspline=use_spacetime_bspline,
+                spacetime_config=spacetime_config,
+            )
+            results[i] = (processed, rep)
+            done_count += 1
+            if processed is not None:
+                retained_so_far += 1
+            if prog_step > 0 and (done_count % prog_step == 0 or done_count == n_clips):
+                elapsed = time.perf_counter() - t_start
+                rate = done_count / max(1e-6, elapsed)
+                eta = (n_clips - done_count) / max(1e-6, rate)
+                print(
+                    f"[bank_filter] {done_count}/{n_clips} clips | "
+                    f"retained={retained_so_far} | elapsed={elapsed:.1f}s | eta={eta:.1f}s "
+                    f"(workers=1, spacetime={use_spacetime_bspline})",
+                    flush=True,
+                )
+
     kept_qpos, kept_qvel, kept_grav, kept_fz, kept_fc, kept_rv = [], [], [], [], [], []
     kept_ids, kept_cats, kept_srcs, kept_classes, kept_scores = [], [], [], [], []
     new_offsets = [0]
     reports: list[ClipFeasibilityReport] = []
 
     for i, cid in enumerate(clip_ids):
-        s, e = int(offsets[i]), int(offsets[i + 1])
-        processed, rep = filter_and_process_clip(
-            clip_id=cid,
-            source_set=source_sets[i],
-            category=categories[i],
-            qpos=qpos_all[s:e],
-            qvel_j=qvel_all[s:e],
-            grav_ref=grav_all[s:e],
-            foot_z_ref=foot_z_all[s:e],
-            root_vel_local=rvel_all[s:e],
-            max_lin_vel_mps=max_lin_vel_mps,
-        )
+        item = results[i]
+        assert item is not None
+        processed, rep = item
         reports.append(rep)
         if processed is not None:
             kept_qpos.append(processed["qpos"])
@@ -430,8 +603,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", "-o", type=Path, required=True, help="Output filtered .npz bank")
     parser.add_argument("--report", type=Path, default=None, help="Optional JSON report path")
     parser.add_argument("--max-lin-vel", type=float, default=MAX_DUCK_LIN_VEL_MPS, help="Froude velocity cap (m/s)")
+    parser.add_argument(
+        "--spacetime-bspline",
+        action="store_true",
+        help="Run global spacetime cubic B-spline displacement optimization (stance pinning, CoM/ZMP, slew <= 0.22 rad/tick)",
+    )
+    parser.add_argument("--workers", type=int, default=1, help="Spawn-safe worker processes (default: 1)")
+    parser.add_argument("--progress-every", type=int, default=0, help="Log progress every N clips (0 disables)")
     args = parser.parse_args(argv)
-    summary = filter_motion_bank(args.input_npz, args.output, report_json=args.report, max_lin_vel_mps=args.max_lin_vel)
+    summary = filter_motion_bank(
+        args.input_npz,
+        args.output,
+        report_json=args.report,
+        max_lin_vel_mps=args.max_lin_vel,
+        use_spacetime_bspline=args.spacetime_bspline,
+        num_workers=args.workers,
+        progress_every=args.progress_every,
+    )
     print(
         f"Filtered {summary['input_clips']} -> {summary['retained_clips']} clips "
         f"(locomotion={summary['locomotion_clips']}, expressive={summary['expressive_clips']}, "

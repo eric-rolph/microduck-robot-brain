@@ -244,8 +244,8 @@ class PhysicalMicroduckController:
         self._send_stop()
         if not self.dry_run:
             self.client.do_skill("ground_pick")
-            self.client.play_sound("quack")
-        self._log_event("skill", "Completed fetch -> ground_pick + quack")
+            self.client.play_sound("chirp")
+        self._log_event("skill", "Completed fetch -> ground_pick + chirp")
         with self.lock:
             self.active_intent = "WAIT"
             self.active_target = None
@@ -307,6 +307,11 @@ class PhysicalMicroduckController:
         if not self.client.connect(timeout=3.0):
             print(f"[DuckBrain] ERROR: Failed to connect to robotd at {self.robot_endpoint}.")
             return False
+
+        self.client.hello("duckbrain")
+        h_resp = self.client.get_health()
+        if isinstance(h_resp, dict) and isinstance(h_resp.get("result"), dict):
+            self.world_state.update_from_health(h_resp["result"])
 
         # Verify or set mode
         current_mode = self.client.get_mode()
@@ -380,9 +385,9 @@ class PhysicalMicroduckController:
                     self.client.do_skill("sit_toggle")
                 self.active_intent = "WAIT"
             elif intent == "QUACK":
-                self.last_active_node = "Voice:quack"
+                self.last_active_node = "Voice:chirp"
                 if not self.dry_run:
-                    self.client.play_sound(str(target or "quack"))
+                    self.client.play_sound(str(target or "chirp"))
                 self.active_intent = "WAIT"
             elif intent == "SKILL":
                 skill_name = str(target or "bow")
@@ -407,6 +412,14 @@ class PhysicalMicroduckController:
         self.ticks_count += 1
         ws_dict = self.world_state.to_dict()
         now_mono = time.monotonic()
+
+        if not self.dry_run and self.ticks_count % 20 == 0:
+            try:
+                h_resp = self.client.get_health()
+                if isinstance(h_resp, dict) and isinstance(h_resp.get("result"), dict):
+                    self.world_state.update_from_health(h_resp["result"])
+            except Exception:
+                pass
 
         with self.lock:
             # 0. Telemetry staleness & initial-telemetry watchdog (fires even if 0 frames ever arrived!)

@@ -155,14 +155,30 @@ class TemporalActionEnsembler:
 
 
 def augment_rgb_photometric(rgb: torch.Tensor) -> torch.Tensor:
-    """Domain-robust photometric + per-channel gain + noise augmentation on `(B, 3, H, W)` in [0, 1]."""
+    """Domain-robust photometric + gamma + per-channel gain + noise augmentation on `(B, 3, H, W)` in [0, 1]."""
     bsz = rgb.shape[0]
     dev = rgb.device
-    bright = 0.35 + 1.40 * torch.rand((bsz, 1, 1, 1), device=dev)
-    contrast = 0.65 + 0.75 * torch.rand((bsz, 1, 1, 1), device=dev)
-    ch_gain = 0.82 + 0.36 * torch.rand((bsz, 3, 1, 1), device=dev)
-    mean = rgb.mean(dim=(2, 3), keepdim=True)
-    out = ((rgb - mean) * contrast + mean * bright) * ch_gain
+    bright = 0.28 + 1.57 * torch.rand((bsz, 1, 1, 1), device=dev)
+    contrast = 0.60 + 0.85 * torch.rand((bsz, 1, 1, 1), device=dev)
+    ch_gain = 0.80 + 0.40 * torch.rand((bsz, 3, 1, 1), device=dev)
+    gamma_mask = (torch.rand((bsz, 1, 1, 1), device=dev) < 0.50).float()
+    gamma = 0.60 + 1.05 * torch.rand((bsz, 1, 1, 1), device=dev)
+    rgb_g = torch.pow(torch.clamp(rgb, 1e-4, 1.0), gamma)
+    rgb_base = rgb * (1.0 - gamma_mask) + rgb_g * gamma_mask
+    mean = rgb_base.mean(dim=(2, 3), keepdim=True)
+    out = ((rgb_base - mean) * contrast + mean * bright) * ch_gain
+    # Directional linear shadow/vignette ramp across X or Y on 40% of samples
+    sh_mask = (torch.rand((bsz, 1, 1, 1), device=dev) < 0.40).float()
+    if float(sh_mask.sum().item()) > 0.0:
+        h, w = out.shape[2], out.shape[3]
+        ramp_lo = 0.55 + 0.30 * torch.rand((bsz, 1, 1, 1), device=dev)
+        ramp_hi = 1.05 + 0.30 * torch.rand((bsz, 1, 1, 1), device=dev)
+        if float(torch.rand(1, device=dev).item()) < 0.5:
+            t_lin = torch.linspace(0.0, 1.0, w, device=dev).view(1, 1, 1, w)
+        else:
+            t_lin = torch.linspace(0.0, 1.0, h, device=dev).view(1, 1, h, 1)
+        ramp = ramp_lo + (ramp_hi - ramp_lo) * t_lin
+        out = out * (1.0 - sh_mask) + (out * ramp) * sh_mask
     # Fast GPU 3-tap horizontal/vertical motion blur + mild quantization on 35% of batch samples
     blur_mask = (torch.rand((bsz, 1, 1, 1), device=dev) < 0.35).float()
     if float(blur_mask.sum().item()) > 0.0:
@@ -648,9 +664,9 @@ def apply_visual_domain_perturbation(sb: Any, mode: str, rng: np.random.Generato
         if m.nlight > 0:
             r_lt = float(rng.random())
             if r_lt < 0.30:
-                scale = float(rng.uniform(0.32, 0.60))
+                scale = float(rng.uniform(0.30, 0.55))
             elif r_lt < 0.60:
-                scale = float(rng.uniform(1.30, 1.75))
+                scale = float(rng.uniform(1.35, 1.80))
             else:
                 scale = float(rng.uniform(0.60, 1.30))
             tint = rng.uniform(0.84, 1.16, size=3)
@@ -984,7 +1000,7 @@ class HierarchicalActSoccerV5(nn.Module):
         self.register_buffer("coord_grid", torch.stack([uu, vv], dim=0).unsqueeze(0))  # (1, 2, H, W)
 
         self.vision_enc = nn.Sequential(
-            nn.Conv2d(5, 32, kernel_size=5, stride=2, padding=2),
+            nn.Conv2d(8, 32, kernel_size=5, stride=2, padding=2),
             nn.GroupNorm(4, 32),
             nn.SiLU(),
             nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1),
@@ -1045,8 +1061,16 @@ class HierarchicalActSoccerV5(nn.Module):
 
     def forward(self, rgb: torch.Tensor, proprio: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         bsz = rgb.shape[0]
+        # Illumination-invariant 8-channel stem: per-image standardized RGB (3) + chromaticity (3) + CoordConv (2)
+        # Constant inputs (blind_zero / blind_gray) map to spatially uniform channels so causal ablations stay 0%.
+        rgb_mean = rgb.mean(dim=(2, 3), keepdim=True)
+        rgb_std = torch.sqrt(rgb.var(dim=(2, 3), unbiased=False, keepdim=True) + 1e-4)
+        rgb_norm = torch.clamp((rgb - rgb_mean) / rgb_std, -3.0, 3.0) * 0.35
+        lum = rgb.sum(dim=1, keepdim=True)
+        lum_floor = torch.clamp(lum.mean(dim=(2, 3), keepdim=True) * 0.05, min=1e-4)
+        chroma = rgb / (lum + lum_floor)
         coords = self.coord_grid.expand(bsz, -1, -1, -1)
-        feat = self.vision_enc(torch.cat([rgb, coords], dim=1))  # (B, 64, 16, 16)
+        feat = self.vision_enc(torch.cat([rgb_norm, chroma, coords], dim=1))  # (B, 64, 16, 16)
         kps = self.spatial_softmax(feat)  # (B, 128)
         aux_geom = self.aux_head(torch.cat([kps, proprio], dim=-1))  # (B, 4)
         kp_tok = self.kp_proj(kps).unsqueeze(1)  # (B, 1, d)

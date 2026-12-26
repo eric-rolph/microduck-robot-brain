@@ -42,7 +42,7 @@ from microduck_brain.hardware_calibration import (
     HardwareCalibration,
     validate_calibration,
 )
-from microduck_brain.pollen_bridge import PollenRobotdClient
+from microduck_brain.pollen_bridge import PollenRobotdClient, parse_pollen_robot_state
 from microduck_brain.sim.exact_bam_plant import CONTROL_DT_S, XL330_M6_PARAMS
 from microduck_brain.sim.plant import (
     DEFAULT_Q_MOUTH_V1,
@@ -529,21 +529,15 @@ def run_sim_hil_sysid(
     }
 
 
-def _extract_state_fields(state: dict[str, Any]) -> tuple[list[float], list[float], list[float], float, float]:
-    safety = state.get("safety") or {}
-    imu = state.get("imu") or {}
-    grav = imu.get("gravity") or safety.get("gravity") or [0.0, 0.0, -1.0]
-    gyro = imu.get("gyro") or safety.get("gyro") or [0.0, 0.0, 0.0]
-    joints = state.get("joints") or {}
-    qpos = joints.get("absolute_position") or joints.get("position") or state.get("joint_positions") or [0.0] * 15
-    bat = state.get("battery")
-    if isinstance(bat, dict):
-        volts = float(bat.get("volts", bat.get("voltage", 0.0)))
-        curr = float(bat.get("current", 0.0))
-    else:
-        volts = float(state.get("battery_volts", 0.0))
-        curr = float(state.get("battery_current_a", 0.0))
-    return [float(x) for x in grav[:3]], [float(x) for x in gyro[:3]], [float(x) for x in qpos[:15]], volts, curr
+def _extract_state_fields(
+    state: dict[str, Any],
+    health: dict[str, Any] | None = None,
+) -> tuple[list[float], list[float], list[float], float, float]:
+    parsed = parse_pollen_robot_state(state, health)
+    qpos = parsed["joint_positions"] if parsed["joint_positions"] is not None else [0.0] * 15
+    volts = float(parsed["battery_volts"]) if parsed["battery_volts"] is not None else 0.0
+    curr = float(parsed["battery_current_a"]) if parsed["battery_current_a"] is not None else 0.0
+    return list(parsed["gravity"][:3]), list(parsed["gyro"][:3]), [float(x) for x in qpos[:15]], volts, curr
 
 
 def run_live_sysid(
@@ -578,6 +572,9 @@ def run_live_sysid(
         last_rx_t[:] = [now]
 
     try:
+        client.hello("duckbrain")
+        h_resp = client.get_health()
+        health = h_resp.get("result") if isinstance(h_resp, dict) and isinstance(h_resp.get("result"), dict) else {}
         client.subscribe_state(on_state)
         # 1. Measure JSON-RPC round-trip latency
         for _ in range(rtt_probes):
@@ -591,7 +588,7 @@ def run_live_sysid(
         t_wait = time.perf_counter()
         while len(grav_s) < static_samples and (time.perf_counter() - t_wait) < 6.0:
             if client.last_state:
-                g, w, _, v, c = _extract_state_fields(client.last_state)
+                g, w, _, v, c = _extract_state_fields(client.last_state, health)
                 grav_s.append(g)
                 gyro_s.append(w)
                 volts_s.append(v)
@@ -614,7 +611,7 @@ def run_live_sysid(
                 client.head(**{head_arg: cmd_off})
                 time.sleep(0.025)
                 if client.last_state:
-                    _, _, q, v, c = _extract_state_fields(client.last_state)
+                    _, _, q, v, c = _extract_state_fields(client.last_state, health)
                     t_step.append(time.perf_counter() - t_s0)
                     u_step.append(float(DEFAULT_Q_MOUTH_V1[j_idx] + cmd_off))
                     y_step.append(float(q[j_idx]))
@@ -632,7 +629,7 @@ def run_live_sysid(
                 client.head(**{head_arg: float(off)})
                 time.sleep(0.14)
                 if client.last_state:
-                    _, _, q, v, c = _extract_state_fields(client.last_state)
+                    _, _, q, v, c = _extract_state_fields(client.last_state, health)
                     u_sw.append(float(DEFAULT_Q_MOUTH_V1[j_idx] + float(off)))
                     y_sw.append(float(q[j_idx]))
                     volts_s.append(v)

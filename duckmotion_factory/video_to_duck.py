@@ -34,17 +34,27 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 from scipy.signal import butter, filtfilt
 
-for p in (Path("/content"), Path(__file__).resolve().parent):
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for p in (Path("/content"), Path(__file__).resolve().parent, _REPO_ROOT):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from dance_retarget import (  # noqa: E402
-    CONTROL_DT_S,
-    DEFAULT_POSE,
-    JOINT_NAMES,
-    RetargetSettings,
-    retarget_dance,
-)
+try:
+    from dance_retarget import (  # noqa: E402
+        CONTROL_DT_S,
+        DEFAULT_POSE,
+        JOINT_NAMES,
+        RetargetSettings,
+        retarget_dance,
+    )
+except ImportError:
+    from duckmotion_factory.dance_retarget import (  # noqa: E402
+        CONTROL_DT_S,
+        DEFAULT_POSE,
+        JOINT_NAMES,
+        RetargetSettings,
+        retarget_dance,
+    )
 
 POSE_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"

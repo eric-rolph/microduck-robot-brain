@@ -400,32 +400,40 @@ class WorldState:
         if bearing_rad is not None:
             self.heard_sound_bearing_rad = float(bearing_rad)
 
-    def update_from_robot_state(self, state: dict[str, Any]) -> None:
-        """Incorporate telemetry frame from Pollen robotd daemon."""
-        safety = state.get("safety", {})
-        self.is_fallen = bool(safety.get("fallen", False))
-        self.is_limp = bool(safety.get("limp", False))
+    def update_from_health(self, health: dict[str, Any]) -> None:
+        """Incorporate official Pollen `robot.health` (`HealthResult`: battery, motors thermal)."""
+        from .pollen_bridge import parse_pollen_health
 
-        gravity = safety.get("gravity")
-        if isinstance(gravity, (list, tuple)) and len(gravity) == 3:
-            gx, gy, gz = float(gravity[0]), float(gravity[1]), float(gravity[2])
-            # Trunk frame: upright has gravity pointing down [0, 0, -1]
-            roll = math.atan2(gy, -gz) if abs(gz) > 1e-4 or abs(gy) > 1e-4 else 0.0
-            norm_yz = math.sqrt(gy**2 + gz**2)
-            pitch = math.atan2(-gx, norm_yz) if norm_yz > 1e-4 or abs(gx) > 1e-4 else 0.0
-            self.update_orientation(roll, pitch)
+        h = parse_pollen_health(health)
+        if h["battery_volts"] is not None:
+            self.update_battery_voltage(h["battery_volts"], h["battery_percent"])
+        if h["motor_max_temp_c"] is not None:
+            self.update_servo_temperature(h["motor_max_temp_c"])
 
-        battery = state.get("battery")
-        if isinstance(battery, dict) and "volts" in battery:
-            self.update_battery_voltage(battery["volts"], battery.get("percent"))
-        elif "battery_volts" in state:
-            self.update_battery_voltage(float(state["battery_volts"]))
+    def update_from_robot_state(
+        self,
+        state: dict[str, Any],
+        *,
+        health: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Incorporate telemetry frame from Pollen robotd daemon (flat-array RobotState + optional HealthResult)."""
+        from .pollen_bridge import parse_pollen_robot_state
 
-        temps = state.get("servo_temps_c")
-        if isinstance(temps, (list, tuple)) and temps:
-            self.update_servo_temperature(max(float(t) for t in temps))
-        elif "servo_max_temp_c" in state:
-            self.update_servo_temperature(float(state["servo_max_temp_c"]))
+        parsed = parse_pollen_robot_state(state, health)
+        self.is_fallen = bool(parsed["fallen"])
+        self.is_limp = bool(parsed["limp"])
+
+        gx, gy, gz = parsed["gravity"]
+        # Trunk frame: upright has gravity pointing down [0, 0, -1]
+        roll = math.atan2(gy, -gz) if abs(gz) > 1e-4 or abs(gy) > 1e-4 else 0.0
+        norm_yz = math.sqrt(gy**2 + gz**2)
+        pitch = math.atan2(-gx, norm_yz) if norm_yz > 1e-4 or abs(gx) > 1e-4 else 0.0
+        self.update_orientation(roll, pitch)
+
+        if parsed["battery_volts"] is not None:
+            self.update_battery_voltage(parsed["battery_volts"], parsed["battery_percent"])
+        if parsed["motor_max_temp_c"] is not None:
+            self.update_servo_temperature(parsed["motor_max_temp_c"])
 
     def update_from_tof_frame(self, tof: dict[str, Any]) -> float:
         """Incorporate 8x8 matrix distance frame from Pollen tofd daemon."""

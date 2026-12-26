@@ -33,16 +33,20 @@ param(
     [string]$V7SessionName = "duckmotion-v7",
     [switch]$StatelessAblation,
     [switch]$TrueStateless126,
+    [switch]$SpacetimeBspline,
+    [int]$SpacetimeWorkers = 0,
     [switch]$ReuseSession,
     [int]$DaggerRounds = 6,
     [int]$SoccerEpisodesPerRound = 30,
     [string]$SoccerInitFromHf = "",
+    [string]$SoccerHfSubdir = "dagger_act_soccer_v5",
     [int]$YoloEpochs = 45,
     [int]$PollSeconds = 15,
     [switch]$Detach
 )
 
 $ErrorActionPreference = "Stop"
+$FallbackGpus = @($FallbackGpus | ForEach-Object { $_ -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $ColabBin = "$env:USERPROFILE\.local\bin\colab.exe"
 if (-not (Test-Path $ColabBin)) { $ColabBin = "colab" }
@@ -90,13 +94,14 @@ function New-ColabSessionWithFallback {
     foreach ($g in $order) {
         Write-Host "[launcher] Requesting Colab session '$SessionName' on GPU $g..." -ForegroundColor Cyan
         $argsNew = @("new", "-s", $SessionName, "--gpu", $g)
-        if ($g -in @("A100", "T4")) { $argsNew += "--high-mem" }
+        if ($g -eq "A100") { $argsNew += "--high-mem" }
         $outF = Join-Path $env:TEMP ("colab_new_out_" + [guid]::NewGuid().ToString("N") + ".txt")
         $errF = Join-Path $env:TEMP ("colab_new_err_" + [guid]::NewGuid().ToString("N") + ".txt")
         $ec = 1
         try {
             $p = Start-Process -FilePath $ColabBin -ArgumentList $argsNew -NoNewWindow -PassThru -RedirectStandardOutput $outF -RedirectStandardError $errF
-            if ($p.WaitForExit(75000)) {
+            $null = $p.Handle
+            if ($p.WaitForExit(110000)) {
                 $ec = $p.ExitCode
             } else {
                 Write-Host "[launcher] Allocation on $g timed out after 75 s; cancelling and trying next fallback..." -ForegroundColor DarkYellow
@@ -149,6 +154,7 @@ function Invoke-ColabExecWithRetry {
             $errFile = Join-Path $env:TEMP ("colab_err_" + [guid]::NewGuid().ToString("N") + ".txt")
             try {
                 $proc = Start-Process -FilePath $ColabBin -ArgumentList $argsList -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+                $null = $proc.Handle
                 $exited = $proc.WaitForExit(($TimeoutSec + 15) * 1000)
                 if (-not $exited) {
                     try { $proc.Kill(); $proc.WaitForExit(3000) | Out-Null } catch {}
@@ -350,7 +356,7 @@ if ($HfTok) { Write-Utf8NoBom -Path $HfTokPath -Text $HfTok.Trim() }
 $OverlayTar = Join-Path $env:TEMP "microduck_colab_overlay_${SafeSessTag}.tar.gz"
 if (Test-Path $OverlayTar) { Remove-Item -Force $OverlayTar }
 Invoke-Checked "pack overlay tar" {
-    tar --exclude="__pycache__" --exclude="*.pyc" --exclude="*.stl" -czf $OverlayTar microduck_brain duckmotion_factory scripts/colab_universal_duckmotion_v7_pi_fast.py scripts/colab_dagger_act_soccer_v4.py scripts/colab_dagger_act_soccer_v5.py scripts/colab_train_multiclass_yolo11n_rknn.py scripts/compile_and_eval_rknn_rk3566.py assets/emotions assets/worlds
+    tar --exclude="__pycache__" --exclude="*.pyc" --exclude="*.stl" -czf $OverlayTar microduck_brain duckmotion_factory scripts/colab_universal_duckmotion_v7_pi_fast.py scripts/compare_v7_candidates.py scripts/run_v7_panel_benchmark.py scripts/colab_dagger_act_soccer_v4.py scripts/colab_dagger_act_soccer_v5.py scripts/colab_train_multiclass_yolo11n_rknn.py scripts/compile_and_eval_rknn_rk3566.py assets/emotions assets/worlds
 }
 
 $V7TrackPy = @'
@@ -394,7 +400,10 @@ bc_init_pfx = os.environ.get("V7_BC_INIT_FROM_PREFIX", "").strip()
 bc_init_flag = f" --bc-init-from-prefix {bc_init_pfx}" if bc_init_pfx else ""
 stateless_flag = " --stateless-ablation" if os.environ.get("V7_STATELESS_ABLATION", "0").strip() == "1" else ""
 true126_flag = " --true-stateless-126" if os.environ.get("V7_TRUE_STATELESS_126", "0").strip() == "1" else ""
-run(f"PYTHONPATH=/content/repo:/content/microduck_rl .venv/bin/python /content/repo/scripts/colab_universal_duckmotion_v7_pi_fast.py --iters {iters} --stage-iters {stage_iters} --distill-steps {distill_steps} --seed {seed} --ckpt-prefix {ckpt_prefix}{init_flag}{bc_init_flag}{stateless_flag}{true126_flag}", cwd="/content/microduck_rl")
+st_flag = " --spacetime-bspline" if os.environ.get("V7_SPACETIME_BSPLINE", "0").strip() == "1" else ""
+st_workers = os.environ.get("V7_SPACETIME_WORKERS", "0").strip()
+st_workers_flag = f" --spacetime-workers {st_workers}" if st_workers and st_workers != "0" else ""
+run(f"PYTHONPATH=/content/repo:/content/microduck_rl .venv/bin/python /content/repo/scripts/colab_universal_duckmotion_v7_pi_fast.py --iters {iters} --stage-iters {stage_iters} --distill-steps {distill_steps} --seed {seed} --ckpt-prefix {ckpt_prefix}{init_flag}{bc_init_flag}{stateless_flag}{true126_flag}{st_flag}{st_workers_flag}", cwd="/content/microduck_rl")
 '@
 
 $DaggerTrackPy = @'
@@ -466,7 +475,8 @@ rounds = os.environ.get("DAGGER_ROUNDS", "6")
 eps = os.environ.get("SOCCER_EPS_PER_ROUND", "30")
 init_hf = os.environ.get("SOCCER_INIT_FROM_HF", "").strip()
 init_flag = f" --init-from-hf {init_hf}" if init_hf else ""
-run(f"python3 scripts/colab_dagger_act_soccer_v5.py --out-dir output/dagger_act_soccer_v5 --rounds {rounds} --episodes-per-round {eps} --eval-episodes 30 --ood-episodes 10{init_flag} --upload-hf", cwd="/content/repo")
+hf_subdir = os.environ.get("SOCCER_HF_SUBDIR", "dagger_act_soccer_v5").strip() or "dagger_act_soccer_v5"
+run(f"python3 scripts/colab_dagger_act_soccer_v5.py --out-dir output/dagger_act_soccer_v5 --rounds {rounds} --episodes-per-round {eps} --eval-episodes 30 --ood-episodes 10{init_flag} --hf-subdir {hf_subdir} --upload-hf", cwd="/content/repo")
 '@
 
 $YoloRknnTrackPy = @'
@@ -507,7 +517,7 @@ rknn_setup = (
     "export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\"; "
     "uv venv --python 3.10 /content/rknn_env && "
     "uv pip install --python /content/rknn_env/bin/python 'setuptools<71' 'numpy<2' pillow 'onnx==1.16.1' rknn-toolkit2 && "
-    "/content/rknn_env/bin/python scripts/compile_and_eval_rknn_rk3566.py --out-dir output/rk3566_detector_v2"
+    "/content/rknn_env/bin/python scripts/compile_and_eval_rknn_rk3566.py --out-dir output/rk3566_detector_v2 --max-eval-frames 400"
 )
 rc_rknn = subprocess.call(rknn_setup, shell=True, cwd="/content/repo")
 print(f"[track-c] Isolated RKNN compile+sim exit={rc_rknn}", flush=True)
@@ -549,19 +559,25 @@ try {
                 "V7_INIT_FROM_PREFIX=$InitFromPrefix",
                 "V7_BC_INIT_FROM_PREFIX=$BcInitFromPrefix",
                 "V7_STATELESS_ABLATION=$(if ($StatelessAblation) { '1' } else { '0' })",
-                "V7_TRUE_STATELESS_126=$(if ($TrueStateless126) { '1' } else { '0' })"
+                "V7_TRUE_STATELESS_126=$(if ($TrueStateless126) { '1' } else { '0' })",
+                "V7_SPACETIME_BSPLINE=$(if ($SpacetimeBspline) { '1' } else { '0' })",
+                "V7_SPACETIME_WORKERS=$SpacetimeWorkers"
             )
             Invoke-ColabDetachedTrack -SessionName $V7SessionName -TrackScriptPy $V7TrackPy -EnvPairs $v7Envs | Out-Null
             if (-not $Detach) {
                 Restore-ColabSessionEntryIfPruned -SessionName $V7SessionName
                 $isAbl = ($StatelessAblation -or $TrueStateless126)
-                $outOnnx = if ($isAbl) { "output/${CkptPrefix}.onnx" } else { "output/universal_duckmotion_v7_pi_fast.onnx" }
-                $outAudit = if ($isAbl) { "output/${CkptPrefix}_audit.json" } else { "output/v7_honest_motion_audit.json" }
+                $outDir = "output/$CkptPrefix"
+                New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+                $outOnnx = if ($isAbl) { "output/${CkptPrefix}.onnx" } else { "$outDir/universal_duckmotion_v7_pi_fast.onnx" }
+                $outAudit = if ($isAbl) { "output/${CkptPrefix}_audit.json" } else { "$outDir/v7_honest_motion_audit.json" }
                 Invoke-Checked "download v7 onnx" { & $ColabBin download -s $V7SessionName /content/universal_duckmotion_v7_work/universal_duckmotion_v7_pi_fast.onnx $outOnnx }
                 if (-not $isAbl) {
-                    try { & $ColabBin download -s $V7SessionName /content/universal_duckmotion_v7_work/universal_duckmotion_v7_teacher.onnx output/universal_duckmotion_v7_teacher.onnx } catch {}
+                    try { & $ColabBin download -s $V7SessionName /content/universal_duckmotion_v7_work/universal_duckmotion_v7_teacher.onnx "$outDir/universal_duckmotion_v7_teacher.onnx" } catch {}
                 }
                 Invoke-Checked "download v7 audit" { & $ColabBin download -s $V7SessionName /content/universal_duckmotion_v7_work/v7_honest_motion_audit.json $outAudit }
+                try { & $ColabBin download -s $V7SessionName /content/universal_duckmotion_v7_work/v7_honest_motion_audit_spacetime.json "$outDir/v7_honest_motion_audit_spacetime.json" } catch {}
+                try { & $ColabBin download -s $V7SessionName /content/universal_duckmotion_v7_work/v7_stress_suite_slew024.json "$outDir/v7_stress_suite_slew024.json" } catch {}
             }
         } finally {
             if (-not $Detach) {
@@ -600,7 +616,7 @@ try {
         try {
             if (Test-Path $HfTokPath) { Invoke-Checked "upload hf_tok" { & $ColabBin upload -s $sessName $HfTokPath /content/.hf_tok } }
             Invoke-Checked "upload overlay" { & $ColabBin upload -s $sessName $OverlayTar /content/microduck_colab_overlay.tar.gz }
-            $soccerEnvs = @("DAGGER_ROUNDS=$DaggerRounds", "SOCCER_EPS_PER_ROUND=$SoccerEpisodesPerRound")
+            $soccerEnvs = @("DAGGER_ROUNDS=$DaggerRounds", "SOCCER_EPS_PER_ROUND=$SoccerEpisodesPerRound", "SOCCER_HF_SUBDIR=$SoccerHfSubdir")
             if ($SoccerInitFromHf) { $soccerEnvs += "SOCCER_INIT_FROM_HF=$SoccerInitFromHf" }
             Invoke-ColabDetachedTrack -SessionName $sessName -TrackScriptPy $SoccerV5TrackPy -EnvPairs $soccerEnvs | Out-Null
             if (-not $Detach) {

@@ -14,7 +14,7 @@ from typing import Any, Dict
 # Ensure repo root is on sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from microduck_brain.pollen_bridge import PollenRobotdClient, PollenTofClient
+from microduck_brain.pollen_bridge import PollenRobotdClient, PollenTofClient, parse_pollen_robot_state
 from microduck_brain.rk3566_support import PollenJsonRpcClient, PollenRobotdContract, RK3566HardwareProfile
 
 
@@ -57,6 +57,10 @@ def run_checks(
     print("PASS")
 
     try:
+        client.hello("duckbrain")
+        health_resp = client.get_health()
+        health = health_resp.get("result") if isinstance(health_resp, dict) and isinstance(health_resp.get("result"), dict) else {}
+
         mode = client.get_mode()
         print(f"  Daemon mode: {mode or 'unknown'}")
 
@@ -80,13 +84,8 @@ def run_checks(
         if not telemetry and client.last_state:
             telemetry = client.last_state
 
-        battery_volts = None
-        if telemetry:
-            bat = telemetry.get("battery")
-            if isinstance(bat, dict):
-                battery_volts = bat.get("volts")
-            elif "battery_volts" in telemetry:
-                battery_volts = float(telemetry["battery_volts"])
+        parsed = parse_pollen_robot_state(telemetry, health)
+        battery_volts = parsed["battery_volts"]
 
         if battery_volts is not None:
             if battery_volts < 6.5:
@@ -105,13 +104,10 @@ def run_checks(
 
         # 3. Safety & servo thermal status
         print("[3/5] Inspecting safety flags & servo temperatures...", end=" ", flush=True)
-        safety = telemetry.get("safety", {}) if telemetry else {}
-        joints = telemetry.get("joints", {}) if telemetry else {}
-        temps = joints.get("temperature_c") or telemetry.get("servo_temps_c") or []
-        max_temp = max((float(t) for t in temps), default=0.0) if temps else 0.0
-        is_fallen = safety.get("fallen", False)
-        is_limp = safety.get("limp", False)
-        gravity = safety.get("gravity", [0.0, 0.0, -1.0])
+        max_temp = parsed["max_temp_c"]
+        is_fallen = parsed["fallen"]
+        is_limp = parsed["limp"]
+        gravity = parsed["gravity"]
 
         if is_fallen:
             print("FAIL")
@@ -164,7 +160,7 @@ def run_checks(
             time.sleep(0.1)
 
             # Sound
-            client.play_sound("quack")
+            client.play_sound("chirp")
             client.stop()
             print("PASS")
 
@@ -190,18 +186,25 @@ def run_rk3566_contract_check(
     prof = RK3566HardwareProfile()
     print(f"[RK3566] Profile: {prof.soc} | NPU={prof.npu_tops_int8} TOPS INT8 | RT Core={prof.rt_core_id}")
     if dry_run:
-        mock_health = {"battery_volts": 7.45, "safety": {"fallen": False, "limp": False}, "joint_positions": [0.0] * 15}
+        mock_health = {
+            "healthy": True,
+            "degraded": False,
+            "battery": {"volts": 7.45, "percent": 53.1},
+            "motors": {"hottest": "left_knee", "max_c": 34.0, "mean_c": 31.0},
+            "bus": {"consecutive_errors": 0, "startup_failures": 0},
+        }
         client = PollenJsonRpcClient(
             robot_endpoint,
             transport=lambda req: {
                 "jsonrpc": "2.0",
                 "id": req["id"],
-                "result": mock_health if req["method"] == "robot.health" else {"ok": True},
+                "result": mock_health if req["method"] == "robot.health" else {"accepted": True},
             },
         )
         st = client.status()
         client.stop()
-        print(f"[RK3566] Contract dry-run PASS (battery={st['battery_volts']}V, dof={len(st['joint_positions'])})")
+        bv = st["battery"]["volts"]
+        print(f"[RK3566] Contract dry-run PASS (healthy={st['healthy']}, battery={bv}V)")
         return True
     try:
         client = PollenJsonRpcClient(robot_endpoint)

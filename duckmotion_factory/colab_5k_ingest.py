@@ -31,18 +31,28 @@ import numpy as np
 
 os.environ["PYTHONUNBUFFERED"] = "1"
 
-# Ensure `/content` is on sys.path so uploaded `dance_retarget.py` imports cleanly
-for p in (Path("/content"), Path(__file__).resolve().parent):
+# Ensure `/content` and repo root are on sys.path so `dance_retarget.py` imports cleanly
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for p in (Path("/content"), Path(__file__).resolve().parent, _REPO_ROOT):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from dance_retarget import (  # noqa: E402
-    CONTROL_DT_S,
-    DEFAULT_POSE,
-    JOINT_NAMES,
-    RetargetSettings,
-    retarget_dance,
-)
+try:
+    from dance_retarget import (  # noqa: E402
+        CONTROL_DT_S,
+        DEFAULT_POSE,
+        JOINT_NAMES,
+        RetargetSettings,
+        retarget_dance,
+    )
+except ImportError:
+    from duckmotion_factory.dance_retarget import (  # noqa: E402
+        CONTROL_DT_S,
+        DEFAULT_POSE,
+        JOINT_NAMES,
+        RetargetSettings,
+        retarget_dance,
+    )
 
 Y_UP_TO_Z_UP = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
 
