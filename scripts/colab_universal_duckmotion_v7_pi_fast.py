@@ -18,6 +18,7 @@ Local zero-GPU smoke test (verifies student ONNX export + UniversalDuckMotionPla
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -250,6 +251,23 @@ def run_smoke_test(out_dir: Path) -> dict[str, Any]:
     return result
 
 
+# Same frozen 51-clip reference for the primary audit and the stress suite.
+_FROZEN_BANK_SHA256 = "d8788e524c3cf1ca061a33dc39feceee82352c0e9dec7522a80078e882bfa19b"
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _verify_frozen_bank(path: Path) -> None:
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing frozen v7 evaluation bank: {path}")
+    actual = _file_sha256(path)
+    if actual != _FROZEN_BANK_SHA256:
+        raise ValueError(f"Frozen v7 bank SHA-256 mismatch at {path}: {actual}")
+
+
 def run_colab_training(
     *,
     max_iterations: int = 2400,
@@ -268,6 +286,10 @@ def run_colab_training(
 ) -> None:
     """Full Google Colab T4/L4/A100 GPU pipeline (invoked inside Colab runtime)."""
     import shutil
+
+    # Check before GPU setup, cache work or training on a reused Colab session.
+    primary_eval_bank = ROOT / "models" / "universal_duckmotion" / "v7_pi_fast" / "universal_mocap_5k_held_out_v7_filtered.npz"
+    _verify_frozen_bank(primary_eval_bank)
 
     if true_stateless_126:
         os.environ["V7_TRUE_STATELESS_126"] = "1"
@@ -905,8 +927,9 @@ def run_colab_training(
     # Mandatory honest multi-seed split evaluation on FROZEN canonical held-out bank first
     from microduck_brain.benchmark.motion_audit import _stratified_select_indices, run_honest_motion_audit
 
-    frozen_ho_bank = ROOT / "models" / "universal_duckmotion" / "v7_pi_fast" / "universal_mocap_5k_held_out_v7_filtered.npz"
-    primary_eval_bank = frozen_ho_bank if frozen_ho_bank.is_file() else ho_v7
+    _verify_frozen_bank(primary_eval_bank)
+    student_sha256 = _file_sha256(onnx_out)
+    print(f"[v7 audit inputs] bank_sha256={_FROZEN_BANK_SHA256} student_sha256={student_sha256}", flush=True)
     audit = run_honest_motion_audit(
         onnx_path=onnx_out,
         bank_path=primary_eval_bank,
@@ -914,6 +937,9 @@ def run_colab_training(
         max_clips=24,
         proof_takes_dir=work_dir / "proof_takes",
     )
+    _verify_frozen_bank(primary_eval_bank)
+    if _file_sha256(onnx_out) != student_sha256:
+        raise RuntimeError("Student changed during the primary audit")
     audit_path = work_dir / "v7_honest_motion_audit.json"
     audit_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
     print(
@@ -989,8 +1015,13 @@ def run_colab_training(
             print(f"[v7] Warning: spacetime held-out audit skipped due to error: {exc}", flush=True)
 
     # 6-mode hardware-slew stress suite (--max-slew 0.24) on frozen canonical held-out bank
-    if not skip_stress_eval:
+    if skip_stress_eval:
+        print("[v7] --skip-stress-eval requested. No new stress report.", flush=True)
+    else:
         try:
+            _verify_frozen_bank(primary_eval_bank)
+            if _file_sha256(onnx_out) != student_sha256:
+                raise RuntimeError("Student changed before the stress suite")
             from microduck_brain.universal_duckmotion_player import MotionBankIndex
             from scripts.compare_v7_candidates import STRESS_MODES_6
             from scripts.run_v7_panel_benchmark import _evaluate_policy_suite
@@ -1029,6 +1060,11 @@ def run_colab_training(
                     f"loco_rmse={lo['mean_all_rmse_deg']:.2f}deg expr_rmse={ex['mean_all_rmse_deg']:.2f}deg",
                     flush=True,
                 )
+            _verify_frozen_bank(primary_eval_bank)
+            if _file_sha256(onnx_out) != student_sha256:
+                raise RuntimeError("Student changed during the stress suite")
+            if len(stress_results) != 6 or len(STRESS_MODES_6) != 6:
+                raise RuntimeError("Expected six distinct stress results")
             stress_path = work_dir / "v7_stress_suite_slew024.json"
             stress_path.write_text(json.dumps(stress_results, indent=2) + "\n", encoding="utf-8")
             if api is not None:
@@ -1040,7 +1076,8 @@ def run_colab_training(
                     commit_message=f"Upload 6-mode slew-0.24 stress suite for Universal DuckMotion {ckpt_prefix}",
                 )
         except Exception as exc:
-            print(f"[v7] Warning: 6-mode stress suite skipped due to error: {exc}", flush=True)
+            exc.add_note("Required v7 stress evaluation or publication failed. Check for stale results.")
+            raise
 
 
 def main(argv: list[str] | None = None) -> int:

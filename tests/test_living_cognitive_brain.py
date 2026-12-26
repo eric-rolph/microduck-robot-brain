@@ -101,7 +101,19 @@ def test_living_cognitive_showcase_physics_rollout_passes_all_gates() -> None:
     assert "proud_bow_start" in sim["events"]
     if sim["proud_bow_rmse_deg"] is not None:
         assert sim["proud_bow_rmse_deg"] <= 8.0
-    assert sim["toppled_blocks"] >= 3
+    assert sim["toppled_blocks"] >= 3, {
+        "toppled_blocks": sim["toppled_blocks"],
+        "last_kick_start": sim["events"].get("real_kick_start"),
+        "tower_strike": sim["events"].get("tower_strike"),
+        "celebrate_start": sim["events"].get("celebrate_start"),
+        "ticks": len(sim["phase_log"]),
+        "last_phase": sim["phase_log"][-1:] or None,
+        "kick_attempts": sum(
+            phase == "KICK_TOWER" and (i == 0 or sim["phase_log"][i - 1] != phase)
+            for i, phase in enumerate(sim["phase_log"])
+        ),
+        "final_ball_xy": sim["ball_xy_traj"][-1:].tolist(),
+    }
     assert sim["used_robot_tts"] is False
     assert sim["hud_area_frac"] <= 0.12
     seen_policies = {name for name, _ in sim["policy_log"]}
